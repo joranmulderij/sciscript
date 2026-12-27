@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tensors, Matrices &amp; Indexing — SciScript Docs</title>
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <div class="layout">
+    <div class="main-wrap">
+      <main class="content">
+        <div class="page-eyebrow">Language Specification</div>
+        <h1>Tensors, Matrices &amp; Indexing</h1>
+        <p class="lead">
+          First-class vectors, matrices, and N-dimensional tensors with optional compile-time shape verification,
+          clean linear algebra operators, slicing, set-builder generators, and zero-overhead broadcasting.
+        </p>
+
+        <h2>Tensor Types &amp; Static vs. Dynamic Shapes</h2>
+        <p>
+          <code>Vec&lt;T, N&gt;</code> and <code>Mat&lt;T, R, C&gt;</code> are first-class aliases for 1-D and 2-D
+          <code>Tensor</code> types. Each axis length may be a compile-time constant (<code>3</code>, <code>N</code>)
+          or dynamically sized (<code>?</code>):
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Type</th>
+                <th>Meaning</th>
+                <th>Storage &amp; Checking</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>Vec&lt;float, 3&gt;</code></td><td>Fixed 3-element column vector</td><td>Stack-allocated, SIMD-friendly, shape checked at compile time.</td></tr>
+              <tr><td><code>Mat&lt;float, 3, 3&gt;</code></td><td>Fixed 3&times;3 matrix</td><td>Stack-allocated, unrolled small-matrix ops.</td></tr>
+              <tr><td><code>Vec&lt;float, ?&gt;</code></td><td>Dynamic-length vector</td><td>CoW heap buffer, runtime bounds &amp; shape checks.</td></tr>
+              <tr><td><code>Mat&lt;float, N, M&gt;</code></td><td>Shape-polymorphic matrix</td><td>Compile-time symbolic dimension checking (e.g. <code>(N, K) * (K, M) -> (N, M)</code>).</td></tr>
+              <tr><td><code>Tensor&lt;float, [?, ?, 3]&gt;</code></td><td>Hybrid 3-D tensor</td><td>First two axes dynamic, last axis statically 3.</td></tr>
+              <tr><td><code>SparseMat&lt;float&gt;</code></td><td>Compressed Sparse Row/Column matrix</td><td>For FEA stiffness matrices &amp; large PDE grids.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <pre><code class="language-sci">// Static shapes verified at compile time
+let A: Mat&lt;float, 2, 3&gt; = [
+    1.0, 2.0, 3.0;
+    4.0, 5.0, 6.0
+]
+let x: Vec&lt;float, 3&gt; = [0.5, -1.0, 2.0]
+let y = A * x                  // inferred: Vec&lt;float, 2&gt;
+
+// Compile error! Inner dimensions 3 != 4
+// let bad = A * [1.0, 2.0, 3.0, 4.0]</code></pre>
+
+        <div class="callout">
+          <div class="callout-title">Exact Static Shape Matching (No Dependent Shape Arithmetic)</div>
+          <p>
+            Static tensor axes support concrete integer sizes (<code>3</code>, <code>4</code>), exact symbolic
+            parameters (<code>const N: int</code>, e.g., <code>(M, K) * (K, N) -&gt; (M, N)</code>), and dynamic
+            sizes (<code>?</code>). Type-level arithmetic inside shapes (such as <code>Vec&lt;float, N - 1&gt;</code>)
+            is intentionally disallowed — operations whose output length depends on runtime or arithmetic expressions
+            return dynamic <code>?</code> shapes, keeping compile-time type checking fast and decidable.
+          </p>
+        </div>
+
+        <h2>Matrix &amp; Elementwise Operators</h2>
+        <p>
+          SciScript cleanly separates <strong>linear-algebraic operators</strong> from
+          <strong>elementwise / broadcasted operators</strong> (prefixed with a dot <code>.</code>):
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Syntax</th>
+                <th>Operation</th>
+                <th>Example</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>A * B</code></td><td>Matrix-matrix, matrix-vector, or scalar product</td><td><code>(M, K) * (K, N) -> (M, N)</code></td></tr>
+              <tr><td><code>A \ b</code></td><td>Linear system solve ($Ax = b$) or least squares</td><td>Uses Cholesky / LU / QR automatically</td></tr>
+              <tr><td><code>A ^ k</code></td><td>Matrix power (integer <code>k</code>, <code>k = -1</code> for inverse)</td><td><code>R^2</code></td></tr>
+              <tr><td><code>A.T</code>, <code>A.H</code></td><td>Transpose / Hermitian conjugate transpose</td><td>Zero-copy strided view</td></tr>
+              <tr><td><code>a .* b</code>, <code>a ./ b</code>, <code>a .^ b</code></td><td>Elementwise (broadcasted) mul, div, power</td><td><code>xs .^ 2 .+ 1.0</code></td></tr>
+              <tr><td><code>f.(x)</code></td><td>Broadcasted function call (loop-fused!)</td><td><code>sin.(omega * t) .* exp.(-gamma * t)</code></td></tr>
+              <tr><td><code>dot(u, v)</code>, <code>cross(u, v)</code></td><td>Inner product &amp; 3-D cross product</td><td><code>cross</code> statically requires <code>Vec&lt;T, 3&gt;</code></td></tr>
+              <tr><td><code>outer(u, v)</code></td><td>Outer product $u v^T$</td><td><code>(M) x (N) -> (M, N)</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout tip">
+          <div class="callout-title">Automatic Loop Fusion</div>
+          <p>
+            Chained broadcasted expressions like <code>y = sin.(x) .* exp.(-0.1 * x) .+ 2.0</code> are fused
+            by the compiler into a <strong>single SIMD loop</strong> with zero intermediate heap allocations.
+          </p>
+        </div>
+
+        <h2>Indexing, Slicing &amp; Boolean Masking</h2>
+        <p>Indexing is <strong>0-based</strong>. Slicing creates zero-copy views (converted to owned CoW copies only on write if aliased):</p>
+        <pre><code class="language-sci">let M = linalg.reshape(0..12 |> collect(), (3, 4))
+
+let elem     = M[1, 2]           // single element (row 1, col 2)
+let row0     = M[0, ..]          // entire first row: Vec&lt;int, 4&gt;
+let col_last = M[.., -1]         // negative index from end: last column
+let sub      = M[0..2, 1..=3]    // rows 0..2 (excl), cols 1..=3 (incl)
+let strided  = M[.., 0..4:2]     // every 2nd column
+
+// Boolean masking
+let temps = [290.0, 315.0, 410.0, 298.0, 520.0] [K]
+let hot = temps[temps .&gt; 350.0 [K]]     // [410.0, 520.0] [K]
+
+// In-place slice assignment
+var grid = Tensor.zeros&lt;float&gt;([100, 100])
+grid[0, ..] = 100.0              // top boundary condition
+grid[-1, ..] = 0.0               // bottom boundary condition</code></pre>
+
+        <h2>Constructors &amp; Mathematical Set-Builder Notation</h2>
+        <p>
+          Vectors and matrices can be built declaratively using mathematical set-builder notation
+          <code>[expr | generator, filter]</code>:
+        </p>
+        <pre><code class="language-sci">use std.math.{zeros, ones, eye, linspace, logspace, meshgrid}
+
+let I3 = eye&lt;float, 3&gt;()                      // static 3x3 identity
+let z  = zeros&lt;float[m]&gt;(100)                 // dynamic 100-element zero vector
+let t  = linspace(0.0 [s], 10.0 [s], 1001)    // uniformly spaced
+let f  = logspace(1.0, 5.0, 200) [Hz]         // 10 Hz to 100 kHz
+
+// Set-builder vector &amp; matrix builders: { f(i) | i in 0..10 }
+let even_sq = [i^2 | i in 0..10, i % 2 == 0]
+let hilbert = [1.0 / ((i + j + 1) as float) | i in 0..5, j in 0..5]   // Mat&lt;float, 5, 5&gt;</code></pre>
+
+        <h2>Einstein Summation (<code>einsum</code>)</h2>
+        <p>
+          For continuum mechanics, stress/strain tensors, and higher-order contractions, SciScript provides
+          compile-time checked Einstein summation:
+        </p>
+        <pre><code class="language-sci">use std.linalg.einsum
+
+// Hooke's law: sigma_ij = C_ijkl * eps_kl
+fn stress(C: Tensor&lt;float[Pa], [3, 3, 3, 3]&gt;, eps: Mat&lt;float, 3, 3&gt;) -> Mat&lt;float[Pa], 3, 3&gt; {
+    einsum("ijkl,kl->ij", C, eps)
+}</code></pre>
+        <p>
+          Because the index string <code>"ijkl,kl-&gt;ij"</code> is a compile-time constant, the compiler validates
+          index ranks, contracts matching dimensions statically, and lowers directly to optimized nested loops or BLAS GEMM calls.
+        </p>
+
+        <h2>Memory Layout</h2>
+        <p>
+          Dense matrices and tensors default to <strong>column-major (Fortran)</strong> layout for zero-copy
+          interoperability with BLAS/LAPACK and Fortran libraries, while supporting row-major views seamlessly
+          through stride metadata (<code>TensorView</code>).
+        </p>
+      </main>
+    </div>
+  </div>
+  <script src="assets/site-data.js"></script>
+  <script src="assets/app.js"></script>
+</body>
+</html>

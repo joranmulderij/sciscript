@@ -1,0 +1,4 @@
+[package]
+name = "sciscript-ode"
+version.workspace = true
+edition.workspace = true

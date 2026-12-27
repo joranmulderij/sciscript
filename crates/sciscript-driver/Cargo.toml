@@ -1,0 +1,13 @@
+[package]
+name = "sciscript-driver"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sciscript-span.workspace = true
+sciscript-diag.workspace = true
+sciscript-ast.workspace = true
+sciscript-parser.workspace = true
+sciscript-ty.workspace = true
+sciscript-mir.workspace = true
+sciscript-codegen.workspace = true

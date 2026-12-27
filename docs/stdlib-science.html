@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>std.solve, std.signal &amp; std.stats — SciScript Docs</title>
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <div class="layout">
+    <div class="main-wrap">
+      <main class="content">
+        <div class="page-eyebrow">Standard Library</div>
+        <h1><code>std.ode</code>, <code>std.optimize</code>, <code>std.signal</code> &amp; <code>std.stats</code></h1>
+        <p class="lead">
+          Numerical integrators, nonlinear optimization, root finding, spectral signal processing,
+          probability distributions, and Monte Carlo simulation.
+        </p>
+
+        <h2><code>std.ode</code> &amp; <code>std.integrate</code></h2>
+        <p>Adaptive ODE/DAE integrators and high-order numerical quadrature:</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Method</th>
+                <th>Class</th>
+                <th>Best For</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>ode.RK45</code> (Dormand-Prince)</td><td>Explicit RK 5(4)</td><td>General non-stiff mechanical &amp; orbital systems (default)</td></tr>
+              <tr><td><code>ode.DOP853</code></td><td>Explicit RK 8(5,3)</td><td>High-precision astrodynamics (<code>rtol &lt; 1e-10</code>)</td></tr>
+              <tr><td><code>ode.BDF</code></td><td>Implicit multistep (order 1-5)</td><td>Stiff chemical kinetics, thermal networks, circuits</td></tr>
+              <tr><td><code>ode.Radau</code></td><td>Implicit RK (order 5)</td><td>Very stiff ODEs and Index-1 DAEs (auto-uses AD Jacobian)</td></tr>
+              <tr><td><code>ode.Verlet</code> / <code>ode.Leapfrog</code></td><td>Symplectic</td><td>Long-horizon Hamiltonian / N-body energy conservation</td></tr>
+              <tr><td><code>integrate.quad</code> / <code>trapz</code> / <code>simpson</code></td><td>1D &amp; N-D quadrature</td><td>Adaptive Gauss-Kronrod integration of functions &amp; sampled arrays</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2><code>std.optimize</code> — Optimization, Root Finding &amp; Curve Fitting</h2>
+        <p>
+          All gradient-based optimizers automatically invoke <code>std.autodiff</code> to compute exact gradients
+          and Hessians when the user does not supply them manually.
+        </p>
+        <pre><code class="language-sci">use std.optimize as opt
+
+fn fit_decay_curve(t_data: Vec&lt;float[s], ?&gt;, y_data: Vec&lt;float, ?&gt;) {
+    // Nonlinear least squares (Levenberg-Marquardt) with automatic Jacobian
+    let residual = |p: Vec&lt;float, 3&gt;| -> Vec&lt;float, ?&gt; {
+        let (a, tau, offset) = (p[0], p[1], p[2])
+        a * exp.(-(t_data / 1.0 [s]) / tau) .+ offset .- y_data
+    }
+
+    let fit = opt.least_squares(residual, x0: [1.0, 2.0, 0.0], method: opt.LM)?
+    print("Fitted params: ${fit.x}, RMSE: ${fit.rmse:.4e}")
+
+    // Constrained minimization (BFGS, L-BFGS-B, Nelder-Mead, Trust-Region, SQP)
+    let min_res = opt.minimize(
+        objective: |x: Vec&lt;float, 2&gt;| (x[0] - 2.0)^2 + (x[1] + 1.0)^2,
+        x0: [0.0, 0.0],
+        bounds: [(-5.0, 5.0), (-5.0, 5.0)],
+        method: opt.LBFGSB,
+    )?
+
+    // Scalar &amp; vector root finding (Brent, Newton, Hybr/Powell)
+    let root = opt.root_scalar(|x| cos(x) - x, bracket: (0.0, 1.0), method: opt.Brent)?
+}</code></pre>
+
+        <h2><code>std.signal</code> &amp; <code>std.control</code></h2>
+        <p>FFT transforms, digital filter design, spectral density estimation, and linear control theory:</p>
+        <pre><code class="language-sci">use std.signal
+use std.control
+
+fn filter_and_control() {
+    // Fast Fourier Transform (real &amp; complex, 1D/2D/ND)
+    let spec = signal.rfft(samples, fs: 2000.0 [Hz])
+    let (f_psd, psd) = signal.welch(samples, fs: 2000.0 [Hz], window: signal.Hann, nperseg: 256)
+
+    // IIR / FIR filter design &amp; zero-phase filtering
+    let sos = signal.butter(order: 4, cutoff: 80.0 [Hz], fs: 2000.0 [Hz], kind: signal.Lowpass)
+    let clean = signal.filtfilt(sos, samples)
+
+    // State-space control &amp; LQR synthesis
+    let plant = control.StateSpace { A: A, B: B, C: C, D: D }
+    let K_lqr = control.lqr(plant, Q, R)?
+    let margins = control.stability_margins(plant)   // gain margin, phase margin
+}</code></pre>
+
+        <h2><code>std.stats</code> — Probability, Statistics &amp; Monte Carlo</h2>
+        <p>
+          Deterministic, splittable random number generators (PCG64 / Xoshiro256++) make stochastic simulations
+          100% reproducible across single-threaded and <code>std.parallel</code> Monte Carlo runs:
+        </p>
+        <pre><code class="language-sci">use std.stats
+use std.stats.dist.{Normal, Uniform, Weibull, StudentT}
+
+fn monte_carlo_safety_factor() -> float {
+    let rng = stats.Rng.seeded(42)
+
+    let yield_stress = Normal { mean: 250.0 [MPa], std: 15.0 [MPa] }
+    let applied_load = Normal { mean: 180.0 [MPa], std: 22.0 [MPa] }
+
+    let n = 100_000
+    let s_y = yield_stress.sample_n(rng, n)
+    let s_a = applied_load.sample_n(rng, n)
+
+    let failures = sum((s_a .&gt; s_y) as Vec&lt;int, ?&gt;)
+    let p_fail = (failures as float) / (n as float)
+
+    print("Mean margin: ${stats.mean(s_y .- s_a) in [MPa]:.2f} MPa")
+    print("99th percentile stress: ${stats.quantile(s_a, 0.99) in [MPa]:.2f} MPa")
+    p_fail
+}</code></pre>
+      </main>
+    </div>
+  </div>
+  <script src="assets/site-data.js"></script>
+  <script src="assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,7 @@
+[package]
+name = "sciscript-ast"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sciscript-span.workspace = true

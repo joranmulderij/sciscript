@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Engineering Examples — SciScript Docs</title>
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <div class="layout">
+    <div class="main-wrap">
+      <main class="content">
+        <div class="page-eyebrow">Examples</div>
+        <h1>Complete Engineering Examples</h1>
+        <p class="lead">
+          Realistic, end-to-end SciScript programs demonstrating physical units, PDEs, orbital dynamics,
+          and gradient-based controller optimization.
+        </p>
+
+        <h2>1. 2D Transient Heat Conduction (Explicit Finite Difference)</h2>
+        <p>
+          Simulates heat diffusion on an aluminum plate with compile-time verified thermal diffusivity units,
+          CFL stability check, in-place CoW array updates, and a high-resolution contour heatmap.
+        </p>
+        <pre><code class="language-sci">use std.math.{full, linspace}
+use std.plot
+
+fn solve_heat_2d() {
+    // Physical material properties (Aluminum 6061)
+    let k   = 167.0 [W/(m*K)]
+    let rho = 2700.0 [kg/m^3]
+    let cp  = 896.0 [J/(kg*K)]
+    let alpha = k / (rho * cp)              // inferred: float[m^2/s]
+
+    // Spatial grid
+    let nx: int = 100
+    let ny: int = 100
+    let L  = 0.20 [m]
+    let dx = L / ((nx - 1) as float)        // float[m]
+
+    // Von Neumann CFL stability condition: dt &lt;= dx^2 / (4 * alpha)
+    let dt = 0.20 * dx^2 / alpha            // inferred: float[s]
+    let r  = alpha * dt / dx^2              // inferred: float (dimensionless!)
+    assert r &lt;= 0.25, "Explicit scheme unstable"
+
+    // Initial &amp; boundary temperatures
+    var T = full&lt;float[K]&gt;((ny, nx), 293.15 [K])
+    var T_next = T
+
+    // Hot top edge (120 C), cold other edges (20 C)
+    T[0, ..] = 393.15 [K]
+
+    let n_steps = 2000
+    for _ in 0..n_steps {
+        // Fused interior stencil update (zero temporary allocations!)
+        T_next[1..(ny-1), 1..(nx-1)] = T[1..(ny-1), 1..(nx-1)] .+ r * (
+            T[2..ny, 1..(nx-1)] .+ T[0..(ny-2), 1..(nx-1)]
+            .+ T[1..(ny-1), 2..nx] .+ T[1..(ny-1), 0..(nx-2)]
+            .- 4.0 * T[1..(ny-1), 1..(nx-1)]
+        )
+        T_next[0, ..] = 393.15 [K]
+        T = T_next
+    }
+
+    let x = linspace(0.0 [m], L, nx) in [cm]
+    let y = linspace(0.0 [m], L, ny) in [cm]
+    let fig = plot.figure(title: "Plate Temperature at t = ${(n_steps as float * dt) in [s]:.1f} s")
+    let ax = fig.axes(xlabel: "x [cm]", ylabel: "y [cm]", aspect: plot.Aspect.Equal)
+    ax.heatmap(x, y, T in [degC], colormap: plot.Colormap.Inferno, colorbar: true)
+    ax.contour(x, y, T in [degC], levels: 10, color: plot.Color.White)
+    fig.save("heat_plate.png", dpi: 200)
+}</code></pre>
+
+        <h2>2. Two-Body Orbital Mechanics &amp; Energy Conservation</h2>
+        <p>
+          Propagates an elliptical Earth orbit using a high-order Dormand-Prince integrator with SI units,
+          automatically checking specific orbital energy conservation.
+        </p>
+        <pre><code class="language-sci">use std.ode
+use std.plot
+
+/// Planar two-body orbit RHS: y = [rx, ry, vx, vy] (SI units: m, m/s)
+fn orbit_rhs(t: float[s], y: Vec&lt;float, 4&gt;) -> Vec&lt;float, 4&gt; {
+    let mu = 3.986004418e14
+    let r = sqrt(y[0]^2 + y[1]^2)
+    let inv_r3 = -mu / r^3
+    [y[2], y[3], inv_r3 * y[0], inv_r3 * y[1]]
+}
+
+fn simulate_orbit() {
+    let y0 = [7.0e6, 0.0, 0.0, 9.2e3]
+    let sol = ode.solve(orbit_rhs, y0: y0, t_span: (0.0 [s], 4.0 [h]))?
+
+    let fig = plot.figure(title: "Elliptical Orbit")
+    fig.line(sol.y[0] / 1000.0, sol.y[1] / 1000.0, label: "Orbit [km]")
+    fig.xlabel("x [km]")
+    fig.ylabel("y [km]")
+    fig.save("orbit.svg")
+}</code></pre>
+    ax.line(sol.y.r[.., 0] in [km], sol.y.r[.., 1] in [km], label: "Spacecraft")
+    ax.scatter([0.0], [0.0], color: plot.Color.Cobalt, size: 14.0, label: "Earth")
+    ax.legend()
+    fig.save("orbit.svg")
+}</code></pre>
+
+        <h2>3. Differentiable PID Controller Tuning</h2>
+        <p>
+          Optimizes PID gains $(K_p, K_i, K_d)$ for a DC motor step response by differentiating directly
+          through the closed-loop simulation using vectorized forward-mode automatic differentiation and L-BFGS.
+        </p>
+        <pre><code class="language-sci">use std.optimize as opt
+
+fn motor_step_loss(gains: Vec&lt;float, 3&gt;) -> float {
+    let (kp, ki, kd) = (gains[0], gains[1], gains[2])
+    let dt = 0.005
+    let target = 1.0
+
+    var omega = 0.0
+    var integral = 0.0
+    var prev_err = target
+    var loss = 0.0
+
+    // Simple motor dynamics: J * d(omega)/dt + b * omega = u
+    for step in 0..400 {
+        let err = target - omega
+        integral += err * dt
+        let deriv = (err - prev_err) / dt
+        let u = kp * err + ki * integral + kd * deriv
+
+        // Time-weighted ITAE + control effort penalty
+        let t = (step as float) * dt
+        loss += (t * err^2 + 0.002 * u^2) * dt
+
+        omega += (u - 0.6 * omega) / 0.15 * dt
+        prev_err = err
+    }
+
+    loss
+}
+
+fn tune_pid() {
+    // opt.minimize automatically computes exact AD gradients of motor_step_loss (3 gains -> 1 vectorized dual pass!)
+    let res = opt.minimize(
+        objective: motor_step_loss,
+        x0: [1.0, 0.5, 0.05],
+        bounds: [(0.0, 50.0), (0.0, 50.0), (0.0, 10.0)],
+        method: opt.LBFGSB,
+    )?
+
+    let (kp, ki, kd) = (res.x[0], res.x[1], res.x[2])
+    print("Optimal PID: Kp=${kp:.3f}, Ki=${ki:.3f}, Kd=${kd:.4f} (loss=${res.value:.5f})")
+}</code></pre>
+      </main>
+    </div>
+  </div>
+  <script src="assets/site-data.js"></script>
+  <script src="assets/app.js"></script>
+</body>
+</html>

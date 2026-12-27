@@ -1,0 +1,15 @@
+[package]
+name = "sciscript-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "sciscript"
+path = "src/main.rs"
+
+[dependencies]
+sciscript-driver.workspace = true
+sciscript-lsp.workspace = true
+sciscript-plot = { path = "../sciscript-plot", features = ["interactive"] }
+serde_json.workspace = true
+clap.workspace = true

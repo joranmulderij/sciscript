@@ -1,0 +1,10 @@
+[package]
+name = "sciscript-parser"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sciscript-span.workspace = true
+sciscript-diag.workspace = true
+sciscript-lexer.workspace = true
+sciscript-ast.workspace = true

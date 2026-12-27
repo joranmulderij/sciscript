@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SciScript — Static Scientific &amp; Engineering Language Specification</title>
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <div class="layout">
+    <div class="main-wrap">
+      <main class="content">
+        <section class="hero">
+          <div class="page-eyebrow">Language Specification v0.1</div>
+          <h1>SciScript</h1>
+          <p class="lead">
+            A statically typed, native-compiled scripting language designed for mathematical modeling,
+            physical simulation, and engineering computation — combining clean brace-delimited syntax,
+            compile-time dimensional analysis, shape-checked tensors, and machine-code performance.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="tour.html">Take the Language Tour &rarr;</a>
+            <a class="btn btn-secondary" href="syntax.html">Read Formal Grammar</a>
+            <a class="btn btn-secondary" href="compiler-link.html">Rust Compiler Architecture</a>
+          </div>
+        </section>
+
+        <h2>Why SciScript?</h2>
+        <p>
+          Engineers and scientists frequently face the <em>two-language problem</em>: prototyping equations in
+          dynamic languages that silently let unit mismatches, matrix shape bugs, and slow inner loops slip through,
+          only to rewrite performance-critical simulations in C++, Fortran, or Rust.
+        </p>
+        <p>
+          <strong>SciScript</strong> eliminates this divide. You write clean, brace-structured equations that read
+          like a textbook, while a Rust-based compiler verifies every type, physical unit, and tensor dimension
+          ahead of time and emits vectorized native machine code.
+        </p>
+
+        <pre><code class="language-sci">use std.ode
+use std.plot
+
+/// Right-hand side for a damped harmonic oscillator: y = [x (m), v (m/s)]
+fn osc_rhs(t: float[s], y: Vec&lt;float, 2&gt;) -> Vec&lt;float, 2&gt; {
+    let mass      = 2.0
+    let stiffness = 50.0
+    let damping   = 0.8
+    let x = y[0]
+    let v = y[1]
+    [v, -(stiffness * x + damping * v) / mass]
+}
+
+fn main() {
+    let y0 = [0.25, 0.0]
+    let sol = ode.solve(osc_rhs, y0: y0, t_span: (0.0 [s], 6.0 [s]))?
+
+    let fig = plot.figure(title: "Damped Harmonic Oscillator")
+    fig.line(sol.t in [s], sol.y[0] * 100.0, label: "Displacement [cm]")
+    fig.xlabel("Time [s]")
+    fig.ylabel("Position [cm]")
+    fig.save("oscillator.svg")
+}</code></pre>
+
+        <h2>Core Design Pillars</h2>
+        <div class="card-grid">
+          <a class="card" href="types.html">
+            <span class="badge">Static + Inferred</span>
+            <h3>Zero-Clutter Static Typing</h3>
+            <p>Full static type checking with bidirectional Hindley-Milner inference, algebraic data types, traits, and value semantics with copy-on-write.</p>
+          </a>
+          <a class="card" href="units.html">
+            <span class="badge">Zero Runtime Cost</span>
+            <h3>First-Class Physical Units</h3>
+            <p>Dimensions like <code>float[m/s^2]</code> and <code>float[Pa]</code> are checked at compile time and completely erased into raw IEEE-754 floats in machine code.</p>
+          </a>
+          <a class="card" href="tensors.html">
+            <span class="badge">Shape-Safe</span>
+            <h3>Linear Algebra &amp; Tensors</h3>
+            <p>Statically and dynamically shaped vectors, matrices, and N-D tensors with broadcasting (<code>.*</code>), left-division solve (<code>A \ b</code>), and slicing.</p>
+          </a>
+          <a class="card" href="modeling.html">
+            <span class="badge">Compiler-Native</span>
+            <h3>Autodiff &amp; ODE Solvers</h3>
+            <p>Compiler-transformed forward-mode automatic differentiation (dual &amp; vectorized duals) plus native adaptive RK45 ODE integration.</p>
+          </a>
+          <a class="card" href="stdlib-plot.html">
+            <span class="badge">Batteries Included</span>
+            <h3>Rich Engineering Stdlib</h3>
+            <p>Built-in modules for 2D/3D plotting, LAPACK decompositions, stiff/non-stiff ODE solvers, FFT signal processing, statistics, and HDF5/Parquet I/O.</p>
+          </a>
+          <a class="card" href="compiler-link.html">
+            <span class="badge">Rust + LLVM / Cranelift</span>
+            <h3>Native Machine Code</h3>
+            <p>Implemented in Rust: instant JIT execution via Cranelift for scripts and REPL, and SIMD-vectorized AOT binaries via LLVM.</p>
+          </a>
+        </div>
+
+        <h2>Design Trade-offs &amp; Philosophy</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Area</th>
+                <th>SciScript Choice</th>
+                <th>Rationale</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Syntax</strong></td>
+                <td>Curly-brace blocks <code>{ ... }</code>, whitespace-free layout</td>
+                <td>Unambiguous structure, immune to indentation copy-paste errors, clean multi-line expressions and expression blocks.</td>
+              </tr>
+              <tr>
+                <td><strong>Indexing</strong></td>
+                <td>0-based indexing (<code>0..n</code>, <code>0..=n</code>)</td>
+                <td>Eliminates off-by-one friction with Rust/C FFI, FFT bins, and polynomial coefficients.</td>
+              </tr>
+              <tr>
+                <td><strong>Memory Model</strong></td>
+                <td>Value semantics + Copy-on-Write (CoW)</td>
+                <td>No garbage collector pauses and no manual borrow-checker lifetime annotations in user code.</td>
+              </tr>
+              <tr>
+                <td><strong>Errors</strong></td>
+                <td><code>Option&lt;T&gt;</code> &amp; <code>Result&lt;T, E&gt;</code> with <code>?</code></td>
+                <td>No null pointers or hidden exceptions; numerical non-convergence is explicitly handled.</td>
+              </tr>
+              <tr>
+                <td><strong>Units</strong></td>
+                <td>Rational-exponent dimension types</td>
+                <td>Prevents Mars-Climate-Orbiter-style unit errors at compile time with zero runtime overhead.</td>
+              </tr>
+              <tr>
+                <td><strong>Compilation</strong></td>
+                <td>Dual backend: Cranelift + LLVM</td>
+                <td>Sub-second script startup for interactive work; full SIMD/auto-vectorization for heavy sweeps.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout tip">
+          <div class="callout-title">Document Layout</div>
+          <p>
+            This site documents the complete <strong>SciScript Language Specification</strong> (files in <code>/docs</code>).
+            For the Rust compiler architecture, crate choices, IR pipeline, and runtime design, see the
+            <a href="compiler-link.html">Compiler Architecture</a> overview and the <code>/implementation</code> folder.
+          </p>
+        </div>
+      </main>
+    </div>
+  </div>
+  <script src="assets/site-data.js"></script>
+  <script src="assets/app.js"></script>
+</body>
+</html>

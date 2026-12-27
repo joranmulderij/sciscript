@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Language Tour — SciScript Docs</title>
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <div class="layout">
+    <div class="main-wrap">
+      <main class="content">
+        <div class="page-eyebrow">Getting Started</div>
+        <h1>Language Tour</h1>
+        <p class="lead">
+          A five-minute tour of SciScript's brace-delimited syntax, static types, physical units, linear algebra,
+          automatic differentiation, and plotting.
+        </p>
+
+        <h2>1. Bindings, Inference &amp; Units</h2>
+        <p>
+          Local bindings default to immutable via <code>let</code>; use <code>var</code> when mutation is needed.
+          Types and physical dimensions are inferred automatically everywhere inside function bodies, and blocks
+          evaluate to their final expression.
+        </p>
+        <pre><code class="language-sci">use std.constants as consts
+
+fn escape_velocity(mass: float[kg], radius: float[m]) -> float[m/s] {
+    // G has type float[m^3 / (kg * s^2)]
+    let v_sq = 2.0 * consts.G * mass / radius   // inferred: float[m^2/s^2]
+    sqrt(v_sq)                                  // inferred: float[m/s]
+}
+
+fn main() {
+    let m_earth = 5.972e24 [kg]
+    let r_earth = 6371.0 [km]                   // automatically normalized to SI [m]
+
+    let v = escape_velocity(m_earth, r_earth)
+    print("Escape velocity: ${v in [km/s]:.2f} km/s")
+}</code></pre>
+
+        <div class="callout">
+          <div class="callout-title">Compile-Time Safety</div>
+          <p>
+            Passing <code>r_earth</code> and <code>m_earth</code> in swapped order fails to compile immediately:
+            <code>expected float[kg], found float[m]</code>. Units are erased before machine code generation.
+          </p>
+        </div>
+
+        <h2>2. Vectors, Matrices &amp; Linear Solves</h2>
+        <p>
+          Matrices use <code>;</code> to separate rows. Standard <code>*</code> performs linear-algebraic multiplication,
+          while dotted operators (<code>.*</code>, <code>.+</code>, <code>.^</code>) broadcast elementwise.
+          Use <code>\</code> to solve linear systems directly.
+        </p>
+        <pre><code class="language-sci">use std.linalg
+
+fn truss_forces() {
+    // Static 3x3 stiffness matrix: type Mat&lt;float[N/m], 3, 3&gt;
+    let K = [
+         200.0, -100.0,    0.0;
+        -100.0,  200.0, -100.0;
+           0.0, -100.0,  100.0
+    ] [N/m]
+
+    let f = [0.0, 50.0, 100.0] [N]              // Vec&lt;float[N], 3&gt;
+
+    // Solves K * u = f; inferred type: Vec&lt;float[m], 3&gt;
+    let u = K \ f
+
+    // Strain energy: inferred float[J]
+    let energy = 0.5 * dot(f, u)
+    print("Displacements: ${u in [mm]}, Total energy: ${energy}")
+}</code></pre>
+
+        <h2>3. Pipelines, Equations &amp; Functions</h2>
+        <p>
+          Functions can be written as <code>{ ... }</code> blocks or concise single-expression equations with <code>=</code>.
+          The pipe operator <code>|&gt;</code> chains transformations cleanly from left to right.
+        </p>
+        <pre><code class="language-sci">use std.signal
+use std.math.linspace
+
+// One-line mathematical function definition
+fn gaussian(x: float, mu: float = 0.0, sigma: float = 1.0) -> float =
+    exp(-0.5 * ((x - mu) / sigma)^2) / (sigma * sqrt(2.0 * PI))
+
+fn analyze_signal() {
+    let fs = 1000.0 [Hz]
+    let t = linspace(0.0 [s], 1.0 [s], 1000)
+
+    // Elementwise vectorized signal synthesis
+    let raw = sin.(2.0 * PI * 50.0 [Hz] * t) .+ 0.4 * sin.(2.0 * PI * 180.0 [Hz] * t)
+
+    let spectrum = raw
+        |> signal.hann_window()
+        |> signal.butterworth(order: 4, cutoff: 100.0 [Hz], fs: fs)
+        |> signal.rfft(fs: fs)
+
+    let peak_freq = spectrum.dominant_frequency()
+    print("Dominant frequency: ${peak_freq in [Hz]:.1f} Hz")
+}</code></pre>
+
+        <h2>4. Automatic Differentiation</h2>
+        <p>
+          <code>std.autodiff</code> provides exact compiler-generated derivatives — no finite-difference
+          step-size tuning and no symbolic expression bloat.
+        </p>
+        <pre><code class="language-sci">use std.autodiff as ad
+
+fn rosenbrock(v: Vec&lt;float, 2&gt;) -> float {
+    let (x, y) = (v[0], v[1])
+    (1.0 - x)^2 + 100.0 * (y - x^2)^2
+}
+
+fn optimize_step() {
+    let p = [-1.2, 1.0]
+    let g = ad.grad(rosenbrock, p)       // Vec&lt;float, 2&gt;
+    let H = ad.hessian(rosenbrock, p)    // Mat&lt;float, 2, 2&gt;
+    let newton_step = -(H \ g)           // exact Newton direction
+    print("Gradient: ${g}, Step: ${newton_step}")
+}</code></pre>
+
+        <h2>5. Structs, Enums &amp; Pattern Matching</h2>
+        <p>
+          Domain models benefit from algebraic data types so invalid states become unrepresentable.
+        </p>
+        <pre><code class="language-sci">enum BoundaryCondition {
+    Dirichlet(temp: float[K]),
+    Neumann(flux: float[W/m^2]),
+    Convective(h: float[W/(m^2*K)], t_inf: float[K]),
+}
+
+fn surface_flux(bc: BoundaryCondition, t_wall: float[K], k: float[W/(m*K)], dx: float[m]) -> float[W/m^2] {
+    match bc {
+        Dirichlet(t_set)     => -k * (t_wall - t_set) / dx,
+        Neumann(q)           => q,
+        Convective(h, t_inf) => h * (t_wall - t_inf),
+    }
+}</code></pre>
+
+        <h2>6. Running &amp; Compiling</h2>
+        <pre><code class="language-bash"># Run a script immediately via Cranelift JIT
+sciscript run oscillator.sci
+
+# Build a native binary
+sciscript build oscillator.sci -o oscillator
+
+# Launch the interactive REPL
+sciscript repl
+
+# Type-check &amp; verify all units/shapes without running
+sciscript check oscillator.sci</code></pre>
+      </main>
+    </div>
+  </div>
+  <script src="assets/site-data.js"></script>
+  <script src="assets/app.js"></script>
+</body>
+</html>

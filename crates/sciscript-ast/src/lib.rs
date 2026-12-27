@@ -1,0 +1,449 @@
+//! Typed Abstract Syntax Tree for SciScript.
+
+use sciscript_span::Span;
+
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub items: Vec<Item>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Attribute {
+    pub name: String,
+    pub args: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub doc: Option<String>,
+    pub attrs: Vec<Attribute>,
+    pub is_pub: bool,
+    pub kind: ItemKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum ItemKind {
+    Use(UseDecl),
+    Fn(FnDecl),
+    Struct(StructDecl),
+    Enum(EnumDecl),
+    Trait(TraitDecl),
+    Impl(ImplDecl),
+    TypeAlias(TypeAliasDecl),
+    UnitDecl(UnitDecl),
+    DimDecl(DimDecl),
+    Const(ConstDecl),
+}
+
+#[derive(Clone, Debug)]
+pub struct UseDecl {
+    pub path: Vec<String>,
+    pub alias: Option<String>,
+    pub imports: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GenericParam {
+    pub kind: GenericParamKind,
+    pub name: String,
+    pub bound: Option<String>,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+pub enum GenericParamKind {
+    Type,
+    ConstInt,
+    Dim,
+}
+
+#[derive(Clone, Debug)]
+pub struct Param {
+    pub is_mut: bool,
+    pub name: String,
+    pub name_span: Span,
+    pub ty: TypeExpr,
+    pub default: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct FnDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub generics: Vec<GenericParam>,
+    pub params: Vec<Param>,
+    pub ret_ty: Option<TypeExpr>,
+    pub body: Block,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructField {
+    pub doc: Option<String>,
+    pub is_pub: bool,
+    pub name: String,
+    pub name_span: Span,
+    pub ty: TypeExpr,
+    pub default: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub generics: Vec<GenericParam>,
+    pub fields: Vec<StructField>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumVariant {
+    pub name: String,
+    pub fields: Vec<(Option<String>, TypeExpr)>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub generics: Vec<GenericParam>,
+    pub variants: Vec<EnumVariant>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TraitDecl {
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub methods: Vec<FnSignature>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FnSignature {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret_ty: Option<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImplDecl {
+    pub generics: Vec<GenericParam>,
+    pub trait_name: Option<String>,
+    pub target_ty: TypeExpr,
+    pub methods: Vec<FnDecl>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TypeAliasDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub ty: TypeExpr,
+}
+
+#[derive(Clone, Debug)]
+pub struct UnitDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub expr: Expr,
+}
+
+#[derive(Clone, Debug)]
+pub struct DimDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub unit_expr: UnitExpr,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConstDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub ty: TypeExpr,
+    pub value: Expr,
+}
+
+// ---------- Types & Unit Expressions ----------
+
+#[derive(Clone, Debug)]
+pub struct TypeExpr {
+    pub kind: TypeKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum TypeKind {
+    Path {
+        name: String,
+        args: Vec<TypeArg>,
+    },
+    Unit {
+        inner: Box<TypeExpr>,
+        unit: UnitExpr,
+    },
+    Tuple(Vec<TypeExpr>),
+    Fn {
+        params: Vec<TypeExpr>,
+        ret: Box<TypeExpr>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum TypeArg {
+    Type(TypeExpr),
+    ConstInt(i64),
+    Dynamic, // `?`
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum UnitExpr {
+    Atom(String),
+    Mul(Box<UnitExpr>, Box<UnitExpr>),
+    Div(Box<UnitExpr>, Box<UnitExpr>),
+    Pow(Box<UnitExpr>, i16, i16), // numerator, denominator
+}
+
+// ---------- Statements & Blocks ----------
+
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub tail: Option<Box<Expr>>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum StmtKind {
+    Let {
+        pat: Pattern,
+        ty: Option<TypeExpr>,
+        value: Expr,
+    },
+    Var {
+        name: String,
+        name_span: Span,
+        ty: Option<TypeExpr>,
+        value: Expr,
+    },
+    Return(Option<Expr>),
+    Break,
+    Continue,
+    Assert {
+        cond: Expr,
+        message: Option<Expr>,
+    },
+    For {
+        pat: Pattern,
+        iter: Expr,
+        body: Block,
+    },
+    While {
+        cond: Expr,
+        body: Block,
+    },
+    Expr(Expr),
+}
+
+#[derive(Clone, Debug)]
+pub enum Pattern {
+    Ident(String, Span),
+    Wildcard(Span),
+    Tuple(Vec<Pattern>, Span),
+    Variant {
+        name: String,
+        args: Vec<Pattern>,
+        span: Span,
+    },
+    IntLit(i64, Span),
+    BoolLit(bool, Span),
+    StrLit(String, Span),
+}
+
+// ---------- Expressions ----------
+
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+pub enum UnaryOp {
+    Neg,
+    Pos,
+    Not,
+    BitNot,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Solve, // `\`
+    Rem,
+    Pow,
+    // Broadcast elementwise
+    DotAdd,
+    DotSub,
+    DotMul,
+    DotDiv,
+    DotPow,
+    DotEq,
+    DotNe,
+    DotLt,
+    DotLe,
+    DotGt,
+    DotGe,
+    // Comparison & logical
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    Pipe,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+pub enum AssignOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+    DotAddAssign,
+    DotSubAssign,
+    DotMulAssign,
+    DotDivAssign,
+}
+
+#[derive(Clone, Debug)]
+pub struct CallArg {
+    pub name: Option<String>,
+    pub value: Expr,
+}
+
+#[derive(Clone, Debug)]
+pub enum IndexArg {
+    Expr(Expr),
+    FullRange, // `..`
+    Range {
+        start: Option<Expr>,
+        end: Option<Expr>,
+        inclusive: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct MatchArm {
+    pub pat: Pattern,
+    pub guard: Option<Expr>,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum InterpPart {
+    Literal(String),
+    Expr { expr: Expr, format_spec: Option<String> },
+}
+
+#[derive(Clone, Debug)]
+pub enum ExprKind {
+    Int(i64),
+    Float(f64),
+    Imag(f64),
+    Bool(bool),
+    Str(String),
+    InterpStr(Vec<InterpPart>),
+    Bytes(Vec<u8>),
+    Ident(String),
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+    },
+    Binary {
+        op: BinaryOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    Assign {
+        op: AssignOp,
+        target: Box<Expr>,
+        value: Box<Expr>,
+    },
+    UnitAttach {
+        expr: Box<Expr>,
+        unit: UnitExpr,
+    },
+    UnitConvert {
+        expr: Box<Expr>,
+        unit: UnitExpr,
+    },
+    Cast {
+        expr: Box<Expr>,
+        ty: TypeExpr,
+    },
+    Call {
+        callee: Box<Expr>,
+        args: Vec<CallArg>,
+        broadcast: bool,
+    },
+    Field {
+        target: Box<Expr>,
+        name: String,
+        name_span: Span,
+    },
+    Index {
+        target: Box<Expr>,
+        indices: Vec<IndexArg>,
+    },
+    Try(Box<Expr>),
+    Tuple(Vec<Expr>),
+    /// 1D vector `[a, b, c]` or 2D matrix `[a, b; c, d]`
+    Array {
+        rows: Vec<Vec<Expr>>,
+    },
+    /// Mathematical set-builder `[expr | pat in iter, ...]`
+    SetBuilder {
+        body: Box<Expr>,
+        generators: Vec<(Pattern, Expr)>,
+        filter: Option<Box<Expr>>,
+    },
+    Closure {
+        params: Vec<(bool, String, Span, Option<TypeExpr>)>,
+        ret_ty: Option<TypeExpr>,
+        body: Box<Expr>,
+    },
+    Block(Block),
+    If {
+        cond: Box<Expr>,
+        then_branch: Block,
+        else_branch: Option<Box<Expr>>,
+    },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
+    StructInit {
+        path: Vec<String>,
+        fields: Vec<(String, Expr)>,
+    },
+    Range {
+        start: Box<Expr>,
+        end: Box<Expr>,
+        inclusive: bool,
+    },
+}

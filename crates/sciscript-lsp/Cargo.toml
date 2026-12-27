@@ -1,0 +1,12 @@
+[package]
+name = "sciscript-lsp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sciscript-driver.workspace = true
+sciscript-span.workspace = true
+sciscript-diag.workspace = true
+sciscript-ty.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true

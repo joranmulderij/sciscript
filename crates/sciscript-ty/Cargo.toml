@@ -1,0 +1,14 @@
+[package]
+name = "sciscript-ty"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sciscript-span.workspace = true
+sciscript-diag.workspace = true
+sciscript-ast.workspace = true
+sciscript-units.workspace = true
+indexmap.workspace = true
+
+[dev-dependencies]
+sciscript-parser.workspace = true

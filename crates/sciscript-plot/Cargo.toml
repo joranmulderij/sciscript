@@ -1,0 +1,13 @@
+[package]
+name = "sciscript-plot"
+version.workspace = true
+edition.workspace = true
+
+[features]
+interactive = ["ruviz/interactive", "dep:pollster"]
+
+[dependencies]
+ruviz.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+pollster = { workspace = true, optional = true }

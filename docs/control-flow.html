@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Functions, Control Flow &amp; Modules — SciScript Docs</title>
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <div class="layout">
+    <div class="main-wrap">
+      <main class="content">
+        <div class="page-eyebrow">Language Specification</div>
+        <h1>Functions, Control Flow &amp; Modules</h1>
+        <p class="lead">
+          Clean, brace-delimited expression-oriented control flow, named and default arguments, closures,
+          pipelines, and a deterministic module and package system.
+        </p>
+
+        <h2>Functions</h2>
+        <h3>Block &amp; Single-Expression Forms</h3>
+        <pre><code class="language-sci">// Standard block function with named defaults
+fn drag_force(
+    rho: float[kg/m^3],
+    v: float[m/s],
+    area: float[m^2],
+    cd: float = 0.47,
+) -> float[N] {
+    0.5 * rho * v^2 * cd * area
+}
+
+// Concise equation-style function
+fn sigmoid(x: float) -> float = 1.0 / (1.0 + exp(-x))
+
+// Call using positional or named arguments
+let fd1 = drag_force(1.225 [kg/m^3], 30.0 [m/s], 0.05 [m^2])
+let fd2 = drag_force(rho: 1.225 [kg/m^3], v: 30.0 [m/s], area: 0.05 [m^2], cd: 0.28)</code></pre>
+
+        <h3>Closures &amp; Higher-Order Functions</h3>
+        <pre><code class="language-sci">let k = 2.5
+let f = |x: float| exp(-k * x) * cos(x)
+
+// Multi-statement closure with curly braces
+let damped = |x: float| -> float {
+    let env = exp(-k * x)
+    env * cos(x)
+}
+
+// Closures capture outer variables by value (CoW for tensors)
+let integral = integrate.quad(f, 0.0, 10.0)</code></pre>
+
+        <h3>Pipeline Operator (<code>|&gt;</code>)</h3>
+        <p>
+          <code>x |&gt; f(a, b)</code> passes <code>x</code> as the first argument to <code>f(x, a, b)</code>.
+          Use <code>_</code> as a placeholder when piping into a non-first parameter:
+        </p>
+        <pre><code class="language-sci">let rms = raw_samples
+    |> signal.detrend()
+    |> signal.bandpass(low: 10.0 [Hz], high: 200.0 [Hz], fs: 1000.0 [Hz])
+    |> stats.rms()</code></pre>
+
+        <h2>Control Flow</h2>
+        <h3>Conditionals (<code>if</code> / <code>else if</code> / <code>else</code>)</h3>
+        <p><code>if</code> is an expression and evaluates to the final expression of the taken branch:</p>
+        <pre><code class="language-sci">let regime = if reynolds &lt; 2300.0 {
+    "laminar"
+} else if reynolds &lt; 4000.0 {
+    "transitional"
+} else {
+    "turbulent"
+}</code></pre>
+
+        <h3>Loops (<code>for</code>, <code>while</code>, <code>loop</code>)</h3>
+        <pre><code class="language-sci">// Ranges: 0..n (exclusive), 0..=n (inclusive), 0..n:step
+var sum = 0.0
+for i in 1..=100 {
+    sum += 1.0 / (i as float)^2
+}
+
+// Data-race-free parallelism via std.parallel (closures capture by CoW value semantics)
+use std.parallel
+let forces = parallel.map(0..n_particles, |i| compute_force(positions, i))
+
+// While loop with convergence check
+var err = 1.0
+var iter = 0
+while err &gt; 1e-10 &amp;&amp; iter &lt; 1000 {
+    let next_x = fixed_point_step(x)
+    err = norm(next_x - x)
+    x = next_x
+    iter += 1
+}</code></pre>
+
+        <h3>Exhaustive Pattern Matching (<code>match</code>)</h3>
+        <pre><code class="language-sci">match solve_result {
+    Ok(sol) if sol.residual &lt; 1e-9 => print("Converged: ${sol.x}"),
+    Ok(sol)                        => print("Low accuracy residual: ${sol.residual}"),
+    Err(SolverError.SingularMatrix(cond)) => {
+        print("Ill-conditioned: cond=${cond:.2e}")
+    }
+    Err(e) => print("Solver failed: ${e}"),
+}</code></pre>
+
+        <h2>Attributes &amp; Compile-Time Directives</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Attribute</th>
+                <th>Purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>@inline</code> / <code>@noinline</code></td><td>Hint LLVM/Cranelift inlining for inner math kernels.</td></tr>
+              <tr><td><code>@simd</code></td><td>Assert loop vectorization eligibility (emits diagnostic if vectorization fails).</td></tr>
+              <tr><td><code>@test</code></td><td>Mark a function as a unit test discovered by <code>sci test</code>.</td></tr>
+              <tr><td><code>@bench</code></td><td>Mark a benchmark function run by <code>sci bench</code>.</td></tr>
+              <tr><td><code>@fast_math</code></td><td>Permit associative float re-ordering / FMA inside a specific function or block.</td></tr>
+              <tr><td><code>@extern("C")</code></td><td>Declare or export a C-ABI foreign function.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2>Modules &amp; Packages</h2>
+        <p>
+          Every <code>.sci</code> file defines a module matching its path relative to <code>src/</code>.
+          Inline submodules use <code>mod name { ... }</code>. Items are private by default and exported with <code>pub</code>.
+        </p>
+        <pre><code class="language-sci">// Importing modules and symbols
+use std.linalg
+use std.math.{sin, cos, PI}
+use std.plot as plt
+use super.materials.Material
+
+pub fn beam_deflection(load: float[N], length: float[m], mat: Material, inertia: float[m^4]) -> float[m] {
+    (load * length^3) / (3.0 * mat.youngs_modulus * inertia)
+}</code></pre>
+
+        <h3>Project Manifest (<code>sci.toml</code>)</h3>
+        <p>Multi-file engineering projects use a clean declarative manifest:</p>
+        <pre><code class="language-toml">[package]
+name = "aero-sim"
+version = "0.2.0"
+edition = "2026"
+
+[dependencies]
+airfoils = "1.4"
+thermo-tables = { git = "https://github.com/example/thermo-tables.git", tag = "v0.3.1" }
+
+[build]
+target-cpu = "native"
+blas = "faer"       # options: "faer" (pure Rust), "openblas", "accelerate", "mkl"</code></pre>
+      </main>
+    </div>
+  </div>
+  <script src="assets/site-data.js"></script>
+  <script src="assets/app.js"></script>
+</body>
+</html>

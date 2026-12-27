@@ -1,0 +1,8 @@
+[package]
+name = "sciscript-units"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sciscript-ast.workspace = true
+indexmap.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "sciscript-mir"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sciscript-ast.workspace = true
+sciscript-ty.workspace = true
+sciscript-units.workspace = true
+indexmap.workspace = true

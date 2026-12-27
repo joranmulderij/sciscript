@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lexical &amp; Syntax Grammar — SciScript Docs</title>
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <div class="layout">
+    <div class="main-wrap">
+      <main class="content">
+        <div class="page-eyebrow">Language Specification</div>
+        <h1>Lexical &amp; Syntax Grammar</h1>
+        <p class="lead">
+          Complete lexical rules, brace-delimited block structure, operator precedence, and formal EBNF grammar for SciScript source files (<code>.sci</code>).
+        </p>
+
+        <h2>Source Encoding &amp; Free-Form Layout</h2>
+        <ul>
+          <li>Source files are UTF-8 encoded with the <code>.sci</code> extension.</li>
+          <li><strong>No significant whitespace:</strong> All blocks (<code>fn</code>, <code>struct</code>, <code>enum</code>, <code>trait</code>, <code>impl</code>, <code>if</code>, <code>for</code>, <code>while</code>, <code>match</code>) are delimited explicitly with curly braces <code>{ ... }</code>. Indentation is purely stylistic and never changes program semantics.</li>
+          <li><strong>Statement termination:</strong> Statements are separated by newlines or optional semicolons <code>;</code>. Semicolons are only required when placing multiple statements on the same line (<code>let x = 1; let y = 2</code>).</li>
+          <li><strong>Line continuation:</strong> A line ending in a binary operator (<code>+</code>, <code>*</code>, <code>|&gt;</code>, etc.) or inside <code>(...)</code> or <code>[...]</code> continues cleanly onto the next line.</li>
+          <li><strong>Expression-oriented blocks:</strong> Every <code>{ ... }</code> block evaluates to the value of its final expression (unless terminated by a semicolon or an explicit <code>return</code>).</li>
+        </ul>
+
+        <h2>Comments</h2>
+        <pre><code class="language-sci">// Single-line comment
+/// Documentation comment attached to the following declaration (supports Markdown &amp; LaTeX)
+/* Multi-line block comment
+   /* Block comments nest cleanly */
+*/</code></pre>
+
+        <h2>Identifiers &amp; Keywords</h2>
+        <p>
+          Identifiers start with a Unicode letter (including Greek mathematical symbols such as <code>α</code>, <code>β</code>, <code>Δ</code>, <code>ω</code>, <code>θ</code>, <code>ρ</code>) or <code>_</code>, followed by letters, digits, or <code>_</code>.
+        </p>
+        <div class="callout tip">
+          <div class="callout-title">Unicode Math Identifiers</div>
+          <p>
+            Greek letters and subscript characters (e.g., <code>ω_n</code>, <code>θ</code>, <code>Δt</code>) are valid identifiers,
+            allowing equations like <code>let ω_n = sqrt(k / m)</code> while remaining 100% optional for ASCII-only workflows.
+          </p>
+        </div>
+
+        <h3>Reserved Keywords</h3>
+        <pre><code class="language-text">as       assert   break    const    continue dim      else     enum
+false    fn       for      if       impl     in       let      loop
+match    mod      mut      pub      return   struct   trait    true
+type     unit     use      var      where    while</code></pre>
+
+        <h3>Contextual Keywords</h3>
+        <p>
+          <code>self</code>, <code>Self</code>, <code>super</code>.
+        </p>
+
+        <h2>Literals</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Kind</th>
+                <th>Examples</th>
+                <th>Default Type</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Integer</td>
+                <td><code>42</code>, <code>1_000_000</code>, <code>0xff</code>, <code>0b1010_0110</code>, <code>0o755</code></td>
+                <td><code>int</code> (64-bit signed)</td>
+              </tr>
+              <tr>
+                <td>Floating-point</td>
+                <td><code>3.14159</code>, <code>6.022e23</code>, <code>1.5e-9</code></td>
+                <td><code>float</code> (64-bit IEEE-754 double)</td>
+              </tr>
+              <tr>
+                <td>Imaginary / Complex</td>
+                <td><code>3.0i</code>, <code>1.0 + 2.5i</code>, <code>0.5e-3i</code></td>
+                <td><code>complex</code> (64-bit real &amp; imag pair)</td>
+              </tr>
+              <tr>
+                <td>Quantity (Numeric + Unit)</td>
+                <td><code>9.81 [m/s^2]</code>, <code>300 [K]</code>, <code>4.7 [kΩ]</code></td>
+                <td><code>float[Dim]</code></td>
+              </tr>
+              <tr>
+                <td>Boolean</td>
+                <td><code>true</code>, <code>false</code></td>
+                <td><code>bool</code></td>
+              </tr>
+              <tr>
+                <td>String &amp; Interpolated String</td>
+                <td><code>"hello"</code>, <code>'world'</code>, <code>"v = ${v:.3f} m/s"</code>, <code>'x = ${x}'</code>, <code>r"raw\npath"</code>, <code>r'raw'</code></td>
+                <td><code>str</code> (UTF-8, SSO; single or double quotes, no separate <code>char</code> type)</td>
+              </tr>
+              <tr>
+                <td>Bytes</td>
+                <td><code>b"\x89PNG\r\n"</code>, <code>b'raw'</code></td>
+                <td><code>bytes</code> (packed raw byte buffer)</td>
+              </tr>
+              <tr>
+                <td>Vector / Matrix</td>
+                <td><code>[1.0, 2.0, 3.0]</code>, <code>[1, 2; 3, 4]</code></td>
+                <td><code>Vec&lt;T, N&gt;</code>, <code>Mat&lt;T, R, C&gt;</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2>Operator Precedence &amp; Associativity</h2>
+        <p>Listed from highest precedence (tightest binding) to lowest:</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Level</th>
+                <th>Operators</th>
+                <th>Description</th>
+                <th>Associativity</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td>1</td><td><code>x.field</code>, <code>f(...)</code>, <code>a[i]</code>, <code>expr?</code></td><td>Member access, call, index/slice, error propagation</td><td>Left</td></tr>
+              <tr><td>2</td><td><code>expr [unit]</code></td><td>Unit literal attachment</td><td>Postfix</td></tr>
+              <tr><td>3</td><td><code>^</code>, <code>.^</code></td><td>Power, elementwise power</td><td>Right</td></tr>
+              <tr><td>4</td><td><code>-x</code>, <code>+x</code>, <code>!x</code>, <code>~x</code></td><td>Unary negation, plus, logical not, bitwise not</td><td>Right</td></tr>
+              <tr><td>5</td><td><code>as</code>, <code>in</code></td><td>Numeric cast, unit conversion (<code>v in [km/h]</code>)</td><td>Left</td></tr>
+              <tr><td>6</td><td><code>*</code>, <code>/</code>, <code>\</code>, <code>%</code>, <code>.*</code>, <code>./</code></td><td>Mul, div, linear solve, mod, broadcasted mul/div</td><td>Left</td></tr>
+              <tr><td>7</td><td><code>+</code>, <code>-</code>, <code>.+</code>, <code>.-</code></td><td>Add, sub, broadcasted add/sub</td><td>Left</td></tr>
+              <tr><td>8</td><td><code>..</code>, <code>..=</code>, <code>..:</code></td><td>Exclusive, inclusive, and strided ranges</td><td>Non-assoc</td></tr>
+              <tr><td>9</td><td><code>|&gt;</code></td><td>Function pipeline</td><td>Left</td></tr>
+              <tr><td>10</td><td><code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>.==</code>, <code>.&lt;</code> ...</td><td>Comparisons &amp; elementwise comparisons</td><td>Non-assoc</td></tr>
+              <tr><td>11</td><td><code>&amp;&amp;</code></td><td>Short-circuit logical AND</td><td>Left</td></tr>
+              <tr><td>12</td><td><code>||</code></td><td>Short-circuit logical OR</td><td>Left</td></tr>
+              <tr><td>13</td><td><code>=</code>, <code>+=</code>, <code>-=</code>, <code>*=</code>, <code>/=</code>, <code>.+=</code>, <code>.*=</code></td><td>Assignment &amp; compound assignment</td><td>Right</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout warn">
+          <div class="callout-title">Precedence of Unary Minus and Power</div>
+          <p>
+            Following standard mathematical convention, <code>-x^2</code> parses as <code>-(x^2)</code>,
+            not <code>(-x)^2</code>. However, <code>2^-3</code> parses as <code>2^(-3)</code> because unary
+            operators are permitted on the right-hand operand of <code>^</code>.
+          </p>
+        </div>
+
+        <h2>Formal EBNF Grammar</h2>
+        <p>
+          Below is the core context-free grammar of SciScript. Tokens in <code>UPPERCASE</code> are produced by the lexer.
+          <code>SEP</code> matches either a newline (outside continuation contexts) or an explicit <code>;</code>.
+        </p>
+        <pre><code class="language-ebnf">Program         = { Item [ SEP ] } EOF ;
+
+Item            = { Attribute } [ "pub" ] (
+                    UseDecl | ModDecl | FnDecl | StructDecl | EnumDecl
+                  | TraitDecl | ImplDecl | TypeAlias | UnitDecl | DimDecl
+                  | ConstDecl
+                  ) ;
+
+Attribute       = "@" IDENT [ "(" ArgList ")" ] ;
+
+UseDecl         = "use" ModPath [ "as" IDENT | "." "{" IdentList "}" ] ;
+ModDecl         = "mod" IDENT [ "{" { Item } "}" ] ;
+ModPath         = IDENT { "." IDENT } ;
+
+FnDecl          = "fn" IDENT [ GenericParams ] "(" [ ParamList ] ")"
+                  [ "->" Type ] [ WhereClause ]
+                  ( "=" Expr | Block ) ;
+
+ParamList       = Param { "," Param } [ "," ] ;
+Param           = [ "mut" ] IDENT ":" Type [ "=" Expr ] ;
+
+StructDecl      = "struct" IDENT [ GenericParams ] [ WhereClause ]
+                  "{" { FieldDecl [ "," | SEP ] } "}" ;
+FieldDecl       = [ "pub" ] IDENT ":" Type [ "=" Expr ] ;
+
+EnumDecl        = "enum" IDENT [ GenericParams ] [ WhereClause ]
+                  "{" { VariantDecl [ "," | SEP ] } "}" ;
+VariantDecl     = IDENT [ "(" [ ParamList | TypeList ] ")" ] ;
+
+TraitDecl       = "trait" IDENT [ GenericParams ] [ ":" TraitBounds ]
+                  "{" { TraitItem } "}" ;
+ImplDecl        = "impl" [ GenericParams ] [ Type "for" ] Type [ WhereClause ]
+                  "{" { FnDecl } "}" ;
+
+UnitDecl        = "unit" IDENT "=" Expr ;
+DimDecl         = "dim" IDENT "=" UnitExpr ;
+
+Block           = "{" { Stmt [ SEP ] } [ Expr ] "}" ;
+
+Stmt            = LetStmt | VarStmt | ConstDecl | ReturnStmt | BreakStmt
+                | ContinueStmt | AssertStmt | ForStmt | WhileStmt | LoopStmt
+                | ExprStmt ;
+
+LetStmt         = "let" Pattern [ ":" Type ] "=" Expr ;
+VarStmt         = "var" IDENT [ ":" Type ] "=" Expr ;
+ConstDecl       = "const" IDENT ":" Type "=" Expr ;
+ReturnStmt      = "return" [ Expr ] ;
+AssertStmt      = "assert" Expr [ "," Expr ] ;
+ForStmt         = "for" Pattern "in" Expr Block ;
+WhileStmt       = "while" Expr Block ;
+LoopStmt        = "loop" Block ;
+
+Expr            = AssignExpr ;
+AssignExpr      = PipeExpr [ AssignOp AssignExpr ] ;
+PipeExpr        = LogicOrExpr { "|>" LogicOrExpr } ;
+LogicOrExpr     = LogicAndExpr { "||" LogicAndExpr } ;
+LogicAndExpr    = CompareExpr { "&&" CompareExpr } ;
+CompareExpr     = RangeExpr [ CompareOp RangeExpr ] ;
+RangeExpr       = AddExpr [ (".." | "..=") AddExpr [ ":" AddExpr ] ] ;
+AddExpr         = MulExpr { ("+" | "-" | ".+" | ".-") MulExpr } ;
+MulExpr         = CastExpr { ("*" | "/" | "\\" | "%" | ".*" | "./") CastExpr } ;
+CastExpr        = UnaryExpr { ("as" Type | "in" "[" UnitExpr "]") } ;
+UnaryExpr       = ("-" | "+" | "!" | "~") UnaryExpr | PowExpr ;
+PowExpr         = PostfixExpr [ ("^" | ".^") UnaryExpr ] ;
+
+PostfixExpr     = PrimaryExpr {
+                    "." IDENT
+                  | "(" [ ArgList ] ")"
+                  | "[" IndexList "]"
+                  | "[" UnitExpr "]"
+                  | "?"
+                  } ;
+
+PrimaryExpr     = LITERAL | IDENT | "(" Expr ")" | TupleExpr
+                | ArrayOrMatExpr | SetBuilderExpr | ClosureExpr
+                | IfExpr | MatchExpr | Block | StructInit ;
+
+ArrayOrMatExpr  = "[" [ MatRow { ";" MatRow } ] "]" ;
+MatRow          = Expr { "," Expr } ;
+SetBuilderExpr  = "[" Expr "|" Generator { "," Generator } "]" ;
+Generator       = Pattern "in" Expr | Expr ;
+ClosureExpr     = "|" [ ClosureParams ] "|" [ "->" Type ] ( Expr | Block ) ;
+StructInit      = TypePath "{" [ FieldInit { "," FieldInit } [ "," ] ] "}" ;
+FieldInit       = IDENT ":" Expr ;
+
+IfExpr          = "if" Expr Block { "else" "if" Expr Block } [ "else" Block ] ;
+MatchExpr       = "match" Expr "{" { MatchArm [ "," ] } "}" ;
+MatchArm        = Pattern [ "if" Expr ] "=>" ( Expr | Block ) ;
+
+Type            = TypePath [ "[" UnitExpr "]" ]
+                | "(" [ Type { "," Type } ] ")"
+                | "fn" "(" [ TypeList ] ")" [ "->" Type ] ;
+TypePath        = IDENT [ "<" TypeArg { "," TypeArg } ">" ] ;
+TypeArg         = Type | ConstExpr | "?" ;
+
+UnitExpr        = UnitTerm { ("*" | "/" | "·") UnitTerm } ;
+UnitTerm        = UnitAtom [ "^" [ "-" ] INT [ "/" INT ] ] ;
+UnitAtom        = IDENT | "(" UnitExpr ")" ;</code></pre>
+
+        <h2>Lexical Disambiguation Rules</h2>
+        <ul>
+          <li><strong>Indexing vs. Unit Attachment:</strong> <code>expr[i]</code> with <em>no whitespace</em> before <code>[</code> is always indexing/slicing. A numeric literal or expression followed by whitespace and <code>[unit]</code> (e.g., <code>9.81 [m/s^2]</code>, <code>[1, 2, 3] [mm]</code>), or a type followed by <code>[unit]</code> (e.g., <code>float[m/s]</code>), parses as a unit attachment.</li>
+          <li><strong>Matrix Rows vs. Set-Builder Comprehensions:</strong> Inside <code>[...]</code>, commas separate elements within a row and semicolons <code>;</code> separate matrix rows. A vertical bar <code>|</code> after the first expression introduces a mathematical set-builder array comprehension (e.g., <code>[x^2 | x in 0..10]</code>).</li>
+          <li><strong>Struct Literals vs. Blocks:</strong> Struct literals <code>TypeName { field: val }</code> are unambiguous inside expressions; inside an <code>if</code> or <code>while</code> condition, wrap a struct literal in parentheses if needed (just like Rust).</li>
+        </ul>
+      </main>
+    </div>
+  </div>
+  <script src="assets/site-data.js"></script>
+  <script src="assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+[package]
+name = "sciscript-codegen"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sciscript-mir.workspace = true
+sciscript-rt.workspace = true
+cranelift-codegen.workspace = true
+cranelift-frontend.workspace = true
+cranelift-module.workspace = true
+cranelift-jit.workspace = true
+cranelift-object.workspace = true
+cranelift-native.workspace = true
+indexmap.workspace = true

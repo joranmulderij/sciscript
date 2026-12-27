@@ -1,0 +1,84 @@
+{
+  "name": "sciscript",
+  "displayName": "SciScript",
+  "description": "Syntax highlighting, live SI unit & static type diagnostics, rename, go-to-definition, find references, inlay hints, completions, and runner for SciScript (.sci)",
+  "version": "0.1.0",
+  "publisher": "sciscript",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "activationEvents": [
+    "onLanguage:sciscript"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "sciscript",
+        "aliases": [
+          "SciScript",
+          "sciscript"
+        ],
+        "extensions": [
+          ".sci"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "sciscript",
+        "scopeName": "source.sciscript",
+        "path": "./syntaxes/sciscript.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "sciscript.runFile",
+        "title": "SciScript: Run Current File",
+        "icon": "$(play)"
+      },
+      {
+        "command": "sciscript.checkFile",
+        "title": "SciScript: Check Current File"
+      },
+      {
+        "command": "sciscript.testFile",
+        "title": "SciScript: Test Current File"
+      },
+      {
+        "command": "sciscript.restartServer",
+        "title": "SciScript: Restart Language Server"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "when": "resourceLangId == sciscript",
+          "command": "sciscript.runFile",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "SciScript",
+      "properties": {
+        "sciscript.serverPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the `sciscript` binary. Leave empty to auto-detect from workspace target/, ~/.cargo/bin, or PATH."
+        },
+        "sciscript.inlayHints.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show inferred type and physical unit inlay hints next to `let` and `var` bindings."
+        }
+      }
+    }
+  }
+}

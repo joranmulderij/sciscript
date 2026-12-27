@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>std.linalg &amp; std.math — SciScript Docs</title>
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <div class="layout">
+    <div class="main-wrap">
+      <main class="content">
+        <div class="page-eyebrow">Standard Library</div>
+        <h1><code>std.linalg</code>, <code>std.math</code> &amp; <code>std.constants</code></h1>
+        <p class="lead">
+          Core mathematical functions, special functions, physical constants with exact SI units,
+          dense/sparse matrix decompositions, and eigenvalue solvers.
+        </p>
+
+        <h2><code>std.math</code> — Elementary &amp; Special Functions</h2>
+        <p>
+          All scalar functions in <code>std.math</code> work polymorphically on <code>float</code>,
+          <code>complex</code>, and autodiff <code>Dual</code>, and broadcast across tensors via <code>f.(x)</code>.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Category</th>
+                <th>Functions</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td>Trigonometric</td><td><code>sin</code>, <code>cos</code>, <code>tan</code>, <code>asin</code>, <code>acos</code>, <code>atan</code>, <code>atan2</code>, <code>sinh</code>, <code>cosh</code>, <code>tanh</code></td></tr>
+              <tr><td>Exponential / Log</td><td><code>exp</code>, <code>exp2</code>, <code>expm1</code>, <code>ln</code>, <code>log2</code>, <code>log10</code>, <code>ln1p</code>, <code>sqrt</code>, <code>cbrt</code>, <code>hypot</code></td></tr>
+              <tr><td>Special Functions</td><td><code>erf</code>, <code>erfc</code>, <code>gamma</code>, <code>lgamma</code>, <code>beta</code>, <code>bessel_j</code>, <code>bessel_y</code>, <code>bessel_i</code>, <code>bessel_k</code>, <code>legendre</code></td></tr>
+              <tr><td>Array Builders</td><td><code>zeros</code>, <code>ones</code>, <code>full</code>, <code>eye</code>, <code>diag</code>, <code>linspace</code>, <code>logspace</code>, <code>meshgrid</code></td></tr>
+              <tr><td>Reductions</td><td><code>sum</code>, <code>prod</code>, <code>min</code>, <code>max</code>, <code>argmin</code>, <code>argmax</code>, <code>cumsum</code>, <code>diff</code>, <code>norm</code></td></tr>
+              <tr><td>Polynomials</td><td><code>polyval</code>, <code>polyfit</code>, <code>polyroots</code>, <code>polyder</code>, <code>polyint</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2><code>std.constants</code> — CODATA Physical Constants</h2>
+        <p>Every constant in <code>std.constants</code> is typed with its exact SI dimension:</p>
+        <pre><code class="language-sci">use std.constants as c
+
+c.G          // 6.67430e-11       [m^3 / (kg * s^2)]   Gravitational constant
+c.C          // 299_792_458.0     [m/s]                Speed of light in vacuum
+c.H          // 6.62607015e-34    [J*s]                Planck constant
+c.HBAR       // 1.054571817e-34   [J*s]                Reduced Planck constant
+c.K_B        // 1.380649e-23      [J/K]                Boltzmann constant
+c.N_A        // 6.02214076e23     [1/mol]              Avogadro constant
+c.R_GAS      // 8.314462618       [J/(mol*K)]          Molar gas constant
+c.E_CHARGE   // 1.602176634e-19   [C]                  Elementary charge
+c.EPS_0      // 8.8541878128e-12  [F/m]                Vacuum permittivity
+c.MU_0       // 1.25663706212e-6  [H/m]                Vacuum permeability
+c.G_0        // 9.80665           [m/s^2]              Standard gravity
+c.SIGMA_SB   // 5.670374419e-8    [W/(m^2*K^4)]        Stefan-Boltzmann constant</code></pre>
+
+        <h2><code>std.linalg</code> — Dense &amp; Sparse Linear Algebra</h2>
+        <p>
+          Backed by native high-performance BLAS/LAPACK kernels (pure-Rust <code>faer</code> by default,
+          with optional OpenBLAS / Apple Accelerate / Intel MKL linking via <code>sci.toml</code>).
+        </p>
+
+        <h3>Matrix Decompositions</h3>
+        <pre><code class="language-sci">use std.linalg
+
+fn modal_analysis&lt;const N: int&gt;(K: Mat&lt;float[N/m], N, N&gt;, M: Mat&lt;float[kg], N, N&gt;) {
+    // Generalized symmetric eigenvalue problem: K * phi = omega^2 * M * phi
+    let (lambda, modes) = linalg.eigh_generalized(K, M)?
+    let natural_freqs = sqrt.(lambda) / (2.0 * PI)     // Vec&lt;float[Hz], N&gt;
+
+    // Common decompositions return strongly typed factor structs
+    let lu   = linalg.lu(A)               // LU with partial pivoting (lu.solve(b))
+    let qr   = linalg.qr(A)               // QR factorization (least squares)
+    let svd  = linalg.svd(A)              // svd.U, svd.S, svd.Vt
+    let chol = linalg.cholesky(SPD)?      // Result&lt;Cholesky, NotPositiveDefinite&gt;
+    let sch  = linalg.schur(A)            // Real/complex Schur form
+}</code></pre>
+
+        <h3>Linear System Solvers &amp; Sparse Matrices</h3>
+        <pre><code class="language-sci">use std.linalg.{SparseMat, Triplet, cg, gmres}
+
+fn solve_fem_mesh(n: int, triplets: Vec&lt;Triplet&lt;float&gt;, ?&gt;, rhs: Vec&lt;float, ?&gt;) -> Result&lt;Vec&lt;float, ?&gt;, SolverError&gt; {
+    let K_sparse = SparseMat.from_triplets(n, n, triplets)
+
+    // Preconditioned Conjugate Gradient for symmetric positive-definite systems
+    let sol = cg(K_sparse, rhs, precond: linalg.Precond.IncompleteCholesky, tol: 1e-10)?
+    Ok(sol.x)
+}</code></pre>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Function</th>
+                <th>Description</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>A \ b</code> / <code>linalg.solve(A, b)</code></td><td>Direct solve (auto-dispatches Cholesky, LU, or QR least squares)</td></tr>
+              <tr><td><code>linalg.lu / qr / cholesky / svd</code></td><td>Reusable matrix factorizations</td></tr>
+              <tr><td><code>linalg.eig / eigh / eigh_generalized</code></td><td>General and Hermitian/symmetric eigenvalue decompositions</td></tr>
+              <tr><td><code>linalg.det / trace / rank / cond / pinv</code></td><td>Matrix invariants, condition number, Moore-Penrose pseudoinverse</td></tr>
+              <tr><td><code>linalg.expm / logm / sqrtm</code></td><td>Matrix exponential (Pad&eacute; scaling &amp; squaring), log, square root</td></tr>
+              <tr><td><code>linalg.cg / bicgstab / gmres / sparse_lu</code></td><td>Iterative and direct sparse linear solvers</td></tr>
+              <tr><td><code>linalg.einsum</code></td><td>Compile-time checked tensor contraction</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </main>
+    </div>
+  </div>
+  <script src="assets/site-data.js"></script>
+  <script src="assets/app.js"></script>
+</body>
+</html>
