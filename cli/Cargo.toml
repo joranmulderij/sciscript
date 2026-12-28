@@ -10,6 +10,6 @@ path = "src/main.rs"
 [dependencies]
 sciscript-driver.workspace = true
 sciscript-lsp.workspace = true
-sciscript-plot = { path = "../../stdlib/plot", features = ["interactive"] }
+sciscript-plot = { path = "../stdlib/plot", features = ["interactive"] }
 serde_json.workspace = true
 clap.workspace = true

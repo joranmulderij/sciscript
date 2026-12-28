@@ -1,19 +1,19 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/sciscript-span",
-    "crates/sciscript-diag",
-    "crates/sciscript-lexer",
-    "crates/sciscript-ast",
-    "crates/sciscript-parser",
-    "crates/sciscript-units",
-    "crates/sciscript-ty",
-    "crates/sciscript-mir",
-    "crates/sciscript-rt",
-    "crates/sciscript-codegen",
-    "crates/sciscript-driver",
-    "crates/sciscript-lsp",
-    "crates/sciscript-cli",
+    "compiler/span",
+    "compiler/diag",
+    "compiler/lexer",
+    "compiler/ast",
+    "compiler/parser",
+    "compiler/units",
+    "compiler/ty",
+    "compiler/mir",
+    "compiler/codegen",
+    "compiler/driver",
+    "runtime",
+    "cli",
+    "lsp",
     "stdlib",
     "stdlib/linalg",
     "stdlib/ode",
@@ -26,19 +26,19 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
-# Compiler & core runtime crates
-sciscript-span = { path = "crates/sciscript-span" }
-sciscript-diag = { path = "crates/sciscript-diag" }
-sciscript-lexer = { path = "crates/sciscript-lexer" }
-sciscript-ast = { path = "crates/sciscript-ast" }
-sciscript-parser = { path = "crates/sciscript-parser" }
-sciscript-units = { path = "crates/sciscript-units" }
-sciscript-ty = { path = "crates/sciscript-ty" }
-sciscript-mir = { path = "crates/sciscript-mir" }
-sciscript-rt = { path = "crates/sciscript-rt" }
-sciscript-codegen = { path = "crates/sciscript-codegen" }
-sciscript-driver = { path = "crates/sciscript-driver" }
-sciscript-lsp = { path = "crates/sciscript-lsp" }
+# Compiler, runtime, and tooling crates
+sciscript-span = { path = "compiler/span" }
+sciscript-diag = { path = "compiler/diag" }
+sciscript-lexer = { path = "compiler/lexer" }
+sciscript-ast = { path = "compiler/ast" }
+sciscript-parser = { path = "compiler/parser" }
+sciscript-units = { path = "compiler/units" }
+sciscript-ty = { path = "compiler/ty" }
+sciscript-mir = { path = "compiler/mir" }
+sciscript-codegen = { path = "compiler/codegen" }
+sciscript-driver = { path = "compiler/driver" }
+sciscript-rt = { path = "runtime" }
+sciscript-lsp = { path = "lsp" }
 
 # Standard library packages (`stdlib/`)
 sciscript-stdlib = { path = "stdlib" }
