@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 154" width="440" height="154" role="img" aria-label="First-Class Physical Units">
+  <defs>
+    <linearGradient id="bg-units-dark" x1="0" y1="0" x2="440" y2="154" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#131d33"/>
+      <stop offset="100%" stop-color="#0d1526"/>
+    </linearGradient>
+    <linearGradient id="bar-units-dark" x1="0" y1="0" x2="440" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#2dd4bf"/>
+    </linearGradient>
+    <clipPath id="clip-units-dark">
+      <rect x="1" y="1" width="438" height="152" rx="15"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#clip-units-dark)">
+    <rect x="1" y="1" width="438" height="152" rx="15" fill="url(#bg-units-dark)"/>
+    <rect x="1" y="1" width="438" height="3.5" fill="url(#bar-units-dark)" opacity="0.85"/>
+    <circle cx="414" cy="24" r="54" fill="#38bdf8" opacity="0.08"/>
+  </g>
+  <rect x="1" y="1" width="438" height="152" rx="15" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+
+  <rect x="22" y="22" width="153" height="24" rx="12" fill="#0c2a42" stroke="#1e496e" stroke-width="1"/>
+  <text x="34" y="38" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#38bdf8">ZERO RUNTIME COST</text>
+
+  <text x="22" y="76" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, sans-serif" font-size="19" font-weight="700" letter-spacing="-0.3" fill="#f8fafc">First-Class Physical Units</text>
+
+  <text x="22" y="104" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, sans-serif" font-size="13.5" fill="#94a3b8">8-axis rational SI dimensions, 14 prefixes,</text>
+  <text x="22" y="124" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, sans-serif" font-size="13.5" fill="#94a3b8">affine degC/degF &amp; custom dim/unit — erased to f64.</text>
+</svg>

@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 154" width="440" height="154" role="img" aria-label="Fast JIT, Native AOT &amp; IDE">
+  <defs>
+    <linearGradient id="bg-tooling-dark" x1="0" y1="0" x2="440" y2="154" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#131d33"/>
+      <stop offset="100%" stop-color="#0d1526"/>
+    </linearGradient>
+    <linearGradient id="bar-tooling-dark" x1="0" y1="0" x2="440" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#2dd4bf"/>
+    </linearGradient>
+    <clipPath id="clip-tooling-dark">
+      <rect x="1" y="1" width="438" height="152" rx="15"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#clip-tooling-dark)">
+    <rect x="1" y="1" width="438" height="152" rx="15" fill="url(#bg-tooling-dark)"/>
+    <rect x="1" y="1" width="438" height="3.5" fill="url(#bar-tooling-dark)" opacity="0.85"/>
+    <circle cx="414" cy="24" r="54" fill="#2dd4bf" opacity="0.08"/>
+  </g>
+  <rect x="1" y="1" width="438" height="152" rx="15" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+
+  <rect x="22" y="22" width="191" height="24" rx="12" fill="#0b2e2c" stroke="#134e4a" stroke-width="1"/>
+  <text x="34" y="38" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#2dd4bf">CRANELIFT + 17-CAP LSP</text>
+
+  <text x="22" y="76" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, sans-serif" font-size="19" font-weight="700" letter-spacing="-0.3" fill="#f8fafc">Fast JIT, Native AOT &amp; IDE</text>
+
+  <text x="22" y="104" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, sans-serif" font-size="13.5" fill="#94a3b8">Instant run/test/repl, standalone native build,</text>
+  <text x="22" y="124" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, sans-serif" font-size="13.5" fill="#94a3b8">unit-aware hover/inlay hints &amp; VS Code extension.</text>
+</svg>

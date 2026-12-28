@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 154" width="440" height="154" role="img" aria-label="Autodiff &amp; Adaptive ODEs">
+  <defs>
+    <linearGradient id="bg-autodiff-light" x1="0" y1="0" x2="440" y2="154" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#f8fafc"/>
+    </linearGradient>
+    <linearGradient id="bar-autodiff-light" x1="0" y1="0" x2="440" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#0d9488"/>
+    </linearGradient>
+    <clipPath id="clip-autodiff-light">
+      <rect x="1" y="1" width="438" height="152" rx="15"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#clip-autodiff-light)">
+    <rect x="1" y="1" width="438" height="152" rx="15" fill="url(#bg-autodiff-light)"/>
+    <rect x="1" y="1" width="438" height="3.5" fill="url(#bar-autodiff-light)" opacity="0.85"/>
+    <circle cx="414" cy="24" r="54" fill="#0284c7" opacity="0.05"/>
+  </g>
+  <rect x="1" y="1" width="438" height="152" rx="15" fill="none" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <rect x="22" y="22" width="138" height="24" rx="12" fill="#e0f2fe" stroke="#bae6fd" stroke-width="1"/>
+  <text x="34" y="38" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#0284c7">COMPILER-NATIVE</text>
+
+  <text x="22" y="76" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, sans-serif" font-size="19" font-weight="700" letter-spacing="-0.3" fill="#0f172a">Autodiff &amp; Adaptive ODEs</text>
+
+  <text x="22" y="104" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, sans-serif" font-size="13.5" fill="#475569">MIR-synthesized forward-mode ad.deriv with units,</text>
+  <text x="22" y="124" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, sans-serif" font-size="13.5" fill="#475569">Dormand-Prince RK45 (std.ode) &amp; ruviz 2D plots.</text>
+</svg>

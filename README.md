@@ -21,6 +21,64 @@
 
 ---
 
+## Core Capabilities
+
+<p align="center">
+  <a href="https://sciscript.org/units.html">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/images/tiles/units-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="assets/images/tiles/units-light.svg" />
+      <img alt="First-Class Physical Units" src="assets/images/tiles/units-light.svg" width="48.5%" />
+    </picture>
+  </a>
+  &nbsp;
+  <a href="https://sciscript.org/tensors.html">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/images/tiles/linalg-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="assets/images/tiles/linalg-light.svg" />
+      <img alt="Linear Algebra &amp; Broadcasting" src="assets/images/tiles/linalg-light.svg" width="48.5%" />
+    </picture>
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://sciscript.org/autodiff.html">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/images/tiles/autodiff-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="assets/images/tiles/autodiff-light.svg" />
+      <img alt="Autodiff &amp; Adaptive ODEs" src="assets/images/tiles/autodiff-light.svg" width="48.5%" />
+    </picture>
+  </a>
+  &nbsp;
+  <a href="https://sciscript.org/types.html">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/images/tiles/memory-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="assets/images/tiles/memory-light.svg" />
+      <img alt="Safe Mutability &amp; Memory" src="assets/images/tiles/memory-light.svg" width="48.5%" />
+    </picture>
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://sciscript.org/packages-ffi.html">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/images/tiles/ffi-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="assets/images/tiles/ffi-light.svg" />
+      <img alt="Pure &amp; Native Rust Packages" src="assets/images/tiles/ffi-light.svg" width="48.5%" />
+    </picture>
+  </a>
+  &nbsp;
+  <a href="https://sciscript.org/tooling.html">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/images/tiles/tooling-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="assets/images/tiles/tooling-light.svg" />
+      <img alt="Fast JIT, Native AOT &amp; IDE" src="assets/images/tiles/tooling-light.svg" width="48.5%" />
+    </picture>
+  </a>
+</p>
+
+---
+
 ## Physical Units & Linear Algebra
 
 Dimensions (`[m/s]`, `[N/m]`, `[Pa]`, `[degC]`) are checked across arithmetic, matrices, and native LU linear solves (`\`) at compile time — then erased completely to raw IEEE-754 `f64` doubles.
@@ -118,40 +176,3 @@ fn main() {
     print("Mean = ${stats.mean(wave):.4f}, peak FFT = ${max(spec):.2f}")
 }
 ```
-
----
-
-## Language Overview
-
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <strong><a href="https://sciscript.org/units.html">First-Class Physical Units</a></strong><br/>
-      8-axis rational SI dimensions (<code>m</code>, <code>kg</code>, <code>s</code>, <code>A</code>, <code>K</code>, <code>mol</code>, <code>cd</code>, <code>rad</code>), 14 prefixes, affine <code>degC</code>/<code>degF</code>, and custom <code>dim</code>/<code>unit</code> — erased to raw <code>f64</code>.
-    </td>
-    <td width="50%" valign="top">
-      <strong><a href="https://sciscript.org/tensors.html">Shape-Safe Linear Algebra</a></strong><br/>
-      Static and dynamic <code>Vec&lt;T, N&gt;</code> &amp; <code>Mat&lt;T, R, C&gt;</code>, column-major storage, native <code>A \ b</code> LU solve, <code>.T</code>, slicing, negative indexing, and dotted broadcasting.
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <strong><a href="https://sciscript.org/autodiff.html">Autodiff &amp; Adaptive ODEs</a></strong><br/>
-      Compiler-synthesized forward-mode <code>ad.deriv</code> in MIR plus Dormand-Prince RK45 integration in <code>std.ode</code> and 2D plotting in <code>std.plot</code>.
-    </td>
-    <td width="50%" valign="top">
-      <strong><a href="https://sciscript.org/types.html">Safe Mutability &amp; Deterministic RC</a></strong><br/>
-      Value scalars with intrusive deterministic reference counting (no GC pauses), strict <code>let</code>/<code>var</code>/<code>mut</code> anti-aliasing, and explicit <code>copy</code>/<code>deepcopy</code>.
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <strong><a href="https://sciscript.org/packages-ffi.html">Native Rust Packages &amp; FFI</a></strong><br/>
-      Auto-discovered <code>.sci</code> modules and <code>extern type</code> handles (<code>@drop</code>, <code>@get</code>, <code>@index_get</code>) with automatic <code>cargo build --release</code> linking.
-    </td>
-    <td width="50%" valign="top">
-      <strong><a href="https://sciscript.org/tooling.html">Cranelift JIT/AOT &amp; Full LSP</a></strong><br/>
-      Instant <code>run</code>, <code>test</code>, and <code>repl</code>, standalone native binaries via <code>build</code>, a 17-capability Language Server, and a VS Code extension.
-    </td>
-  </tr>
-</table>
