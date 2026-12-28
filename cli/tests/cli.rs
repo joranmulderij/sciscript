@@ -256,3 +256,81 @@ fn cli_plot_viewer_rejects_invalid_json_cleanly() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("invalid figure JSON"));
 }
+
+#[test]
+fn cli_error_handling_auto_runtime_detection_and_repl_eof() {
+    let dir = std::env::temp_dir().join(format!("sciscript_cli_edges_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let missing = dir.join("nope.sci");
+    let invalid = dir.join("bad.sci");
+    let valid = dir.join("ok.sci");
+    let auto_out = dir.join("ok_auto_bin");
+    std::fs::write(&invalid, "fn main() { let x = 1.0 [m] + 2.0 [s] }\n").unwrap();
+    std::fs::write(&valid, "fn main() { print(123) }\n").unwrap();
+
+    // Missing file errors on run, build, test
+    for sub in ["run", "build", "test"] {
+        let out = Command::new(cli_bin()).arg(sub).arg(&missing).output().unwrap();
+        assert!(!out.status.success(), "{sub} on missing file must fail");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("failed to read"));
+    }
+
+    // Compile error on build & test
+    let rt = ensure_rt_lib();
+    let bad_build = Command::new(cli_bin())
+        .args(["build"])
+        .arg(&invalid)
+        .args(["-o"])
+        .arg(&auto_out)
+        .args(["--runtime"])
+        .arg(&rt)
+        .output()
+        .unwrap();
+    assert!(!bad_build.status.success());
+    assert!(String::from_utf8_lossy(&bad_build.stderr).contains("E0201"));
+
+    let bad_test = Command::new(cli_bin()).args(["test"]).arg(&invalid).output().unwrap();
+    assert!(!bad_test.status.success());
+    assert!(String::from_utf8_lossy(&bad_test.stderr).contains("E0201"));
+
+    // Auto-detect runtime archive (no --runtime flag) when invoked from workspace root
+    let auto_build = Command::new(cli_bin())
+        .current_dir(workspace_root())
+        .args(["build"])
+        .arg(&valid)
+        .arg("-o")
+        .arg(&auto_out)
+        .output()
+        .unwrap();
+    assert!(
+        auto_build.status.success(),
+        "auto-detected runtime build failed: {}",
+        String::from_utf8_lossy(&auto_build.stderr)
+    );
+    let run_auto = Command::new(&auto_out).output().unwrap();
+    assert!(run_auto.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_auto.stdout).trim(), "123");
+
+    // REPL handles blank lines, invalid :type, invalid expression, and clean EOF without :quit
+    let mut repl = Command::new(cli_bin())
+        .arg("repl")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = repl.stdin.as_mut().unwrap();
+        writeln!(stdin).unwrap();
+        writeln!(stdin, ":type unknown_ident").unwrap();
+        writeln!(stdin, "unknown_ident + 1").unwrap();
+    }
+    let repl_out = repl.wait_with_output().unwrap();
+    assert!(repl_out.status.success());
+    let rerr = String::from_utf8_lossy(&repl_out.stderr);
+    assert!(rerr.contains("E0202"), "expected undefined ident error in REPL stderr: {rerr}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

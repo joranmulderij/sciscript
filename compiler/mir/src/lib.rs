@@ -2125,7 +2125,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         &mut self,
         body: &Expr,
         generators: &[(Pattern, Expr)],
-        _filter: Option<&Expr>,
+        filter: Option<&Expr>,
         inferred_ty: Ty,
     ) -> Option<(LocalId, Ty)> {
         if generators.len() != 1 {
@@ -2161,11 +2161,18 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             } else {
                 len
             };
+            let init_len = if filter.is_some() {
+                let z = self.new_local(MirTy::I64);
+                self.emit(MirInst::ConstInt { dst: z, val: 0 });
+                z
+            } else {
+                final_len
+            };
             let vec_ptr = self.new_local(MirTy::Ptr);
             self.emit(MirInst::RuntimeCall {
                 dst: Some(vec_ptr),
                 symbol: "sci_vec_new".into(),
-                args: vec![final_len],
+                args: vec![init_len],
                 ret_ty: MirTy::Ptr,
             });
 
@@ -2179,6 +2186,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
 
             let head_bb = self.new_block();
             let body_bb = self.new_block();
+            let step_bb = self.new_block();
             let exit_bb = self.new_block();
             self.terminate(MirTerm::Jump(head_bb));
 
@@ -2205,16 +2213,54 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             if let Pattern::Ident(name, _) = pat {
                 self.bind_var(name.clone(), i_var, Ty::Int);
             }
-            if let Some((ev, et)) = self.lower_expr(body) {
-                let fv = self.ensure_f64(ev, &et);
-                self.emit(MirInst::RuntimeCall {
-                    dst: None,
-                    symbol: "sci_vec_set".into(),
-                    args: vec![vec_ptr, pos, fv],
-                    ret_ty: MirTy::Void,
+            if let Some(filt) = filter {
+                let emit_bb = self.new_block();
+                let cond = self.lower_expr(filt).map(|(l, _)| l).unwrap_or_else(|| {
+                    let f = self.new_local(MirTy::Bool);
+                    self.emit(MirInst::ConstBool { dst: f, val: false });
+                    f
                 });
+                self.terminate(MirTerm::Branch {
+                    cond,
+                    then_bb: emit_bb,
+                    else_bb: step_bb,
+                });
+                self.switch_to(emit_bb);
+                if let Some((ev, et)) = self.lower_expr(body) {
+                    let fv = self.ensure_f64(ev, &et);
+                    self.emit(MirInst::RuntimeCall {
+                        dst: None,
+                        symbol: "sci_vec_push".into(),
+                        args: vec![vec_ptr, fv],
+                        ret_ty: MirTy::Void,
+                    });
+                }
+                self.terminate(MirTerm::Jump(step_bb));
+            } else {
+                if let Some((ev, et)) = self.lower_expr(body) {
+                    let fv = self.ensure_f64(ev, &et);
+                    self.emit(MirInst::RuntimeCall {
+                        dst: None,
+                        symbol: "sci_vec_set".into(),
+                        args: vec![vec_ptr, pos, fv],
+                        ret_ty: MirTy::Void,
+                    });
+                }
+                let one = self.new_local(MirTy::I64);
+                self.emit(MirInst::ConstInt { dst: one, val: 1 });
+                let np = self.new_local(MirTy::I64);
+                self.emit(MirInst::Binary {
+                    dst: np,
+                    op: MirBinOp::IAdd,
+                    lhs: pos,
+                    rhs: one,
+                });
+                self.emit(MirInst::Copy { dst: pos, src: np });
+                self.terminate(MirTerm::Jump(step_bb));
             }
             self.scopes.pop();
+
+            self.switch_to(step_bb);
             let one = self.new_local(MirTy::I64);
             self.emit(MirInst::ConstInt { dst: one, val: 1 });
             let ni = self.new_local(MirTy::I64);
@@ -2225,14 +2271,6 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 rhs: one,
             });
             self.emit(MirInst::Copy { dst: i_var, src: ni });
-            let np = self.new_local(MirTy::I64);
-            self.emit(MirInst::Binary {
-                dst: np,
-                op: MirBinOp::IAdd,
-                lhs: pos,
-                rhs: one,
-            });
-            self.emit(MirInst::Copy { dst: pos, src: np });
             self.terminate(MirTerm::Jump(head_bb));
 
             self.switch_to(exit_bb);

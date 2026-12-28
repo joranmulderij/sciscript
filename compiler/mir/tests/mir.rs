@@ -158,3 +158,39 @@ fn demo() -> float {
     assert!(syms.contains(&"sci_vec_add_scalar"));
     assert!(syms.contains(&"sci_vec_scale"));
 }
+
+#[test]
+fn lowers_user_extern_fn_bool_match_and_matrix_index_assign() {
+    let mir = lower_src(
+        r#"
+@link_name("sci_abs")
+extern "C" fn raw_abs(x: float) -> float
+
+fn update(flag: bool) -> float {
+    var M = [1.0, 2.0; 3.0, 4.0]
+    M[0, 1] = raw_abs(-9.0)
+    var v = [1.0, 2.0]
+    v[1] = 5.0
+    let pick = match flag {
+        true if M[0, 1] > 0.0 => M[0, 1],
+        false => v[1],
+        _ => 0.0,
+    }
+    pick
+}
+"#,
+    );
+    let f = mir.functions.iter().find(|f| f.name == "update").unwrap();
+    let syms: Vec<&str> = f
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .filter_map(|i| match i {
+            MirInst::RuntimeCall { symbol, .. } => Some(symbol.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(syms.contains(&"sci_abs"));
+    assert!(syms.contains(&"sci_mat_set"));
+    assert!(syms.contains(&"sci_vec_set"));
+}

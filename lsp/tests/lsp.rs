@@ -585,3 +585,107 @@ fn lsp_index_workspace_and_workspace_symbols() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lsp_unit_completions_all_symbol_kinds_and_full_rpc_dispatch() {
+    let mut srv = LspServer::default();
+    let uri = "file:///rich.sci";
+    let src = concat!(
+        "use std.consts\n",
+        "type Scalar = float\n",
+        "unit knot = 1852.0 [m] / 3600.0 [s]\n",
+        "const GRAV: float[m/s^2] = 9.81 [m/s^2]\n",
+        "enum State { Idle, Running }\n",
+        "struct Inner { val: float }\n",
+        "struct Outer { inner: Inner }\n",
+        "fn helper(x: float) -> float = x + 1.0\n",
+        "fn main() {\n",
+        "    let o = Outer { inner: Inner { val: 1.0 } }\n",
+        "    let _ = o.inner.\n",
+        "    let M = [1.0, 2.0; 3.0, 4.0]\n",
+        "    let _ = M.T.\n",
+        "    let z = 1.0 + 2.0i\n",
+        "    let _ = z.re\n",
+        "    let d = 9.81 [\n",
+        "    let y = helper(2.0)\n",
+        "    let _ = consts\n",
+        "}\n",
+    );
+    srv.update_doc(uri.into(), src.into());
+
+    // 1. Unit completions inside `[` (line 15, right after `[`)
+    let unit_items = srv.completions(uri, 15, 18);
+    let unit_labels: Vec<&str> = unit_items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["label"].as_str().unwrap())
+        .collect();
+    assert!(unit_labels.contains(&"m/s^2"), "expected SI units, got {unit_labels:?}");
+    assert!(unit_labels.contains(&"degC"));
+
+    // 2. Chained struct field & matrix transpose completions
+    let inner_items = srv.completions(uri, 10, 20);
+    let inner_labels: Vec<&str> = inner_items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["label"].as_str().unwrap())
+        .collect();
+    assert!(inner_labels.contains(&"val"), "got {inner_labels:?}");
+
+    let mt_items = srv.completions(uri, 12, 16);
+    let mt_labels: Vec<&str> = mt_items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["label"].as_str().unwrap())
+        .collect();
+    assert!(mt_labels.contains(&"T") && mt_labels.contains(&"shape"), "got {mt_labels:?}");
+
+    // 3. Hover on type alias, unit, const, enum, module expression
+    assert!(srv.hover(uri, 1, 6)["contents"]["value"].as_str().unwrap().contains("type Scalar"));
+    assert!(srv.hover(uri, 2, 6)["contents"]["value"].as_str().unwrap().contains("unit knot"));
+    assert!(srv.hover(uri, 3, 7)["contents"]["value"].as_str().unwrap().contains("const GRAV"));
+    assert!(srv.hover(uri, 4, 6)["contents"]["value"].as_str().unwrap().contains("enum State"));
+    assert!(srv.hover(uri, 17, 13)["contents"]["value"].as_str().unwrap().contains("module std.consts"));
+
+    // 4. Exercise every JSON-RPC request method through `handle_message`
+    let requests = [
+        json!({"jsonrpc":"2.0","id":10,"method":"textDocument/hover","params":{"textDocument":{"uri":uri},"position":{"line":7,"character":4}}}),
+        json!({"jsonrpc":"2.0","id":11,"method":"textDocument/references","params":{"textDocument":{"uri":uri},"position":{"line":7,"character":4},"context":{"includeDeclaration":true}}}),
+        json!({"jsonrpc":"2.0","id":12,"method":"textDocument/prepareRename","params":{"textDocument":{"uri":uri},"position":{"line":7,"character":4}}}),
+        json!({"jsonrpc":"2.0","id":13,"method":"workspace/symbol","params":{"query":"State"}}),
+        json!({"jsonrpc":"2.0","id":14,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":uri}}}),
+        json!({"jsonrpc":"2.0","id":15,"method":"textDocument/completion","params":{"textDocument":{"uri":uri},"position":{"line":15,"character":18}}}),
+        json!({"jsonrpc":"2.0","id":16,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":uri},"position":{"line":16,"character":19}}}),
+        json!({"jsonrpc":"2.0","id":17,"method":"textDocument/codeAction","params":{"textDocument":{"uri":uri},"range":{"start":{"line":9,"character":0},"end":{"line":9,"character":10}}}}),
+        json!({"jsonrpc":"2.0","id":18,"method":"textDocument/documentHighlight","params":{"textDocument":{"uri":uri},"position":{"line":7,"character":4}}}),
+        json!({"jsonrpc":"2.0","id":19,"method":"textDocument/codeLens","params":{"textDocument":{"uri":uri}}}),
+        json!({"jsonrpc":"2.0","id":20,"method":"textDocument/semanticTokens/full","params":{"textDocument":{"uri":uri}}}),
+        json!({"jsonrpc":"2.0","id":21,"method":"textDocument/formatting","params":{"textDocument":{"uri":uri},"options":{"tabSize":4}}}),
+        json!({"jsonrpc":"2.0","id":22,"method":"textDocument/foldingRange","params":{"textDocument":{"uri":uri}}}),
+        json!({"jsonrpc":"2.0","id":23,"method":"textDocument/prepareCallHierarchy","params":{"textDocument":{"uri":uri},"position":{"line":8,"character":4}}}),
+    ];
+    let mut main_call_item = Value::Null;
+    for req in requests {
+        let id = req["id"].clone();
+        let resps = srv.handle_message(req).expect("expected response");
+        assert_eq!(resps.len(), 1);
+        assert_eq!(resps[0]["id"], id);
+        if id == json!(23) {
+            main_call_item = resps[0]["result"][0].clone();
+        }
+    }
+
+    // Call hierarchy incoming/outgoing via JSON-RPC
+    let out_resp = srv
+        .handle_message(json!({"jsonrpc":"2.0","id":24,"method":"callHierarchy/outgoingCalls","params":{"item":main_call_item}}))
+        .unwrap();
+    assert_eq!(out_resp[0]["result"][0]["to"]["name"], "helper");
+    let helper_item = out_resp[0]["result"][0]["to"].clone();
+    let in_resp = srv
+        .handle_message(json!({"jsonrpc":"2.0","id":25,"method":"callHierarchy/incomingCalls","params":{"item":helper_item}}))
+        .unwrap();
+    assert_eq!(in_resp[0]["result"][0]["from"]["name"], "main");
+}

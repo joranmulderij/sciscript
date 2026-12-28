@@ -284,3 +284,98 @@ fn size_clamping_palette_wrap_xml_escaping_and_c_abi() {
         drop(Box::from_raw(yv));
     }
 }
+
+#[test]
+fn empty_figure_unlabeled_series_and_show_error_and_env_paths() {
+    // 1. Completely empty figure (0 series) and all-NaN series still render valid SVG
+    let empty_fig = Figure::new("");
+    let svg_empty = empty_fig.render_svg();
+    assert!(svg_empty.contains("<svg") && svg_empty.contains("</svg>"));
+
+    let mut nan_fig = Figure::new("All NaN");
+    nan_fig.add_line(&[f64::NAN, f64::INFINITY], &[1.0, 2.0], "");
+    nan_fig.add_scatter(&[1.0, 2.0], &[3.0, 4.0], "");
+    nan_fig.series[1].color = "not-a-hex-color".into();
+    let svg_nan = nan_fig.render_svg();
+    assert!(svg_nan.contains("<svg"));
+
+    // 2. Non-existent viewer binary returns a clear spawn error
+    let missing_bin = std::env::temp_dir().join("sciscript_definitely_missing_viewer_bin");
+    let _ = fs::remove_file(&missing_bin);
+    let err = empty_fig
+        .show_with_bin(&missing_bin)
+        .expect_err("missing viewer binary must fail");
+    assert!(err.to_string().contains("failed to launch"));
+
+    // 3. Viewer exiting non-zero returns an error, and `show()`/`sci_plot_show`/`sci_plot_wait_all` work via SCISCRIPT_BIN
+    #[cfg(unix)]
+    {
+        use sciscript_plot::{sci_plot_show, sci_plot_wait_all};
+        use std::os::unix::fs::PermissionsExt;
+
+        let fail_viewer = std::env::temp_dir().join("sciscript_fail_viewer.sh");
+        fs::write(&fail_viewer, "#!/bin/sh\nhead -n 1 >/dev/null\nexit 1\n").unwrap();
+        fs::set_permissions(&fail_viewer, fs::Permissions::from_mode(0o755)).unwrap();
+        let exit_err = empty_fig
+            .show_with_bin(&fail_viewer)
+            .expect_err("non-zero viewer exit must return Err");
+        assert!(exit_err.to_string().contains("exited with status"));
+        let _ = fs::remove_file(&fail_viewer);
+
+        let ok_viewer = std::env::temp_dir().join("sciscript_env_ok_viewer.sh");
+        fs::write(&ok_viewer, "#!/bin/sh\nhead -n 1 >/dev/null\n").unwrap();
+        fs::set_permissions(&ok_viewer, fs::Permissions::from_mode(0o755)).unwrap();
+
+        unsafe {
+            std::env::set_var("SCISCRIPT_BIN", &ok_viewer);
+            std::env::set_var("SCISCRIPT_MAX_PLOTS", "8");
+        }
+        empty_fig.show().expect("show() via SCISCRIPT_BIN should succeed");
+        empty_fig
+            .show_with_block(false)
+            .expect("show_with_block(false) via SCISCRIPT_BIN should succeed");
+        let raw_fig = Box::into_raw(Box::new(empty_fig.clone()));
+        assert_eq!(sci_plot_show(raw_fig, 1), 0);
+        assert_eq!(sci_plot_show(raw_fig, 0), 0);
+        sci_plot_wait_all();
+
+        unsafe {
+            std::env::set_var("SCISCRIPT_BIN", &missing_bin);
+        }
+        assert_eq!(sci_plot_show(raw_fig, 1), -1);
+
+        unsafe {
+            std::env::remove_var("SCISCRIPT_BIN");
+            std::env::remove_var("SCISCRIPT_MAX_PLOTS");
+            drop(Box::from_raw(raw_fig));
+        }
+        let _ = fs::remove_file(&ok_viewer);
+
+        // 4. Default PATH resolution when SCISCRIPT_BIN is unset
+        let path_dir = std::env::temp_dir().join(format!("sciscript_plot_path_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path_dir);
+        fs::create_dir_all(&path_dir).unwrap();
+        let path_viewer = path_dir.join("sciscript");
+        fs::write(&path_viewer, "#!/bin/sh\nhead -n 1 >/dev/null\n").unwrap();
+        fs::set_permissions(&path_viewer, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prev_path = std::env::var_os("PATH");
+        let new_path = match &prev_path {
+            Some(p) => format!("{}:{}", path_dir.display(), p.to_string_lossy()),
+            None => path_dir.display().to_string(),
+        };
+        unsafe {
+            std::env::set_var("PATH", new_path);
+        }
+        empty_fig
+            .show()
+            .expect("show() should discover `sciscript` on PATH when SCISCRIPT_BIN is unset");
+        unsafe {
+            match prev_path {
+                Some(p) => std::env::set_var("PATH", p),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+        let _ = fs::remove_dir_all(&path_dir);
+    }
+}

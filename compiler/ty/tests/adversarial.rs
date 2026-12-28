@@ -844,3 +844,206 @@ fn main() {
 "#,
     );
 }
+
+#[test]
+fn indexing_slicing_unary_casts_and_control_flow_conditions() {
+    // Valid slices, 2D matrix indexing, unary ops, casts, bytes, complex, enums, traits
+    assert_ok(
+        r#"
+enum Mode { Idle, Active(float) }
+trait Metric { fn value(self) -> float }
+
+fn main() {
+    let v = [1.0, 2.0, 3.0, 4.0]
+    let s1 = v[0..2]
+    let s2 = v[..2]
+    let s3 = v[1..]
+    let s4 = v[..]
+    let M: Mat<float, 2, 2> = [1.0, 2.0; 3.0, 4.0]
+    let elem: float = M[0, 1]
+    let row = M[0, ..]
+    let b: bool = !false
+    let bits: int = ~7
+    let n: int = (3.7 as int)
+    let f: float = (n as float)
+    let raw = b"hello"
+    let blen: int = raw.len()
+    let z = 3.0 + 4.0i
+    let zr: float = z.re
+    let zi: float = z.im
+    let zmag: float = abs(z)
+    let filt = [i * 2 | i in 0..=6, i % 2 == 0]
+    assert b
+}
+"#,
+    );
+
+    // Non-int slice bounds & non-indexable scalar
+    assert_errors("fn main() { let v = [1.0, 2.0]\n let _ = v[0.5..1] }", "int");
+    assert_errors("fn main() { let v = [1.0, 2.0]\n let _ = v[0..1.5] }", "int");
+    assert_errors("fn main() { let v = [1.0, 2.0]\n let _ = v[1.5] }", "int");
+    assert_errors("fn main() { let x = 42\n let _ = x[0] }", "index");
+
+    // Invalid unary operators & invalid casts
+    assert_errors("fn main() { let _ = !42 }", "cannot apply");
+    assert_errors("fn main() { let _ = ~1.5 }", "cannot apply");
+    assert_errors("fn main() { let _ = -\"abc\" }", "cannot apply");
+    assert_errors("fn main() { let _ = \"abc\" as float }", "cast");
+
+    // Non-bool conditions & bad set-builder / for / const-field / fn assignment
+    assert_errors("fn main() { if 42 { print(1) } }", "bool");
+    assert_errors("fn main() { while 1 { break } }", "bool");
+    assert_errors("fn main() { assert 123 }", "bool");
+    assert_errors("fn main() { for x in 42 { print(x) } }", "iter");
+    assert_errors("fn main() { let _ = [x | x in 42] }", "iter");
+    assert_errors("fn main() { let _ = [i | i in 0..5, i + 1] }", "bool");
+    assert_errors(
+        "const V: Vec<float, 2> = [1.0, 2.0]\nfn main() { V[0] = 3.0 }",
+        "const",
+    );
+    assert_errors("fn foo() {}\nfn main() { foo = 1 }", "function");
+}
+
+#[test]
+fn broadcast_matrices_builtins_and_autodiff_validation() {
+    // Valid scalar-op-vec, mat-op-mat broadcast, cross, ones/zeros/linspace, ad.deriv/ad.grad
+    assert_ok(
+        r#"
+fn f(x: float) -> float = sin(x)
+fn g(v: Vec<float, 2>) -> float = dot(v, v)
+fn main() {
+    let v = [1.0, 2.0, 3.0]
+    let w = [4.0, 5.0, 6.0]
+    let sv1 = 2.0 .+ v
+    let sv2 = 2.0 .- v
+    let sv3 = 2.0 .* v
+    let sv4 = 2.0 ./ v
+    let A = [1.0, 2.0; 3.0, 4.0]
+    let B = [5.0, 6.0; 7.0, 8.0]
+    let C = A .+ B
+    let D = A .* B
+    let E = A + B
+    let F = A - B
+    let cr = cross(v, w)
+    let o = ones(4)
+    let z = zeros(4)
+    let ls = linspace(0.0 [m], 10.0 [m], 5)
+    let sb = sin.(v)
+    let df = ad.deriv(f, 1.0)
+    let gv = ad.grad(g, [1.0, 2.0])
+}
+"#,
+    );
+
+    // Shape mismatches on matrices & broadcast ops
+    assert_errors(
+        "fn main() { let A = [1.0, 2.0; 3.0, 4.0]\n let B = [1.0, 2.0, 3.0; 4.0, 5.0, 6.0]\n let _ = A + B }",
+        "shape",
+    );
+    assert_errors(
+        "fn main() { let A = [1.0, 2.0; 3.0, 4.0]\n let B = [1.0, 2.0, 3.0; 4.0, 5.0, 6.0]\n let _ = A .+ B }",
+        "shape",
+    );
+    // Builtin argument errors
+    assert_errors("fn main() { let _ = 1.0 % \"x\" }", "cannot apply");
+    assert_errors("fn main() { let _ = \"a\" ^ 2 }", "cannot apply");
+    assert_errors("fn main() { let _ = \"a\" .+ 1.0 }", "cannot apply");
+    assert_errors("fn main() { let _ = sin.([1.0, 2.0] [m]) }", "mismatch");
+    assert_errors("fn main() { let _ = sin.(42) }", "non-tensor");
+    assert_errors("fn main() { let _ = cross([1.0, 2.0], [3.0, 4.0]) }", "3");
+    assert_errors("fn main() { let _ = zeros(\"bad\") }", "int");
+    assert_errors("fn main() { let _ = linspace(0.0 [m], 1.0 [s], 5) }", "mismatch");
+    assert_errors("fn main() { let _ = sum(42) }", "Vec");
+    assert_errors("fn main() { let _ = dot([1.0, 2.0], [1.0, 2.0, 3.0]) }", "shape");
+    // ad.deriv / ad.grad error validation
+    assert_errors("fn main() { let _ = ad.deriv(123, 1.0) }", "function");
+    assert_errors("fn f(x: float) -> float = x\nfn main() { let _ = ad.deriv(f) }", "argument");
+}
+
+#[test]
+fn matrix_scalar_ops_unit_annotation_errors_and_builtin_diagnostics() {
+    // Valid matrix-scalar ops, complex unit annotations, tensor type annotations, struct field reordering
+    assert_ok(
+        r#"
+struct Pair { a: float, b: int }
+fn add(x: float, y: float) -> float = x + y
+fn main() {
+    let M = [1.0, 2.0; 3.0, 4.0]
+    let m1 = M * 2.0
+    let m2 = 2.0 * M
+    let m3 = M / 2.0
+    let m4 = M .+ 1.0
+    let m5 = 1.0 .+ M
+    let m6 = M .* 3.0
+    let m7 = 3.0 .* M
+    let p = Pair { b: 2, a: 1.0 }
+    let r = add(y: 2.0, x: 1.0)
+    let c: complex[V] = 1.0 [V] + 2.0i [V]
+    let _ = c.re
+}
+"#,
+    );
+
+    // Type annotation & unit conversion errors
+    assert_errors("fn main() { let x: str[m] = \"a\" }", "non-numeric");
+    assert_errors("fn main() { let x: float[furlong] = 1.0 }", "unknown physical unit");
+    assert_errors("fn main() { let _ = \"a\" in [m] }", "cannot apply unit conversion");
+    assert_errors("fn main() { let _ = 1.0 [m] in [furlong] }", "unknown physical unit");
+
+    // Matrix broadcast comparison shape mismatch & unknown named argument
+    assert_errors(
+        "fn main() { let A = [1.0, 2.0; 3.0, 4.0]\n let B = [1.0, 2.0, 3.0; 4.0, 5.0, 6.0]\n let _ = A .== B }",
+        "shape",
+    );
+    assert_errors(
+        "fn add(x: float, y: float) -> float = x + y\nfn main() { let _ = add(1.0, bogus: 2.0) }",
+        "unknown named argument",
+    );
+
+    // Unknown field on extern type & invalid assignment target
+    assert_errors(
+        "use std.ode\nfn rhs(t: float[s], y: Vec<float, 2>) -> Vec<float, 2> { y }\nfn main() { let sol = ode.solve(rhs, y0: [1.0, 0.0], t_span: (0.0 [s], 1.0 [s]))?\n let _ = sol.nope }",
+        "unknown field",
+    );
+    assert_errors("fn main() { (1 + 2) = 3 }", "invalid assignment");
+
+    // Builtin type & arity errors across dot, cross, linspace, sqrt, abs, norm, min, max, ones
+    assert_errors("fn main() { let _ = dot(1, 2) }", "dot");
+    assert_errors("fn main() { let _ = dot([1.0]) }", "argument");
+    assert_errors("fn main() { let _ = cross(1, 2) }", "cross");
+    assert_errors("fn main() { let _ = cross([1.0, 2.0, 3.0]) }", "argument");
+    assert_errors("fn main() { let _ = linspace(0.0, 1.0, 2.5) }", "int");
+    assert_errors("fn main() { let _ = linspace(0.0, 1.0) }", "argument");
+    assert_errors("fn main() { let _ = sqrt(\"x\") }", "numeric");
+    assert_errors("fn main() { let _ = sqrt(1.0, 2.0) }", "argument");
+    assert_errors("fn main() { let _ = abs(\"x\") }", "numeric");
+    assert_errors("fn main() { let _ = abs(1.0, 2.0) }", "argument");
+    assert_errors("fn main() { let _ = norm(42) }", "Vec");
+    assert_errors("fn main() { let _ = norm() }", "argument");
+    assert_errors("fn main() { let _ = ones(\"x\") }", "int");
+
+    // Binary operator error formatting for remaining operators
+    for expr in [
+        "\"a\" - 1",
+        "\"a\" * 1",
+        "\"a\" / 1",
+        "\"a\" .- 1",
+        "\"a\" .* 1",
+        "\"a\" ./ 1",
+        "\"a\" .^ 1",
+        "\"a\" < 1",
+        "\"a\" <= 1",
+        "\"a\" > 1",
+        "\"a\" >= 1",
+        "\"a\" .< 1",
+        "\"a\" .<= 1",
+        "\"a\" .> 1",
+        "\"a\" .>= 1",
+        "\"a\" .== 1",
+        "\"a\" .!= 1",
+        "\"a\" && true",
+        "\"a\" || true",
+    ] {
+        assert_errors(&format!("fn main() {{ let _ = {expr} }}"), "cannot apply");
+    }
+}

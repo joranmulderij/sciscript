@@ -439,6 +439,12 @@ pub extern "C-unwind" fn sci_vec_set(v: *mut SciVec, idx: i64, val: f64) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn sci_vec_push(v: *mut SciVec, val: f64) {
+    let vec = unsafe { (*v).make_mut() };
+    vec.push(val);
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn sci_vec_clone(v: *mut SciVec) -> *mut SciVec {
     let src = unsafe { &*v };
     Box::into_raw(Box::new(SciVec {
@@ -650,6 +656,7 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_vec_len", sci_vec_len as *const u8),
         ("sci_vec_get", sci_vec_get as *const u8),
         ("sci_vec_set", sci_vec_set as *const u8),
+        ("sci_vec_push", sci_vec_push as *const u8),
         ("sci_vec_clone", sci_vec_clone as *const u8),
         ("sci_vec_sum", sci_vec_sum as *const u8),
         ("sci_vec_min", sci_vec_min as *const u8),

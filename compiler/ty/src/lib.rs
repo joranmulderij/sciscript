@@ -3131,8 +3131,18 @@ impl TypeChecker {
                         return Ty::Error;
                     }
                     return match &arg_tys[0] {
-                        Ty::Vec(_, n) => Ty::Vec(Box::new(finfo.ret), *n),
-                        Ty::Mat(_, r, c) => Ty::Mat(Box::new(finfo.ret), *r, *c),
+                        Ty::Vec(elem, n) => {
+                            if let Some((_, param_ty)) = finfo.params.first() {
+                                self.expect_compatible(param_ty, elem, args[0].value.span);
+                            }
+                            Ty::Vec(Box::new(finfo.ret), *n)
+                        }
+                        Ty::Mat(elem, r, c) => {
+                            if let Some((_, param_ty)) = finfo.params.first() {
+                                self.expect_compatible(param_ty, elem, args[0].value.span);
+                            }
+                            Ty::Mat(Box::new(finfo.ret), *r, *c)
+                        }
                         Ty::Error => Ty::Error,
                         other => {
                             self.diags.push(

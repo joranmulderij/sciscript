@@ -1297,6 +1297,10 @@ impl Parser {
             // Range operators `..` and `..=` (bp 14)
             if matches!(self.cur().kind, TokenKind::DotDot | TokenKind::DotDotEq) && 14 >= min_bp {
                 let inclusive = self.cur().kind == TokenKind::DotDotEq;
+                if !inclusive && matches!(self.peek_kind(1), TokenKind::RBracket | TokenKind::Comma) {
+                    self.pos = saved;
+                    break;
+                }
                 self.bump();
                 let rhs = self.parse_bp(15);
                 let span = lhs.span.merge(rhs.span);

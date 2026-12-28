@@ -1369,3 +1369,196 @@ fn fails() {
     let err = res[1].1.as_ref().expect_err("failing @test must return Err");
     assert!(err.contains("deliberate failure"), "got error: {err}");
 }
+
+#[test]
+fn jit_and_aot_index_assignment_vector_ops_and_compound_broadcast() {
+    let src = r#"
+fn compute() -> float {
+    // Vector & matrix element mutation
+    var v = [1.0, 2.0, 3.0]
+    v[0] = 10.0
+    v[-1] = 30.0
+    var M = [1.0, 2.0; 3.0, 4.0]
+    M[0, 1] = 20.0
+    M[1, 0] = 30.0
+
+    // Vector-vector & vector-scalar ops + unary negation
+    let w = [2.0, 2.0, 2.0]
+    let a = (v + w) - w             // [10, 2, 30]
+    let b = (a .* w) ./ w           // [10, 2, 30]
+    let c = ((b .+ 4.0) .- 4.0) / 2.0 // [5, 1, 15]
+    let d = 2.0 * c                 // [10, 2, 30]
+    let neg_d = -d                  // [-10, -2, -30]
+
+    // Vector compound assignments (all variants)
+    var acc = [4.0, 8.0, 12.0]
+    acc .+= w        // [6, 10, 14]
+    acc .-= 2.0      // [4, 8, 12]
+    acc .*= w        // [8, 16, 24]
+    acc ./= 2.0      // [4, 8, 12]
+    acc /= 2.0       // [2, 4, 6]
+    acc += [1.0, 1.0, 1.0] // [3, 5, 7]
+    acc -= [1.0, 1.0, 1.0] // [2, 4, 6]
+    acc ./= [2.0, 2.0, 2.0] // [1, 2, 3]
+    acc .-= [1.0, 1.0, 1.0] // [0, 1, 2] -> sum = 3.0
+
+    let z = zeros(3)
+    sum(d) + sum(neg_d) + sum(acc) + M[0, 1] + M[1, 0] + min(v) + max(v) + norm([3.0, 4.0]) + sum(z)
+}
+
+fn main() {
+    print("${compute():.1f}")
+}
+"#;
+    // sum(d)+sum(neg_d)=0, sum(acc)=3, M[0,1]=20, M[1,0]=30, min(v)=2, max(v)=30, norm=5 -> 90.0
+    let jit = compile_to_jit("vec_mat_mut.sci", src).expect("should compile");
+    let got = jit.call_f64("compute").unwrap();
+    assert!((got - 90.0).abs() < 1e-10, "expected 90.0, got {got}");
+
+    let out = compile_and_run_aot("vec_mat_mut", src, None, &[]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "90.0");
+}
+
+#[test]
+fn jit_and_aot_vector_matrix_unit_scaling_and_affine_temps() {
+    let src = r#"
+fn compute() -> float {
+    // Linear vector unit scaling: [1, 2] km -> [1000, 2000] m
+    let dists = [1.0, 2.0] [km]
+    let in_m = dists in [m]
+
+    // Affine vector temperature conversion: [0, 100] degC -> [273.15, 373.15] K and back to degC
+    let temps = [0.0, 100.0] [degC]
+    let temps_k = temps in [K]
+    let temps_c = temps in [degC]
+
+    // Matrix unit scaling: [1, 0; 0, 2] kN/m -> [1000, 0; 0, 2000] N/m
+    let K = [1.0, 0.0; 0.0, 2.0] [kN/m]
+    let u = K \ [1000.0, 4000.0] [N] // [1.0, 2.0] m
+
+    sum(in_m) + sum(temps_k) + sum(temps_c) + sum(u in [m])
+}
+
+fn main() {
+    print("${compute():.2f}")
+}
+"#;
+    // 3000.0 + 646.30 + 100.0 + 3.0 = 3749.30
+    let jit = compile_to_jit("vec_mat_units.sci", src).expect("should compile");
+    let got = jit.call_f64("compute").unwrap();
+    assert!((got - 3749.30).abs() < 1e-9, "expected 3749.30, got {got}");
+
+    let out = compile_and_run_aot("vec_mat_units", src, None, &[]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "3749.30");
+}
+
+#[test]
+fn jit_and_aot_bool_ops_casts_set_builder_match_and_user_extern_fn() {
+    let src = r#"
+@link_name("sci_abs")
+extern "C" fn c_abs(x: float) -> float
+
+fn eval_features() -> int {
+    let t = true
+    let f = false
+    let ok = (t && !f) && (f || t) && (t == true) && (t != f)
+
+    let m_bool = match ok {
+        true => 10,
+        false => 0,
+    }
+    let m_guard = match 0 {
+        0 if ok => 5,
+        _ => 1,
+    }
+
+    // Inclusive and filtered set builders
+    let inc = [i * 2 | i in 1..=4]          // [2, 4, 6, 8] -> sum 20
+    let evens = [i | i in 0..8, i % 2 == 0] // [0, 2, 4, 6] -> sum 12
+
+    // Float-to-int cast, unary int neg, user extern "C" fn
+    let truncated = (3.9 as int)
+    let neg_i = -(-4)
+    let abs_v = (c_abs(-7.0) as int)
+
+    m_bool + m_guard + sum(inc) + sum(evens) + truncated + neg_i + abs_v
+}
+
+fn main() {
+    let empty = ""
+    let sci = "${1234.5:.2e}"
+    print(true, " ", 42, " ", 3.5, " ", [1.0, 2.0], " ", sci, empty)
+    print("${eval_features()}")
+}
+"#;
+    // 10 + 5 + 20 + 12 + 3 + 4 + 7 = 61
+    let jit = compile_to_jit("misc_features.sci", src).expect("should compile");
+    assert_eq!(jit.call_i64("eval_features").unwrap(), 61);
+
+    let out = compile_and_run_aot("misc_features", src, None, &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("1.23e3"), "expected sci fmt in: {stdout}");
+    assert_eq!(stdout.lines().last().unwrap().trim(), "61");
+}
+
+#[test]
+fn jit_and_aot_broadcast_math_scalar_compound_assign_interp_and_ad_var_copy() {
+    let src = r#"
+fn poly_with_var(x: float) -> float {
+    var y = -cos(x)
+    y += x * 2.0
+    y
+}
+
+fn compute() -> float {
+    // Broadcasted math: tan., exp., ln., sqrt., abs., log10.
+    let xs = [0.5, 1.0]
+    let b1 = sum(tan.(xs)) + sum(exp.(xs)) + sum(ln.(xs))
+    let b2 = sum(sqrt.([4.0, 9.0])) + sum(abs.([-2.0, 3.0])) + sum(log10.([10.0, 100.0]))
+
+    // Scalar compound assign -=, /= on both int and float, plus TAU & integer abs
+    var n = 20
+    n -= 4
+    n /= 2 // 8
+    var f = 10.0
+    f -= 2.0
+    f /= 4.0 // 2.0
+    let ia = abs(-5)
+    let M = [1, 2; 3, 4]
+    let m11 = M[1, 1]
+
+    // AD through mutable var copy + FNeg + Cos
+    let dv = ad.deriv(poly_with_var, 0.5)
+
+    // String interpolation of Vec, default float, int scientific, bool
+    let msg = "v=${[1.0, 2.0]} f=${f} n=${n:.1e} b=${true}"
+    assert msg.len() > 10
+
+    b1 + b2 + (n as float) + f + (ia as float) + (m11 as float) + dv + TAU
+}
+
+fn main() {
+    print("${compute():.6f}")
+}
+"#;
+    let expected = (0.5_f64.tan() + 1.0_f64.tan())
+        + (0.5_f64.exp() + 1.0_f64.exp())
+        + (0.5_f64.ln() + 1.0_f64.ln())
+        + (2.0 + 3.0)
+        + (2.0 + 3.0)
+        + (1.0 + 2.0)
+        + 8.0
+        + 2.0
+        + 5.0
+        + 4.0
+        + (0.5_f64.sin() + 2.0)
+        + std::f64::consts::TAU;
+
+    let jit = compile_to_jit("bcast_ad_var.sci", src).expect("should compile");
+    let got = jit.call_f64("compute").unwrap();
+    assert!((got - expected).abs() < 1e-10, "got {got}, expected {expected}");
+
+    let out = compile_and_run_aot("bcast_ad_var", src, None, &[]);
+    let aot_val: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+    assert!((aot_val - expected).abs() < 1e-5);
+}
