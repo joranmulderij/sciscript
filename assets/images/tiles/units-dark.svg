@@ -1,30 +1,61 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 154" width="440" height="154" role="img" aria-label="First-Class Physical Units">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 156" width="440" height="156" role="img" aria-label="First-Class Units">
   <defs>
-    <linearGradient id="bg-units-dark" x1="0" y1="0" x2="440" y2="154" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#131d33"/>
-      <stop offset="100%" stop-color="#0d1526"/>
+    <linearGradient id="bg-units-dark" x1="0" y1="0" x2="440" y2="156" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#0f172a"/>
     </linearGradient>
-    <linearGradient id="bar-units-dark" x1="0" y1="0" x2="440" y2="0" gradientUnits="userSpaceOnUse">
+    <radialGradient id="g1-units-dark" cx="16%" cy="50%" r="44%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="g2-units-dark" cx="86%" cy="76%" r="42%">
+      <stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#2dd4bf" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dots-units-dark" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="1" fill="#94a3b8" opacity="0.14"/>
+    </pattern>
+    <linearGradient id="tile-units-dark" x1="22" y1="36" x2="106" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#0b1120"/>
+    </linearGradient>
+    <linearGradient id="ig-units-dark" x1="8" y1="8" x2="40" y2="40" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#38bdf8"/>
       <stop offset="100%" stop-color="#2dd4bf"/>
     </linearGradient>
     <clipPath id="clip-units-dark">
-      <rect x="1" y="1" width="438" height="152" rx="15"/>
+      <rect x="1" y="1" width="438" height="154" rx="18"/>
     </clipPath>
   </defs>
 
   <g clip-path="url(#clip-units-dark)">
-    <rect x="1" y="1" width="438" height="152" rx="15" fill="url(#bg-units-dark)"/>
-    <rect x="1" y="1" width="438" height="3.5" fill="url(#bar-units-dark)" opacity="0.85"/>
-    <circle cx="414" cy="24" r="54" fill="#38bdf8" opacity="0.08"/>
+    <rect x="1" y="1" width="438" height="154" fill="url(#bg-units-dark)"/>
+    <rect x="1" y="1" width="438" height="154" fill="url(#dots-units-dark)"/>
+    <rect x="1" y="1" width="438" height="154" fill="url(#g1-units-dark)"/>
+    <rect x="1" y="1" width="438" height="154" fill="url(#g2-units-dark)"/>
   </g>
-  <rect x="1" y="1" width="438" height="152" rx="15" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+  <rect x="1" y="1" width="438" height="154" rx="18" fill="none" stroke="#1e293b" stroke-width="1.5"/>
 
-  <rect x="22" y="22" width="153" height="24" rx="12" fill="#0c2a42" stroke="#1e496e" stroke-width="1"/>
-  <text x="34" y="38" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#38bdf8">ZERO RUNTIME COST</text>
+  <!-- Inner squircle icon tile matching github-social-preview -->
+  <rect x="22" y="36" width="84" height="84" rx="20" fill="url(#tile-units-dark)" stroke="#1e3a5f" stroke-width="1.5"/>
+  <g transform="translate(34, 48) scale(1.25)">
+    
+      <path d="M15 11 H10 V37 H15" fill="none" stroke="url(#ig-units-dark)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M33 11 H38 V37 H33" fill="none" stroke="url(#ig-units-dark)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M18 30 L29 18" fill="none" stroke="#38bdf8" stroke-width="2.6" stroke-linecap="round"/>
+      <circle cx="19" cy="19" r="3" fill="#38bdf8"/>
+      <circle cx="29" cy="29" r="3" fill="#2dd4bf"/>
+    
+  </g>
 
-  <text x="22" y="76" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, sans-serif" font-size="19" font-weight="700" letter-spacing="-0.3" fill="#f8fafc">First-Class Physical Units</text>
+  <!-- Pill badge -->
+  <rect x="124" y="26" width="146" height="22" rx="11" fill="#0c2a42" stroke="#1e496e" stroke-width="1"/>
+  <text x="197.2" y="40.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" letter-spacing="0.9" fill="#38bdf8">ZERO RUNTIME COST</text>
 
-  <text x="22" y="104" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, sans-serif" font-size="13.5" fill="#94a3b8">8-axis rational SI dimensions, 14 prefixes,</text>
-  <text x="22" y="124" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, sans-serif" font-size="13.5" fill="#94a3b8">affine degC/degF &amp; custom dim/unit — erased to f64.</text>
+  <!-- Title -->
+  <text x="124" y="80" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, sans-serif" font-size="22" font-weight="800" letter-spacing="-0.5" fill="#f8fafc">First-Class Units</text>
+
+  <!-- Subtitle -->
+  <text x="124" y="106" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, sans-serif" font-size="13.2" fill="#94a3b8">8-axis rational SI dimensions, 14 prefixes,</text>
+  <text x="124" y="125" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, sans-serif" font-size="13.2" fill="#94a3b8">affine degC/degF &amp; custom dim/unit.</text>
 </svg>

@@ -19,9 +19,7 @@
   <a href="https://sciscript.org/architecture.html">Architecture</a>
 </p>
 
----
-
-## Core Capabilities
+<br/>
 
 <p align="center">
   <a href="https://sciscript.org/units.html">
@@ -77,8 +75,6 @@
   </a>
 </p>
 
----
-
 ## Physical Units & Linear Algebra
 
 Dimensions (`[m/s]`, `[N/m]`, `[Pa]`, `[degC]`) are checked across arithmetic, matrices, and native LU linear solves (`\`) at compile time — then erased completely to raw IEEE-754 `f64` doubles.
@@ -111,8 +107,6 @@ error[E0201]: incompatible physical dimensions in addition/subtraction
    │                ^^^^^^^^^^^^^^^^^^ cannot combine `float[m/s]` and `float[m/s^2]`
 ```
 
----
-
 ## Compiler-Native Forward-Mode Autodiff
 
 `ad.deriv(f, x)` synthesizes a dual-number tangent function directly in MIR — preserving physical units (`float[Y/X]`) with zero tape allocation and no finite-difference error.
@@ -130,8 +124,6 @@ fn main() {
     assert abs(cos(x) - x) < 1e-12
 }
 ```
-
----
 
 ## Adaptive ODE Solvers & 2D Plotting
 
@@ -156,8 +148,6 @@ fn main() {
     fig.save("oscillator.svg")
 }
 ```
-
----
 
 ## Broadcasting, Signals & Statistics
 

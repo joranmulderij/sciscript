@@ -1,30 +1,59 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 154" width="440" height="154" role="img" aria-label="Fast JIT, Native AOT &amp; IDE">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 156" width="440" height="156" role="img" aria-label="JIT, AOT &amp; IDE">
   <defs>
-    <linearGradient id="bg-tooling-light" x1="0" y1="0" x2="440" y2="154" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#ffffff"/>
-      <stop offset="100%" stop-color="#f8fafc"/>
+    <linearGradient id="bg-tooling-light" x1="0" y1="0" x2="440" y2="156" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="100%" stop-color="#ffffff"/>
     </linearGradient>
-    <linearGradient id="bar-tooling-light" x1="0" y1="0" x2="440" y2="0" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#0284c7"/>
-      <stop offset="100%" stop-color="#0d9488"/>
+    <radialGradient id="g1-tooling-light" cx="16%" cy="50%" r="44%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="g2-tooling-light" cx="86%" cy="76%" r="42%">
+      <stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#2dd4bf" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dots-tooling-light" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="1" fill="#0f172a" opacity="0.07"/>
+    </pattern>
+    <linearGradient id="tile-tooling-light" x1="22" y1="36" x2="106" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#0b1120"/>
+    </linearGradient>
+    <linearGradient id="ig-tooling-light" x1="8" y1="8" x2="40" y2="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#2dd4bf"/>
     </linearGradient>
     <clipPath id="clip-tooling-light">
-      <rect x="1" y="1" width="438" height="152" rx="15"/>
+      <rect x="1" y="1" width="438" height="154" rx="18"/>
     </clipPath>
   </defs>
 
   <g clip-path="url(#clip-tooling-light)">
-    <rect x="1" y="1" width="438" height="152" rx="15" fill="url(#bg-tooling-light)"/>
-    <rect x="1" y="1" width="438" height="3.5" fill="url(#bar-tooling-light)" opacity="0.85"/>
-    <circle cx="414" cy="24" r="54" fill="#0d9488" opacity="0.05"/>
+    <rect x="1" y="1" width="438" height="154" fill="url(#bg-tooling-light)"/>
+    <rect x="1" y="1" width="438" height="154" fill="url(#dots-tooling-light)"/>
+    <rect x="1" y="1" width="438" height="154" fill="url(#g1-tooling-light)"/>
+    <rect x="1" y="1" width="438" height="154" fill="url(#g2-tooling-light)"/>
   </g>
-  <rect x="1" y="1" width="438" height="152" rx="15" fill="none" stroke="#e2e8f0" stroke-width="1.5"/>
+  <rect x="1" y="1" width="438" height="154" rx="18" fill="none" stroke="#e2e8f0" stroke-width="1.5"/>
 
-  <rect x="22" y="22" width="191" height="24" rx="12" fill="#ccfbf1" stroke="#99f6e4" stroke-width="1"/>
-  <text x="34" y="38" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#0d9488">CRANELIFT + 17-CAP LSP</text>
+  <!-- Inner squircle icon tile matching github-social-preview -->
+  <rect x="22" y="36" width="84" height="84" rx="20" fill="url(#tile-tooling-light)" stroke="#1e3a5f" stroke-width="1.5"/>
+  <g transform="translate(34, 48) scale(1.25)">
+    
+      <path d="M26 8 L13 26 H23 L21 40 L35 21 H25 Z" fill="none" stroke="url(#ig-tooling-light)" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+      <circle cx="26" cy="8" r="2.5" fill="#38bdf8"/>
+      <circle cx="21" cy="40" r="2.5" fill="#2dd4bf"/>
+    
+  </g>
 
-  <text x="22" y="76" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, sans-serif" font-size="19" font-weight="700" letter-spacing="-0.3" fill="#0f172a">Fast JIT, Native AOT &amp; IDE</text>
+  <!-- Pill badge -->
+  <rect x="124" y="26" width="132" height="22" rx="11" fill="#e0f2fe" stroke="#bae6fd" stroke-width="1"/>
+  <text x="190.0" y="40.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" letter-spacing="0.9" fill="#0284c7">CRANELIFT + LSP</text>
 
-  <text x="22" y="104" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, sans-serif" font-size="13.5" fill="#475569">Instant run/test/repl, standalone native build,</text>
-  <text x="22" y="124" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, sans-serif" font-size="13.5" fill="#475569">unit-aware hover/inlay hints &amp; VS Code extension.</text>
+  <!-- Title -->
+  <text x="124" y="80" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, sans-serif" font-size="22" font-weight="800" letter-spacing="-0.5" fill="#0f172a">JIT, AOT &amp; IDE</text>
+
+  <!-- Subtitle -->
+  <text x="124" y="106" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, sans-serif" font-size="13.2" fill="#475569">Instant run/test/repl, native builds,</text>
+  <text x="124" y="125" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, sans-serif" font-size="13.2" fill="#475569">17-cap LSP &amp; VS Code extension.</text>
 </svg>
