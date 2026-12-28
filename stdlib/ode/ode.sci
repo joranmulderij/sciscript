@@ -1,6 +1,7 @@
 // Ordinary differential equation solvers (`ode.solve`) using adaptive Dormand-Prince RK45 integration.
 
 /// Adaptive RK45 ODE integration result containing time points `t` and state columns `y`.
+@drop("sci_ode_sol_free")
 pub extern type OdeSolution {
     /// Adaptive solver time grid `t` in seconds.
     @get("sci_ode_sol_t")

@@ -760,7 +760,7 @@ fn cli_minimal_rust_counter_package_example() {
     let bare_script = dir.join("bare_counter.sci");
     std::fs::write(
         &bare_script,
-        "use counter.Counter\nfn main() {\n    let c: Counter = Counter.new(start: 3)\n    assert c.increment(by: 4) == 7\n    c.free()\n}\n",
+        "use counter.Counter\nfn main() {\n    let c: Counter = Counter.new(start: 3)\n    assert c.increment(by: 4) == 7\n}\n",
     )
     .unwrap();
     let bare_run = Command::new(cli_bin())

@@ -35,7 +35,7 @@
             <tbody>
               <tr><td><code>Vec&lt;float, 3&gt;</code></td><td>Fixed 3-element column vector</td><td>Stack-allocated, SIMD-friendly, shape checked at compile time.</td></tr>
               <tr><td><code>Mat&lt;float, 3, 3&gt;</code></td><td>Fixed 3&times;3 matrix</td><td>Stack-allocated, unrolled small-matrix ops.</td></tr>
-              <tr><td><code>Vec&lt;float, ?&gt;</code></td><td>Dynamic-length vector</td><td>CoW heap buffer, runtime bounds &amp; shape checks.</td></tr>
+              <tr><td><code>Vec&lt;float, ?&gt;</code></td><td>Dynamic-length vector</td><td>Reference-counted heap buffer, runtime bounds &amp; shape checks.</td></tr>
               <tr><td><code>Mat&lt;float, N, M&gt;</code></td><td>Shape-polymorphic matrix</td><td>Compile-time symbolic dimension checking (e.g. <code>(N, K) * (K, M) -> (N, M)</code>).</td></tr>
               <tr><td><code>Tensor&lt;float, [?, ?, 3]&gt;</code></td><td>Hybrid 3-D tensor</td><td>First two axes dynamic, last axis statically 3.</td></tr>
               <tr><td><code>SparseMat&lt;float&gt;</code></td><td>Compressed Sparse Row/Column matrix</td><td>For FEA stiffness matrices &amp; large PDE grids.</td></tr>
@@ -101,7 +101,7 @@ let y = A * x                  // inferred: Vec&lt;float, 2&gt;
         </div>
 
         <h2>Indexing, Slicing &amp; Boolean Masking</h2>
-        <p>Indexing is <strong>0-based</strong>. Slicing creates zero-copy views (converted to owned CoW copies only on write if aliased):</p>
+        <p>Indexing is <strong>0-based</strong>. Use <code>copy(x)</code> or <code>deepcopy(x)</code> when you want an independent buffer:</p>
         <pre><code class="language-sci">let M = linalg.reshape(0..12 |> collect(), (3, 4))
 
 let elem     = M[1, 2]           // single element (row 1, col 2)

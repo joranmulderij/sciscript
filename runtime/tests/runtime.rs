@@ -55,27 +55,35 @@ fn sci_str_lifecycle_concat_eq_len_and_null_safety() {
 
 #[test]
 fn sci_tuple_roundtrip_i64_f64_ptr_and_bool() {
+    reset_live_objects();
     let t = sci_tuple_new(4);
     let s = sci_str_new(b"tag".as_ptr(), 3);
+    assert_eq!(sci_live_objects(), 2);
     sci_tuple_set_i64(t, 0, -999);
     sci_tuple_set_f64(t, 1, 2.718281828);
     sci_tuple_set_ptr(t, 2, s as *mut u8);
+    assert_eq!(sci_ref_count(s as *mut u8), 2);
     sci_tuple_set_bool(t, 3, 1);
 
     assert_eq!(sci_tuple_get_i64(t, 0), -999);
     assert!((sci_tuple_get_f64(t, 1) - 2.718281828).abs() < 1e-12);
     let ptr_back = sci_tuple_get_ptr(t, 2) as *mut SciStr;
     assert_eq!(ptr_back, s);
+    assert_eq!(sci_ref_count(s as *mut u8), 3);
     assert_eq!(sci_tuple_get_bool(t, 3), 1);
     unsafe {
         assert_eq!((&*ptr_back).as_str(), "tag");
-        drop(Box::from_raw(s));
-        drop(Box::from_raw(t));
     }
+    sci_release(ptr_back as *mut u8);
+    sci_release(s as *mut u8);
+    assert_eq!(sci_ref_count(s as *mut u8), 1);
+    sci_release(t as *mut u8);
+    assert_eq!(sci_live_objects(), 0);
 }
 
 #[test]
-fn sci_vec_cow_clone_negative_indexing_and_ops() {
+fn sci_vec_copy_negative_indexing_and_ops() {
+    reset_live_objects();
     let v1 = sci_vec_new(3);
     assert_eq!(sci_vec_len(v1), 3);
     sci_vec_set(v1, 0, 10.0);
@@ -86,9 +94,9 @@ fn sci_vec_cow_clone_negative_indexing_and_ops() {
     assert_eq!(sci_vec_get(v1, -1), 30.0);
     assert_eq!(sci_vec_get(v1, -3), 10.0);
 
-    let v2 = sci_vec_clone(v1);
+    let v2 = sci_vec_copy(v1);
     sci_vec_set(v2, 1, 99.0);
-    assert_eq!(sci_vec_get(v1, 1), 20.0, "mutating clone must not mutate original");
+    assert_eq!(sci_vec_get(v1, 1), 20.0, "mutating explicit copy must not mutate original");
     assert_eq!(sci_vec_get(v2, 1), 99.0);
 
     assert_eq!(sci_vec_sum(v1), 60.0);
@@ -110,10 +118,11 @@ fn sci_vec_cow_clone_negative_indexing_and_ops() {
         assert_eq!((*scaled).as_slice(), &[25.0, 50.0, 75.0]);
         assert_eq!((*shifted).as_slice(), &[5.0, 15.0, 25.0]);
         assert_eq!((*powed).as_slice(), &[100.0, 400.0, 900.0]);
-        for p in [v1, v2, add, sub, mul, div, scaled, shifted, powed] {
-            drop(Box::from_raw(p));
-        }
     }
+    for p in [v1, v2, add, sub, mul, div, scaled, shifted, powed] {
+        sci_release(p as *mut u8);
+    }
+    assert_eq!(sci_live_objects(), 0);
 }
 
 #[test]
@@ -261,4 +270,155 @@ fn exit_hooks_register_once_and_run() {
     register_exit_hook(inc_hook);
     sci_rt_run_exit_hooks();
     assert_eq!(COUNTER.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn sci_copy_and_deepcopy_nested_containers_and_rc_leaks() {
+    reset_live_objects();
+    let v = SciVec::from_vec(vec![1.0, 2.0, 3.0]);
+    let outer = sci_tuple_new(2);
+    sci_tuple_set_f64(outer, 0, 42.0);
+    sci_tuple_set_ptr(outer, 1, v as *mut u8);
+    assert_eq!(sci_live_objects(), 2);
+    assert_eq!(sci_ref_count(v as *mut u8), 2);
+
+    // Shallow copy: new tuple, shared inner vector (rc becomes 3)
+    let shallow = sci_copy(outer as *mut u8) as *mut SciTuple;
+    assert_ne!(shallow, outer);
+    assert_eq!(sci_live_objects(), 3);
+    assert_eq!(sci_ref_count(v as *mut u8), 3);
+    let sv = sci_tuple_get_ptr(shallow, 1) as *mut SciVec;
+    assert_eq!(sv, v);
+    sci_vec_set(sv, 0, 99.0);
+    assert_eq!(sci_vec_get(v, 0), 99.0);
+    sci_release(sv as *mut u8);
+
+    // Deep copy: new tuple AND independent inner vector
+    let deep = sci_deepcopy(outer as *mut u8) as *mut SciTuple;
+    assert_ne!(deep, outer);
+    assert_eq!(sci_live_objects(), 5);
+    let dv = sci_tuple_get_ptr(deep, 1) as *mut SciVec;
+    assert_ne!(dv, v);
+    sci_vec_set(dv, 0, -5.0);
+    assert_eq!(sci_vec_get(v, 0), 99.0, "deepcopy must not alias inner vector");
+    assert_eq!(sci_vec_get(dv, 0), -5.0);
+    sci_release(dv as *mut u8);
+
+    // Release everything -> 0 live objects
+    sci_release(deep as *mut u8);
+    sci_release(shallow as *mut u8);
+    sci_release(outer as *mut u8);
+    sci_release(v as *mut u8);
+    assert_eq!(sci_live_objects(), 0);
+}
+
+#[test]
+fn sci_extern_wrap_drop_and_take_prevent_double_free() {
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn test_drop(p: *mut u8) {
+        if !p.is_null() {
+            DROPS.fetch_add(1, Ordering::SeqCst);
+            unsafe { drop(Box::from_raw(p as *mut i64)) };
+        }
+    }
+
+    reset_live_objects();
+    DROPS.store(0, Ordering::SeqCst);
+
+    // 1. Automatic drop when last reference is released
+    let raw1 = Box::into_raw(Box::new(123_i64)) as *mut u8;
+    let h1 = sci_extern_wrap(raw1, test_drop as *const u8);
+    assert_eq!(sci_extern_unwrap(h1), raw1);
+    sci_retain(h1 as *mut u8);
+    sci_release(h1 as *mut u8);
+    assert_eq!(DROPS.load(Ordering::SeqCst), 0);
+    sci_release(h1 as *mut u8);
+    assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+    assert_eq!(sci_live_objects(), 0);
+
+    // 2. Explicit take (manual .free()) nulls raw so automatic release does not double-free
+    let raw2 = Box::into_raw(Box::new(456_i64)) as *mut u8;
+    let h2 = sci_extern_wrap(raw2, test_drop as *const u8);
+    let taken = sci_extern_take(h2);
+    assert_eq!(taken, raw2);
+    assert!(sci_extern_unwrap(h2).is_null());
+    unsafe { test_drop(taken) };
+    assert_eq!(DROPS.load(Ordering::SeqCst), 2);
+    sci_release(h2 as *mut u8);
+    assert_eq!(DROPS.load(Ordering::SeqCst), 2, "must not double-free after take");
+    assert_eq!(sci_live_objects(), 0);
+}
+
+#[test]
+fn runtime_capture_mode_never_crashes_on_null_oob_overflow_divzero_or_mismatch() {
+    reset_live_objects();
+
+    let check_err = |f: &dyn Fn(), expected: &str| {
+        begin_runtime_capture();
+        f();
+        let err = end_runtime_capture();
+        assert!(
+            err.as_deref().is_some_and(|m| m.contains(expected)),
+            "expected runtime error containing `{expected}`, got `{err:?}`"
+        );
+    };
+
+    // Integer div/rem by zero and overflow
+    check_err(&|| { assert_eq!(sci_idiv(10, 0), 0); }, "division by zero");
+    check_err(&|| { assert_eq!(sci_idiv(i64::MIN, -1), 0); }, "overflow");
+    check_err(&|| { assert_eq!(sci_irem(10, 0), 0); }, "remainder by zero");
+
+    // Null pointers across Vec, Mat, Tuple
+    check_err(&|| { assert_eq!(sci_vec_get(std::ptr::null_mut(), 0), 0.0); }, "null");
+    check_err(&|| { sci_vec_set(std::ptr::null_mut(), 0, 1.0); }, "null");
+    check_err(&|| { assert_eq!(sci_mat_get(std::ptr::null_mut(), 0, 0), 0.0); }, "null");
+    check_err(&|| { sci_mat_set(std::ptr::null_mut(), 0, 0, 1.0); }, "null");
+    check_err(&|| { assert_eq!(sci_tuple_get_i64(std::ptr::null_mut(), 0), 0); }, "null");
+
+    // Negative / overflow allocations
+    check_err(&|| {
+        let v = sci_vec_new(-5);
+        sci_release(v as *mut u8);
+    }, "negative");
+    check_err(&|| {
+        let m = sci_mat_new(i64::MAX, i64::MAX);
+        sci_release(m as *mut u8);
+    }, "allocation limit");
+
+    // OOB vector/matrix/tuple indexing & slicing & cross & shape mismatches
+    let v2 = SciVec::from_vec(vec![1.0, 2.0]);
+    let v3 = SciVec::from_vec(vec![1.0, 2.0, 3.0]);
+    let m23 = sci_mat_new(2, 3);
+    let m32 = sci_mat_new(3, 2);
+    let tup = sci_tuple_new(1);
+
+    check_err(&|| { assert_eq!(sci_vec_get(v2, 5), 0.0); }, "out of bounds");
+    check_err(&|| { assert_eq!(sci_vec_get(v2, -3), 0.0); }, "out of bounds");
+    check_err(&|| { sci_vec_set(v2, 2, 9.0); }, "out of bounds");
+    check_err(&|| {
+        let s = sci_vec_slice(v2, 0, 1, 10, 1, 0);
+        sci_release(s as *mut u8);
+    }, "slice bounds");
+    check_err(&|| {
+        let c = sci_vec_cross(v2, v3);
+        sci_release(c as *mut u8);
+    }, "3-element");
+    check_err(&|| {
+        let r = sci_vec_add(v2, v3);
+        sci_release(r as *mut u8);
+    }, "length mismatch");
+    check_err(&|| { assert_eq!(sci_mat_get(m23, 2, 0), 0.0); }, "out of bounds");
+    check_err(&|| { assert_eq!(sci_mat_get(m23, 0, -4), 0.0); }, "out of bounds");
+    check_err(&|| {
+        let r = sci_mat_add(m23, m32);
+        sci_release(r as *mut u8);
+    }, "shape mismatch");
+    check_err(&|| { assert_eq!(sci_tuple_get_i64(tup, 5), 0); }, "out of bounds");
+
+    sci_release(v2 as *mut u8);
+    sci_release(v3 as *mut u8);
+    sci_release(m23 as *mut u8);
+    sci_release(m32 as *mut u8);
+    sci_release(tup as *mut u8);
+    assert_eq!(sci_live_objects(), 0, "no RC objects leaked during error capture");
 }

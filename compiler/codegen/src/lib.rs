@@ -18,7 +18,7 @@ pub struct CompiledJit {
 }
 
 impl CompiledJit {
-    /// Execute the compiled `main()` function natively.
+    /// Execute the compiled `main()` function natively, capturing runtime errors cleanly.
     pub fn run_main(&self) -> Result<(), String> {
         let id = *self
             .func_ids
@@ -26,7 +26,12 @@ impl CompiledJit {
             .ok_or_else(|| "no `main` function found".to_string())?;
         let ptr = self.module.get_finalized_function(id);
         let f: extern "C" fn() = unsafe { std::mem::transmute(ptr) };
+        sciscript_rt::begin_runtime_capture();
         f();
+        let err = sciscript_rt::end_runtime_capture();
+        if let Some(msg) = err {
+            return Err(format!("runtime error: {msg}"));
+        }
         sciscript_rt::sci_rt_run_exit_hooks();
         Ok(())
     }
@@ -39,7 +44,12 @@ impl CompiledJit {
             .ok_or_else(|| format!("function `{name}` not found"))?;
         let ptr = self.module.get_finalized_function(id);
         let f: extern "C" fn() -> f64 = unsafe { std::mem::transmute(ptr) };
-        Ok(f())
+        sciscript_rt::begin_runtime_capture();
+        let val = f();
+        if let Some(msg) = sciscript_rt::end_runtime_capture() {
+            return Err(format!("runtime error: {msg}"));
+        }
+        Ok(val)
     }
 
     /// Call a compiled 1-arg `fn(f64) -> f64` natively.
@@ -50,7 +60,12 @@ impl CompiledJit {
             .ok_or_else(|| format!("function `{name}` not found"))?;
         let ptr = self.module.get_finalized_function(id);
         let f: extern "C" fn(f64) -> f64 = unsafe { std::mem::transmute(ptr) };
-        Ok(f(x))
+        sciscript_rt::begin_runtime_capture();
+        let val = f(x);
+        if let Some(msg) = sciscript_rt::end_runtime_capture() {
+            return Err(format!("runtime error: {msg}"));
+        }
+        Ok(val)
     }
 
     /// Call a compiled 0-arg function returning `i64`.
@@ -61,7 +76,12 @@ impl CompiledJit {
             .ok_or_else(|| format!("function `{name}` not found"))?;
         let ptr = self.module.get_finalized_function(id);
         let f: extern "C" fn() -> i64 = unsafe { std::mem::transmute(ptr) };
-        Ok(f())
+        sciscript_rt::begin_runtime_capture();
+        let val = f();
+        if let Some(msg) = sciscript_rt::end_runtime_capture() {
+            return Err(format!("runtime error: {msg}"));
+        }
+        Ok(val)
     }
 
     /// Run all `@test` functions in this module, returning `(name, Ok/Err)`.
@@ -178,7 +198,7 @@ fn cl_type(ty: MirTy, ptr_ty: types::Type) -> Option<types::Type> {
         MirTy::I64 => Some(types::I64),
         MirTy::F64 => Some(types::F64),
         MirTy::Bool => Some(types::I8),
-        MirTy::Ptr => Some(ptr_ty),
+        MirTy::Ptr | MirTy::RawPtr => Some(ptr_ty),
         MirTy::Void => None,
     }
 }
@@ -292,6 +312,36 @@ fn emit_module<M: Module>(
                         )?;
                     }
                     MirInst::FnAddr { .. } => {}
+                    MirInst::ExternFnAddr { symbol, .. } => {
+                        declare_rt_sym(
+                            module,
+                            &mut rt_cache,
+                            symbol,
+                            &[MirTy::RawPtr],
+                            MirTy::Void,
+                            ptr_ty,
+                        )?;
+                    }
+                    MirInst::Retain { .. } => {
+                        declare_rt_sym(
+                            module,
+                            &mut rt_cache,
+                            "sci_retain",
+                            &[MirTy::Ptr],
+                            MirTy::Void,
+                            ptr_ty,
+                        )?;
+                    }
+                    MirInst::Release { .. } => {
+                        declare_rt_sym(
+                            module,
+                            &mut rt_cache,
+                            "sci_release",
+                            &[MirTy::Ptr],
+                            MirTy::Void,
+                            ptr_ty,
+                        )?;
+                    }
                     MirInst::Unary { op, .. } => {
                         if let Some(sym) = unary_rt_symbol(*op) {
                             declare_rt_sym(
@@ -313,6 +363,30 @@ fn emit_module<M: Module>(
                             "sci_pow",
                             &[MirTy::F64, MirTy::F64],
                             MirTy::F64,
+                            ptr_ty,
+                        )?;
+                    }
+                    MirInst::Binary {
+                        op: MirBinOp::IDiv, ..
+                    } => {
+                        declare_rt_sym(
+                            module,
+                            &mut rt_cache,
+                            "sci_idiv",
+                            &[MirTy::I64, MirTy::I64],
+                            MirTy::I64,
+                            ptr_ty,
+                        )?;
+                    }
+                    MirInst::Binary {
+                        op: MirBinOp::IRem, ..
+                    } => {
+                        declare_rt_sym(
+                            module,
+                            &mut rt_cache,
+                            "sci_irem",
+                            &[MirTy::I64, MirTy::I64],
+                            MirTy::I64,
                             ptr_ty,
                         )?;
                     }
@@ -351,7 +425,7 @@ fn emit_module<M: Module>(
                     MirTy::I64 => builder.ins().iconst(types::I64, 0),
                     MirTy::F64 => builder.ins().f64const(0.0),
                     MirTy::Bool => builder.ins().iconst(types::I8, 0),
-                    MirTy::Ptr => builder.ins().iconst(ptr_ty, 0),
+                    MirTy::Ptr | MirTy::RawPtr => builder.ins().iconst(ptr_ty, 0),
                     MirTy::Void => continue,
                 };
                 builder.def_var(v, zero);
@@ -431,12 +505,15 @@ fn emit_module<M: Module>(
             .map_err(|e| format!("codegen error in `{}`: {e:?}", f.name))?;
     }
 
-    // 4. For AOT executable, emit C `main() -> i32` calling `sci_user_main()` then `sci_rt_run_exit_hooks()`
+    // 4. For AOT executable, emit C `main() -> i32` enabling AOT error mode, calling `sci_user_main()`, then `sci_rt_run_exit_hooks()`
     if emit_c_main_wrapper {
         if let Some(&user_main_id) = func_ids.get("main") {
-            let exit_sig = module.make_signature();
+            let void_sig = module.make_signature();
+            let aot_mode_id = module
+                .declare_function("sci_rt_enter_aot_mode", Linkage::Import, &void_sig)
+                .map_err(|e| e.to_string())?;
             let exit_id = module
-                .declare_function("sci_rt_run_exit_hooks", Linkage::Import, &exit_sig)
+                .declare_function("sci_rt_run_exit_hooks", Linkage::Import, &void_sig)
                 .map_err(|e| e.to_string())?;
 
             ctx.clear();
@@ -450,6 +527,8 @@ fn emit_module<M: Module>(
             let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
             let entry = builder.create_block();
             builder.switch_to_block(entry);
+            let aot_ref = module.declare_func_in_func(aot_mode_id, builder.func);
+            builder.ins().call(aot_ref, &[]);
             let fref = module.declare_func_in_func(user_main_id, builder.func);
             builder.ins().call(fref, &[]);
             let exit_ref = module.declare_func_in_func(exit_id, builder.func);
@@ -538,9 +617,25 @@ fn emit_inst<M: Module>(
             let v = builder.ins().iconst(types::I8, i64::from(*val));
             def_v(builder, *dst, v);
         }
+        MirInst::ConstNull { dst } => {
+            let v = builder.ins().iconst(ptr_ty, 0);
+            def_v(builder, *dst, v);
+        }
         MirInst::Copy { dst, src } => {
             let v = use_v(builder, *src);
             def_v(builder, *dst, v);
+        }
+        MirInst::Retain { src } => {
+            let p = use_v(builder, *src);
+            let fid = rt_cache["sci_retain"];
+            let fref = module.declare_func_in_func(fid, builder.func);
+            builder.ins().call(fref, &[p]);
+        }
+        MirInst::Release { src } => {
+            let p = use_v(builder, *src);
+            let fid = rt_cache["sci_release"];
+            let fref = module.declare_func_in_func(fid, builder.func);
+            builder.ins().call(fref, &[p]);
         }
         MirInst::Unary { dst, op, src } => {
             let x = use_v(builder, *src);
@@ -580,8 +675,18 @@ fn emit_inst<M: Module>(
                 MirBinOp::IAdd => builder.ins().iadd(l, r),
                 MirBinOp::ISub => builder.ins().isub(l, r),
                 MirBinOp::IMul => builder.ins().imul(l, r),
-                MirBinOp::IDiv => builder.ins().sdiv(l, r),
-                MirBinOp::IRem => builder.ins().srem(l, r),
+                MirBinOp::IDiv => {
+                    let fid = rt_cache["sci_idiv"];
+                    let fref = module.declare_func_in_func(fid, builder.func);
+                    let call = builder.ins().call(fref, &[l, r]);
+                    builder.inst_results(call)[0]
+                }
+                MirBinOp::IRem => {
+                    let fid = rt_cache["sci_irem"];
+                    let fref = module.declare_func_in_func(fid, builder.func);
+                    let call = builder.ins().call(fref, &[l, r]);
+                    builder.inst_results(call)[0]
+                }
                 MirBinOp::FAdd => builder.ins().fadd(l, r),
                 MirBinOp::FSub => builder.ins().fsub(l, r),
                 MirBinOp::FMul => builder.ins().fmul(l, r),
@@ -672,6 +777,12 @@ fn emit_inst<M: Module>(
                 let addr = builder.ins().func_addr(ptr_ty, fref);
                 def_v(builder, *dst, addr);
             }
+        }
+        MirInst::ExternFnAddr { dst, symbol } => {
+            let fid = rt_cache[symbol];
+            let fref = module.declare_func_in_func(fid, builder.func);
+            let addr = builder.ins().func_addr(ptr_ty, fref);
+            def_v(builder, *dst, addr);
         }
     }
 }

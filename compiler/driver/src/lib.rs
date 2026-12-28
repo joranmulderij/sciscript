@@ -287,7 +287,8 @@ fn collect_external_mir_symbols(mir: &MirModule) -> Vec<String> {
             for inst in &bb.insts {
                 let sym = match inst {
                     MirInst::RuntimeCall { symbol, .. }
-                    | MirInst::RuntimeCallWithStr { symbol, .. } => Some(symbol.as_str()),
+                    | MirInst::RuntimeCallWithStr { symbol, .. }
+                    | MirInst::ExternFnAddr { symbol, .. } => Some(symbol.as_str()),
                     _ => None,
                 };
                 if let Some(s) = sym {

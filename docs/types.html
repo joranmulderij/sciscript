@@ -178,11 +178,11 @@ fn normalize&lt;T: Float, dim D, const N: int&gt;(v: Vec&lt;T[D], N&gt;) -> Vec&
         <ul>
           <li><strong>Scalars are values:</strong> <code>int</code>, <code>float</code>, <code>bool</code>, <code>complex</code>, and unit quantities are copied on assignment and when passed to functions.</li>
           <li><strong>Everything else is a reference:</strong> vectors, matrices, tensors, strings, tuples, <code>struct</code> instances, and <code>extern type</code> handles. Assigning (<code>var b = a</code>) or passing (<code>f(a)</code>) shares the same underlying object; nothing is copied. Mutations through any alias are visible through all of them.</li>
-          <li><strong>Copies are explicit:</strong> call <code>.copy()</code> to get an independent object, e.g. <code>var b = a.copy()</code>.</li>
+          <li><strong>Copies are explicit:</strong> call <code>copy(a)</code> for a shallow copy (independent vector/matrix buffer, or a new struct/tuple sharing nested references) or <code>deepcopy(a)</code> to recursively duplicate nested containers into completely independent objects.</li>
           <li><strong>Mutation permission, not ownership:</strong> function parameters are read-only by default. Mark a parameter <code>mut</code> to allow the function to modify the caller's object in place; the call site must pass a mutable binding (<code>var</code> or another <code>mut</code> parameter). <code>let</code> and non-<code>mut</code> parameters are read-only <em>views</em>: they forbid writes through that name, but do not freeze the object if it is also reachable through a mutable alias.</li>
           <li><strong>Rebinding is local:</strong> assigning a new object to a parameter or variable (<code>u = zeros(n)</code>) only rebinds that name; it never affects the caller's binding.</li>
-          <li><strong>Deterministic reclamation:</strong> every heap object carries a reference count. The compiler inserts retain/release operations, and an object (including <code>extern type</code> handles, via their registered destructor) is freed as soon as its last reference goes away. Strings are immutable, so sharing them is always safe.</li>
-          <li><strong>Static RC elision:</strong> the MIR pass removes redundant retain/release pairs (borrowed parameters, last-use moves) so tight numerical loops carry no reference-count traffic.</li>
+          <li><strong>Deterministic reclamation:</strong> every heap object carries a reference count. The compiler inserts retain/release operations, and an object (including <code>extern type</code> handles annotated with <code>@drop("destructor_sym")</code>) is freed as soon as its last reference goes away. Strings are immutable, so sharing them is always safe.</li>
+          <li><strong>Static RC elision:</strong> function parameters are borrowed (+0) unless rebound, and single-use temporaries are moved without extra retain/release traffic inside tight numerical loops.</li>
         </ul>
         <pre><code class="language-sci">fn step_in_place(mut u: Mat&lt;float, ?, ?&gt;, alpha: float, dt: float) {
     // `mut` permits in-place mutation of the caller's matrix (no copy is ever made)
@@ -196,8 +196,8 @@ fn normalize&lt;T: Float, dim D, const N: int&gt;(v: Vec&lt;T[D], N&gt;) -> Vec&
 
 fn main() {
     var grid = zeros(64, 64)
-    var alias = grid           // same matrix, not a copy
-    var snapshot = grid.copy() // independent copy
+    var alias = grid              // same matrix, not a copy
+    var snapshot = copy(grid)     // independent copy (use `deepcopy(x)` for nested structs/tuples)
 
     step_in_place(grid, 0.1, 0.01)
     assert alias[1, 1] == grid[1, 1]   // alias observes the update

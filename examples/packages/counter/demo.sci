@@ -17,5 +17,4 @@ fn main() {
     print("After reset: ${c.value}")
 
     assert c.value == 0
-    c.free()
 }

@@ -1,3 +1,3 @@
-pub fn test() -> int {
+pub fn util() -> int {
     return 5
 }

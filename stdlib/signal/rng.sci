@@ -1,6 +1,7 @@
 // Pseudorandom number generation (`rng.new`, `Rng.normal_vec`).
 
 /// Deterministic PCG pseudorandom number generator handle.
+@drop("sci_rng_free")
 pub extern type Rng
 
 extern "C" fn sci_rng_new(seed: int) -> Rng

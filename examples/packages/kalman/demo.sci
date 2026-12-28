@@ -52,6 +52,4 @@ fn main() {
     assert (pos_err in [m]) < 0.5, "position estimate diverged"
     assert (vel_err in [m/s]) < 0.5, "velocity estimate diverged"
     assert (sigma in [m]) < 0.35, "position uncertainty did not shrink"
-
-    kf.free()
 }

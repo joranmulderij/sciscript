@@ -4,6 +4,7 @@
 // `pub extern type`, `@get`, `@index_get`, `@link_name`, and `impl` methods.
 
 /// Opaque handle to a native Rust `KalmanFilter` instance.
+@drop("kalman_free")
 pub extern type KalmanFilter {
     /// Current estimated position in meters.
     @get("kalman_position")
@@ -41,7 +42,6 @@ extern "C" fn kalman_new(
 
 extern "C" fn kalman_predict(kf: KalmanFilter, dt: float[s])
 extern "C" fn kalman_update(kf: KalmanFilter, z: float[m]) -> float[m]
-extern "C" fn kalman_free(kf: KalmanFilter)
 
 @link_name("kalman_chi_squared_1d")
 extern "C" fn abi_chi_squared(residual: float[m], variance: float[m^2]) -> float
@@ -83,11 +83,6 @@ impl KalmanFilter {
     pub fn std_dev(self) -> float[m] {
         sqrt(self.variance)
     }
-
-    /// Releases the underlying Rust heap allocation for this filter.
-    pub fn free(self) {
-        kalman_free(self)
-    }
 }
 
 // ============================================================================
@@ -112,7 +107,6 @@ fn test_kalman_inline_predict_and_update() {
     assert kf.steps == 1
     assert abs((kf.last_innovation in [m]) - 1.0) < 1e-12
     assert (kf.std_dev() in [m]) < 2.0
-    kf.free()
 }
 
 @test

@@ -1562,3 +1562,583 @@ fn main() {
     let aot_val: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
     assert!((aot_val - expected).abs() < 1e-5);
 }
+
+#[test]
+fn jit_and_aot_reference_semantics_copy_deepcopy_mut_and_zero_leaks() {
+    let src = r#"
+struct Body {
+    pos: Vec<float, 3>,
+    mass: float,
+}
+
+struct Scene {
+    body: Body,
+    tag: str,
+}
+
+fn step_in_place(mut u: Mat<float, ?, ?>, alpha: float, dt: float) {
+    let (ny, nx) = u.shape()
+    for i in 1..(ny - 1) {
+        for j in 1..(nx - 1) {
+            u[i, j] += alpha * dt * (u[i + 1, j] + u[i - 1, j] + u[i, j + 1] + u[i, j - 1] - 4.0 * u[i, j])
+        }
+    }
+}
+
+fn mutate_vec(mut v: Vec<float, ?>) {
+    v[0] = 42.0
+}
+
+fn rebind_local(mut v: Vec<float, ?>) {
+    v = [999.0, 888.0]
+}
+
+fn identity(v: Vec<float, ?>) -> Vec<float, ?> {
+    v
+}
+
+fn run_memory_model() -> float {
+    // 1. Reference semantics on Vec: aliasing + in-place mut parameter
+    var a = [1.0, 2.0, 3.0]
+    var alias = a
+    alias[1] = 20.0
+    assert a[1] == 20.0
+    mutate_vec(a)
+    assert alias[0] == 42.0
+
+    // 2. Rebinding a parameter is local and does not affect caller
+    rebind_local(a)
+    assert a[0] == 42.0
+
+    // 3. Rebinding `a` does not affect a prior `let` binding
+    let frozen_ref = a
+    a = [7.0, 8.0, 9.0]
+    assert frozen_ref[0] == 42.0
+    assert a[0] == 7.0
+
+    // 4. Explicit copy on Vec and Mat (plus docs/types.html example!)
+    var grid = zeros(5, 5)
+    grid[2, 2] = 10.0
+    var grid_alias = grid
+    var grid_snap = copy(grid)
+    step_in_place(grid, 0.5, 0.1)
+    assert abs(grid_alias[2, 2] - grid[2, 2]) < 1e-12
+    assert abs(grid_snap[2, 2] - 10.0) < 1e-12
+    assert grid[2, 2] < 10.0
+
+    // 5. Shallow copy vs deep copy on nested structs with heap fields
+    var b1 = Body { pos: [1.0, 2.0, 3.0], mass: 10.0 }
+    var shallow = copy(b1)
+    shallow.mass = 99.0
+    assert b1.mass == 10.0          // top-level scalar field copied
+    shallow.pos[0] = 50.0
+    assert b1.pos[0] == 50.0        // nested Vec is SHARED in shallow copy!
+    shallow.pos = [0.0, 0.0, 0.0]
+    assert b1.pos[0] == 50.0        // rebinding field on shallow does not affect b1
+
+    var s1 = Scene { body: b1, tag: "alpha" }
+    var deep = deepcopy(s1)
+    deep.body.pos[0] = -123.0
+    deep.body.mass = 777.0
+    assert s1.body.pos[0] == 50.0   // nested Vec is INDEPENDENT in deepcopy!
+    assert s1.body.mass == 10.0
+    assert deep.tag == "alpha"
+
+    // 6. Returning borrowed param + scalar copy/deepcopy + loops with temporaries
+    let ret_same = identity(a)
+    assert ret_same[0] == 7.0
+    assert copy(5) == 5
+    assert deepcopy(3.25) == 3.25
+
+    var acc = 0.0
+    for i in 0..200 {
+        var tmp = [1.0, 2.0, 3.0]
+        tmp .+= (i as float)
+        let msg = "iter=${i}"
+        if msg.len() > 0 {
+            acc += tmp[0]
+        }
+        // Early reassignment stress
+        tmp = ones(3)
+        acc += sum(tmp)
+    }
+
+    acc + b1.pos[0] + deep.body.pos[0]
+}
+
+fn main() {
+    print("${run_memory_model():.2f}")
+}
+"#;
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    let jit = compile_to_jit("ref_semantics.sci", src).expect("should compile");
+    let val = jit.call_f64("run_memory_model").unwrap();
+    // acc = sum_{i=0..200} ((1 + i) + 3) = 200*4 + 199*200/2 = 800 + 19900 = 20700
+    // + 50.0 + (-123.0) = 20627.0
+    assert!((val - 20627.0).abs() < 1e-9, "got {val}");
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "expected zero leaked RC objects after JIT execution"
+    );
+
+    let out = compile_and_run_aot("ref_semantics", src, None, &[]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "20627.00");
+}
+
+#[test]
+fn jit_zero_leaks_with_ode_and_rng_auto_drop() {
+    let src = r#"
+use std.ode
+use std.rng
+
+fn decay(t: float[s], y: Vec<float, 1>) -> Vec<float, 1> {
+    [-y[0]]
+}
+
+fn run_stdlib_rc() -> float {
+    let sol = ode.solve(decay, [1.0], (0.0 [s], 1.0 [s]))
+    let y0 = sol.y[0]
+    let last = y0[-1]
+    let gen = rng.new(seed: 7)
+    let samples = gen.normal_vec(16)
+    last + sum(samples) * 0.0
+}
+"#;
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    let jit = compile_to_jit("stdlib_rc.sci", src).expect("should compile");
+    let got = jit.call_f64("run_stdlib_rc").unwrap();
+    assert!((got - (-1.0_f64).exp()).abs() < 1e-4, "got {got}");
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "expected zero leaked RC objects after std.ode + std.rng execution"
+    );
+}
+
+#[test]
+fn extern_type_at_drop_runs_automatically_and_supports_explicit_free() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    static LIVE_NATIVE: AtomicI64 = AtomicI64::new(0);
+    static TOTAL_DROPS: AtomicI64 = AtomicI64::new(0);
+
+    extern "C" fn custom_res_new(id: i64) -> *mut i64 {
+        LIVE_NATIVE.fetch_add(1, Ordering::SeqCst);
+        Box::into_raw(Box::new(id))
+    }
+    extern "C" fn custom_res_id(p: *mut i64) -> i64 {
+        if p.is_null() {
+            0
+        } else {
+            unsafe { *p }
+        }
+    }
+    extern "C" fn custom_res_free(p: *mut i64) {
+        if !p.is_null() {
+            LIVE_NATIVE.fetch_sub(1, Ordering::SeqCst);
+            TOTAL_DROPS.fetch_add(1, Ordering::SeqCst);
+            unsafe { drop(Box::from_raw(p)) };
+        }
+    }
+
+    let src = r#"
+@drop("custom_res_free")
+pub extern type CustomRes {
+    @get("custom_res_id")
+    pub id: int,
+}
+
+extern "C" fn custom_res_new(id: int) -> CustomRes
+extern "C" fn custom_res_free(r: CustomRes)
+
+struct Holder {
+    res: CustomRes,
+}
+
+fn make_res(id: int) -> CustomRes {
+    custom_res_new(id)
+}
+
+fn run_drop_test() -> int {
+    // 1. Auto-dropped without manual free
+    let r1 = make_res(10)
+    let r1_alias = r1
+    let h = Holder { res: r1 }
+    let v1 = r1_alias.id + h.res.id
+
+    // 2. Explicitly freed AND auto-drop on exit must NOT double-free
+    let r2 = custom_res_new(20)
+    let v2 = r2.id
+    custom_res_free(r2)
+
+    // 3. Loop allocating 5 resources -> all 5 auto-dropped
+    var acc = v1 + v2
+    for i in 0..5 {
+        let ri = custom_res_new(i)
+        acc += ri.id
+    }
+    acc
+}
+"#;
+
+    LIVE_NATIVE.store(0, Ordering::SeqCst);
+    TOTAL_DROPS.store(0, Ordering::SeqCst);
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+
+    let (prog, parse_diags) = sciscript_parser::parse(sciscript_span::FileId(0), src);
+    assert!(!parse_diags.has_errors());
+    let (checked, ty_diags) = sciscript_ty::check(&prog);
+    assert!(
+        !ty_diags.has_errors(),
+        "ty errors: {:?}",
+        ty_diags.items()
+    );
+    let mir = sciscript_mir::lower_program(&prog, &checked);
+    let extra: Vec<(&str, *const u8)> = vec![
+        ("custom_res_new", custom_res_new as *const u8),
+        ("custom_res_id", custom_res_id as *const u8),
+        ("custom_res_free", custom_res_free as *const u8),
+    ];
+    let jit = sciscript_codegen::compile_jit_with_symbols(&mir, &extra).expect("JIT compile");
+    let got = jit.call_i64("run_drop_test").unwrap();
+    // 10 + 10 + 20 + (0+1+2+3+4) = 50
+    assert_eq!(got, 50);
+    assert_eq!(LIVE_NATIVE.load(Ordering::SeqCst), 0, "all native resources must be freed");
+    assert_eq!(TOTAL_DROPS.load(Ordering::SeqCst), 7, "expected exactly 7 drops (no leak, no double-free)");
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "expected zero leaked RC wrappers"
+    );
+}
+
+#[test]
+fn jit_and_aot_complete_vector_matrix_ops_compound_index_slicing_and_zero_leaks() {
+    let src = r#"
+fn run_vec_mat() -> float {
+    // 1. Compound index assignment on Vec and Mat
+    var v = [10.0, 20.0, 30.0]
+    v[0] += 5.0       // 15.0
+    v[1] -= 4.0       // 16.0
+    v[2] *= 2.0       // 60.0
+    v[2] /= 3.0       // 20.0
+    assert abs(v[0] - 15.0) < 1e-12
+    assert abs(v[1] - 16.0) < 1e-12
+    assert abs(v[2] - 20.0) < 1e-12
+
+    // 2. Cross product, Vec equality, and slicing
+    let c = cross([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+    assert c == [0.0, 0.0, 1.0]
+    assert c != [1.0, 0.0, 0.0]
+    let sl1 = v[0..2]
+    assert sl1 == [15.0, 16.0]
+    let sl2 = v[1..=2]
+    assert sl2 == [16.0, 20.0]
+    let sl3 = v[1..]
+    assert sl3 == [16.0, 20.0]
+    let sl4 = v[..2]
+    assert sl4 == [15.0, 16.0]
+    let sl5 = v[..]
+    assert sl5 == v
+
+    // 3. Matrix arithmetic, reductions, unary neg, broadcast, transpose, .H, slicing, equality
+    var A = [1.0, 2.0; 3.0, 4.0]
+    let B = [10.0, 20.0; 30.0, 40.0]
+    let C = A + B
+    assert C == [11.0, 22.0; 33.0, 44.0]
+    assert (C - B) == A
+    assert (-A) == [-1.0, -2.0; -3.0, -4.0]
+    assert (2.0 * A) == [2.0, 4.0; 6.0, 8.0]
+    assert (B / 10.0) == A
+    assert (A .* B) == [10.0, 40.0; 90.0, 160.0]
+    assert (B ./ A) == [10.0, 10.0; 10.0, 10.0]
+    assert (A .+ 1.0) == [2.0, 3.0; 4.0, 5.0]
+    assert (A .^ 2.0) == [1.0, 4.0; 9.0, 16.0]
+    assert A.T == [1.0, 3.0; 2.0, 4.0]
+    assert A.H == A.T
+    assert A[0, ..] == [1.0, 2.0]
+    assert A[.., 1] == [2.0, 4.0]
+
+    // Matrix reductions (sum/min/max/norm) — must NOT corrupt memory!
+    assert abs(sum(A) - 10.0) < 1e-12
+    assert abs(min(A) - 1.0) < 1e-12
+    assert abs(max(A) - 4.0) < 1e-12
+    assert abs(norm(A) - sqrt(30.0)) < 1e-12
+
+    // Matrix compound index assignment & matrix compound assignment
+    A[0, 1] += 8.0   // 10.0
+    A[1, 0] *= 2.0   // 6.0
+    assert abs(A[0, 1] - 10.0) < 1e-12
+    assert abs(A[1, 0] - 6.0) < 1e-12
+    A .+= 1.0
+    A *= 2.0
+    let mapped = sqrt.([4.0, 9.0; 16.0, 25.0])
+    assert abs(sum(mapped) - 14.0) < 1e-12
+
+    let s = "${A}"
+    assert s.len() > 4
+    sum(A) + sum(mapped) + sum(v)
+}
+
+fn main() {
+    print("${run_vec_mat():.2f}")
+}
+"#;
+    // A starts [1,2; 3,4] -> [1,10; 6,4] (sum 21) -> .+= 1 (sum 25) -> *= 2 (sum 50)
+    // mapped sum = 14, v sum = 51 -> total = 115.0
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    let jit = compile_to_jit("vec_mat_complete.sci", src).expect("should compile");
+    let got = jit.call_f64("run_vec_mat").unwrap();
+    assert!((got - 115.0).abs() < 1e-9, "got {got}");
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "expected zero leaked objects after full vec/mat suite"
+    );
+
+    let out = compile_and_run_aot("vec_mat_complete", src, None, &[]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "115.00");
+}
+
+#[test]
+fn runtime_never_crashes_in_jit_and_aot_on_dynamic_errors() {
+    // Every case below passes static typechecking (dynamic shapes / runtime indices / singular matrix / div-by-zero)
+    // and MUST cleanly report an error without panicking, aborting, segfaulting, or leaking RC objects!
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "oob_vec_read",
+            "fn run() -> float { let i = 10\n let v: Vec<float, ?> = [1.0, 2.0]\n v[i] }",
+            "out of bounds",
+        ),
+        (
+            "oob_vec_neg_read",
+            "fn run() -> float { let i = -5\n let v: Vec<float, ?> = [1.0, 2.0]\n v[i] }",
+            "out of bounds",
+        ),
+        (
+            "oob_vec_write",
+            "fn run() -> float { let i = 99\n var v: Vec<float, ?> = [1.0, 2.0]\n v[i] = 3.0\n 0.0 }",
+            "out of bounds",
+        ),
+        (
+            "oob_mat_read",
+            "fn run() -> float { let r = 5\n let M: Mat<float, ?, ?> = [1.0, 2.0; 3.0, 4.0]\n M[r, 0] }",
+            "out of bounds",
+        ),
+        (
+            "oob_mat_write",
+            "fn run() -> float { let c = -4\n var M: Mat<float, ?, ?> = [1.0, 2.0; 3.0, 4.0]\n M[0, c] = 9.0\n 0.0 }",
+            "out of bounds",
+        ),
+        (
+            "vec_add_mismatch",
+            "fn run() -> float { let n = 2\n let m = 3\n let z = zeros(n) + zeros(m)\n sum(z) }",
+            "length mismatch",
+        ),
+        (
+            "dot_mismatch",
+            "fn run() -> float { let n = 2\n let m = 4\n dot(zeros(n), zeros(m)) }",
+            "length mismatch",
+        ),
+        (
+            "mat_mul_vec_mismatch",
+            "fn run() -> float { let r = 2\n let c = 3\n let k = 5\n sum(zeros(r, c) * zeros(k)) }",
+            "dimension mismatch",
+        ),
+        (
+            "mat_mul_mat_mismatch",
+            "fn run() -> float { let a = 2\n let b = 3\n let c = 4\n sum(zeros(a, b) * zeros(c, a)) }",
+            "dimension mismatch",
+        ),
+        (
+            "singular_solve",
+            "fn run() -> float { let A = [1.0, 2.0; 2.0, 4.0]\n let x = A \\ [1.0, 2.0]\n sum(x) }",
+            "linear solve failed",
+        ),
+        (
+            "nonsquare_dynamic_solve",
+            "fn run() -> float { let r = 2\n let c = 3\n let x = zeros(r, c) \\ zeros(r)\n sum(x) }",
+            "square matrix",
+        ),
+        (
+            "neg_vec_len",
+            "fn run() -> float { let n = -5\n let v = zeros(n)\n sum(v) }",
+            "negative",
+        ),
+        (
+            "neg_mat_len",
+            "fn run() -> float { let n = -2\n let M = zeros(n, 3)\n sum(M) }",
+            "negative",
+        ),
+        (
+            "int_div_zero",
+            "fn run() -> float { let a = 10\n let b = 0\n (a / b) as float }",
+            "division by zero",
+        ),
+        (
+            "int_rem_zero",
+            "fn run() -> float { let a = 10\n let b = 0\n (a % b) as float }",
+            "remainder by zero",
+        ),
+        (
+            "oob_slice",
+            "fn run() -> float { let hi = 50\n let v = [1.0, 2.0]\n sum(v[0..hi]) }",
+            "slice bounds",
+        ),
+        (
+            "ode_col_oob",
+            "use std.ode\nfn rhs(t: float[s], y: Vec<float, 1>) -> Vec<float, 1> { [-y[0]] }\nfn run() -> float { let sol = ode.solve(rhs, [1.0], (0.0 [s], 0.1 [s]))\n let c = 9\n sum(sol.y[c]) }",
+            "out of bounds",
+        ),
+    ];
+
+    for &(name, src, expected) in cases {
+        sciscript_stdlib::sciscript_rt::reset_live_objects();
+        let jit = compile_to_jit(&format!("{name}.sci"), src)
+            .unwrap_or_else(|e| panic!("case `{name}` failed to compile: {e}"));
+        let err = jit
+            .call_f64("run")
+            .expect_err(&format!("case `{name}` should return runtime Err, not Ok"));
+        assert!(
+            err.contains(expected),
+            "case `{name}`: expected error containing `{expected}`, got `{err}`"
+        );
+        assert_eq!(
+            sciscript_stdlib::sciscript_rt::sci_live_objects(),
+            0,
+            "case `{name}` leaked RC objects after runtime error"
+        );
+    }
+
+    // Verify standalone AOT binaries exit cleanly with exit code 1 (NO signal/crash!) and clear stderr
+    let aot_cases = [
+        (
+            "aot_oob_safe",
+            "fn main() { let i = 10\n let v: Vec<float, ?> = [1.0, 2.0]\n print(v[i]) }",
+            "out of bounds",
+        ),
+        (
+            "aot_divzero_safe",
+            "fn main() { let a = 10\n let b = 0\n print(a / b) }",
+            "division by zero",
+        ),
+    ];
+    for (name, src, expected) in aot_cases {
+        let dir = std::env::temp_dir().join(format!("sciscript_safe_{name}_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let bin = dir.join(name);
+        let rt_lib = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target/debug/libsciscript_stdlib.a");
+        build_native_executable(&format!("{name}.sci"), src, &bin, &rt_lib)
+            .expect("AOT build should succeed");
+        let output = std::process::Command::new(&bin).output().expect("run bin");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "AOT `{name}` must exit cleanly with status 1 (not crash by signal), status={:?}",
+            output.status
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("runtime error:") && stderr.contains(expected),
+            "AOT `{name}` stderr should contain `runtime error:` and `{expected}`, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn jit_and_aot_string_and_object_arrays_add_slice_copy_deepcopy_and_zero_leaks() {
+    let src = r#"
+struct Item {
+    label: str,
+    vals: Vec<float, 2>,
+}
+
+fn run_str_arrays() -> int {
+    // 1. String array literals, elementwise `+`, `.+`, scalar broadcast, equality, indexing, assignment
+    var a = ['a', 'a']
+    let b = ['b', 'b']
+    let ab = a + b
+    assert ab == ['ab', 'ab']
+    assert ab != a
+    assert (a .+ b) == ['ab', 'ab']
+    assert (a .+ '!') == ['a!', 'a!']
+    assert ('>' .+ b) == ['>b', '>b']
+    assert ab.len() == 2
+    assert ab[0] == 'ab'
+    assert ab[-1] == 'ab'
+
+    a[0] = 'x'
+    a[1] += 'y'
+    assert a == ['x', 'ay']
+    a += ['1', '2']
+    assert a == ['x1', 'ay2']
+
+    // 2. Slicing & set-builder of strings
+    let words = ['one', 'two', 'three', 'four']
+    assert words[1..3] == ['two', 'three']
+    assert words[0..=1] == ['one', 'two']
+    let built = ['k=${i}' | i in 0..3]
+    assert built == ['k=0', 'k=1', 'k=2']
+
+    // 3. Copy & deepcopy on Vec<Item> (struct containing Vec<float, 2> + str)
+    var items = [
+        Item { label: 'p0', vals: [1.0, 2.0] },
+        Item { label: 'p1', vals: [3.0, 4.0] },
+    ]
+    var shallow = copy(items)
+    shallow[0].vals[0] = 99.0
+    assert abs(items[0].vals[0] - 99.0) < 1e-12   // shallow copy shares Item elements
+
+    var deep = deepcopy(items)
+    deep[0].vals[0] = -7.0
+    assert abs(items[0].vals[0] - 99.0) < 1e-12   // deepcopy duplicates Item AND inner Vec!
+    assert deep[1].label == 'p1'
+
+    let formatted = "${ab}"
+    assert formatted == "[\"ab\", \"ab\"]"
+    ab.len() + built.len() + items.len()
+}
+
+fn main() {
+    let a = ['a', 'a']
+    let b = ['b', 'b']
+    print(a + b)
+    print(run_str_arrays())
+}
+"#;
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    let jit = compile_to_jit("str_arrays.sci", src).expect("should compile");
+    assert_eq!(jit.call_i64("run_str_arrays").unwrap(), 7);
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "expected zero leaked RC objects after string/object array suite"
+    );
+
+    let out = compile_and_run_aot("str_arrays", src, None, &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines, vec!["[\"ab\", \"ab\"]", "7"]);
+
+    // Dynamic string-array length mismatch must cleanly return Err without crashing or leaking
+    let mismatch_src = r#"
+fn run() -> int {
+    let a: Vec<str, ?> = ['a', 'b']
+    let b: Vec<str, ?> = ['c']
+    let c = a + b
+    c.len()
+}
+"#;
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    let jit_m = compile_to_jit("str_mismatch.sci", mismatch_src).expect("should compile");
+    let err = jit_m.call_i64("run").expect_err("expected mismatch error");
+    assert!(err.contains("length mismatch"), "got: {err}");
+    assert_eq!(sciscript_stdlib::sciscript_rt::sci_live_objects(), 0);
+}

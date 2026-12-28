@@ -29,7 +29,7 @@ HIR
   ▼  sciscript-ty                         (HM + bidirectional inference, SI unit solver, shape checker)
 Typed HIR
   │
-  ▼  sciscript-mir                        (SSA MIR, unit erasure, AD transforms, loop fusion, CoW/Perceus RC)
+  ▼  sciscript-mir                        (SSA MIR, unit erasure, AD transforms, loop fusion, deterministic RC)
 Optimized MIR
   │
   ├──▶ sciscript-codegen-cranelift        (fast JIT for `sci run`, REPL, Jupyter &amp; debug builds)
@@ -58,7 +58,7 @@ Native Executable / Shared Library / In-Memory JIT</code></pre>
               <tr><td><code>implementation/README.md</code></td><td>Executive architecture, Cargo workspace layout, Salsa query integration</td></tr>
               <tr><td><code>implementation/01-frontend-parsing.md</code></td><td>Lexer, brace-delimited Pratt parser, CST/AST, rich diagnostics</td></tr>
               <tr><td><code>implementation/02-type-system-and-units.md</code></td><td>Name resolution, HM inference, rational-vector SI unit solver, const shapes</td></tr>
-              <tr><td><code>implementation/03-mir-autodiff-and-optimizations.md</code></td><td>SSA MIR, CoW/Perceus RC, broadcast loop fusion, forward/reverse AD passes</td></tr>
+              <tr><td><code>implementation/03-mir-autodiff-and-optimizations.md</code></td><td>SSA MIR, deterministic RC pass, broadcast loop fusion, forward/reverse AD passes</td></tr>
               <tr><td><code>implementation/04-codegen-and-linking.md</code></td><td>Cranelift JIT &amp; LLVM AOT backends, SIMD lowering, C-ABI, linking</td></tr>
               <tr><td><code>implementation/05-runtime-and-stdlib.md</code></td><td><code>sciscript-rt</code>, BLAS/<code>faer</code>, ODE/optimization, plotting (<code>plotters</code>/<code>tiny-skia</code>/<code>egui_plot</code>)</td></tr>
               <tr><td><code>implementation/06-tooling-and-ecosystem.md</code></td><td>CLI, package manager, REPL/Jupyter kernel, LSP server, testing &amp; fuzzing</td></tr>

@@ -436,18 +436,27 @@ pub extern "C" fn sci_plot_new(title: *mut SciStr) -> *mut Figure {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sci_plot_title(fig: *mut Figure, title: *mut SciStr) {
+    if fig.is_null() {
+        return;
+    }
     let f = unsafe { &mut *fig };
     f.title = unsafe { sci_str_as_str(title) }.to_owned();
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sci_plot_xlabel(fig: *mut Figure, label: *mut SciStr) {
+    if fig.is_null() {
+        return;
+    }
     let f = unsafe { &mut *fig };
     f.set_xlabel(unsafe { sci_str_as_str(label) });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sci_plot_ylabel(fig: *mut Figure, label: *mut SciStr) {
+    if fig.is_null() {
+        return;
+    }
     let f = unsafe { &mut *fig };
     f.set_ylabel(unsafe { sci_str_as_str(label) });
 }
@@ -459,6 +468,9 @@ pub extern "C" fn sci_plot_line(
     y: *mut SciVec,
     label: *mut SciStr,
 ) {
+    if fig.is_null() || x.is_null() || y.is_null() {
+        return;
+    }
     let f = unsafe { &mut *fig };
     let (sx, sy) = unsafe { ((*x).as_slice(), (*y).as_slice()) };
     f.add_line(sx, sy, unsafe { sci_str_as_str(label) });
@@ -471,6 +483,9 @@ pub extern "C" fn sci_plot_scatter(
     y: *mut SciVec,
     label: *mut SciStr,
 ) {
+    if fig.is_null() || x.is_null() || y.is_null() {
+        return;
+    }
     let f = unsafe { &mut *fig };
     let (sx, sy) = unsafe { ((*x).as_slice(), (*y).as_slice()) };
     f.add_scatter(sx, sy, unsafe { sci_str_as_str(label) });
@@ -478,6 +493,9 @@ pub extern "C" fn sci_plot_scatter(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sci_plot_size(fig: *mut Figure, width: i64, height: i64) {
+    if fig.is_null() {
+        return;
+    }
     let f = unsafe { &mut *fig };
     f.set_size(width.max(0) as u32, height.max(0) as u32);
 }
@@ -494,6 +512,9 @@ pub extern "C" fn sci_plot_axes(fig: *mut Figure) -> *mut Figure {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sci_plot_show(fig: *mut Figure, block: u8) -> i64 {
+    if fig.is_null() {
+        return -1;
+    }
     let f = unsafe { &*fig };
     match f.show_with_block(block != 0) {
         Ok(_) => 0,
@@ -511,6 +532,9 @@ pub extern "C" fn sci_plot_wait_all() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sci_plot_save(fig: *mut Figure, path: *mut SciStr) -> i64 {
+    if fig.is_null() {
+        return -1;
+    }
     let f = unsafe { &*fig };
     let path = unsafe { sci_str_as_str(path) };
     match f.save(path) {

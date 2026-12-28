@@ -46,7 +46,7 @@ let damped = |x: float| -> float {
     env * cos(x)
 }
 
-// Closures capture outer variables by value (CoW for tensors)
+// Closures capture outer variables by reference (scalars by value)
 let integral = integrate.quad(f, 0.0, 10.0)</code></pre>
 
         <h3>Pipeline Operator (<code>|&gt;</code>)</h3>
@@ -77,7 +77,7 @@ for i in 1..=100 {
     sum += 1.0 / (i as float)^2
 }
 
-// Data-race-free parallelism via std.parallel (closures capture by CoW value semantics)
+// Parallel mapping via std.parallel (avoid mutating shared references across workers)
 use std.parallel
 let forces = parallel.map(0..n_particles, |i| compute_force(positions, i))
 

@@ -66,7 +66,7 @@ fn main() {
           <a class="card" href="types.html">
             <span class="badge">Static + Inferred</span>
             <h3>Zero-Clutter Static Typing</h3>
-            <p>Full static type checking with bidirectional Hindley-Milner inference, algebraic data types, traits, and value semantics with copy-on-write.</p>
+            <p>Full static type checking with bidirectional Hindley-Milner inference, algebraic data types, traits, and reference semantics with deterministic reference counting.</p>
           </a>
           <a class="card" href="units.html">
             <span class="badge">Zero Runtime Cost</span>
@@ -118,8 +118,8 @@ fn main() {
               </tr>
               <tr>
                 <td><strong>Memory Model</strong></td>
-                <td>Value semantics + Copy-on-Write (CoW)</td>
-                <td>No garbage collector pauses and no manual borrow-checker lifetime annotations in user code.</td>
+                <td>Reference semantics + deterministic RC</td>
+                <td>No garbage collector pauses, no hidden copies (explicit <code>copy</code>/<code>deepcopy</code>), and no manual lifetime annotations.</td>
               </tr>
               <tr>
                 <td><strong>Errors</strong></td>

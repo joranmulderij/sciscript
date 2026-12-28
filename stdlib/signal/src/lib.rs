@@ -92,20 +92,32 @@ impl Rng {
 // C ABI Exports & JIT Symbol Table (`signal.sci`, `stats.sci`, `rng.sci`)
 // ============================================================================
 
-use sciscript_rt::SciVec;
+use sciscript_rt::{sci_runtime_error, SciVec};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sci_fft_mag(v: *mut SciVec) -> *mut SciVec {
+    if v.is_null() {
+        sci_runtime_error("null vector pointer in `fft_mag`");
+        return SciVec::from_vec(Vec::new());
+    }
     SciVec::from_vec(fft_mag(unsafe { (*v).as_slice() }))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sci_stats_mean(v: *mut SciVec) -> f64 {
+    if v.is_null() {
+        sci_runtime_error("null vector pointer in `stats.mean`");
+        return 0.0;
+    }
     mean(unsafe { (*v).as_slice() })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sci_stats_std(v: *mut SciVec) -> f64 {
+    if v.is_null() {
+        sci_runtime_error("null vector pointer in `stats.std`");
+        return 0.0;
+    }
     std_dev(unsafe { (*v).as_slice() })
 }
 
@@ -115,9 +127,24 @@ pub extern "C" fn sci_rng_new(seed: i64) -> *mut Rng {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn sci_rng_free(rng: *mut Rng) {
+    if !rng.is_null() {
+        unsafe { drop(Box::from_raw(rng)) };
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn sci_rng_normal_vec(rng: *mut Rng, mean: f64, std: f64, n: i64) -> *mut SciVec {
+    if rng.is_null() {
+        sci_runtime_error("null Rng pointer in `normal_vec`");
+        return SciVec::from_vec(Vec::new());
+    }
+    if n < 0 {
+        sci_runtime_error(&format!("negative sample count {n} in `normal_vec`"));
+        return SciVec::from_vec(Vec::new());
+    }
     let r = unsafe { &mut *rng };
-    SciVec::from_vec(r.normal_vec(mean, std, n.max(0) as usize))
+    SciVec::from_vec(r.normal_vec(mean, std, (n as usize).min(64 * 1024 * 1024)))
 }
 
 pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
@@ -126,6 +153,7 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_stats_mean", sci_stats_mean as *const u8),
         ("sci_stats_std", sci_stats_std as *const u8),
         ("sci_rng_new", sci_rng_new as *const u8),
+        ("sci_rng_free", sci_rng_free as *const u8),
         ("sci_rng_normal_vec", sci_rng_normal_vec as *const u8),
     ]
 }

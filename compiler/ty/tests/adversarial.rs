@@ -1214,3 +1214,484 @@ fn main() {
         assert_errors(&format!("fn main() {{ let _ = {expr} }}"), "cannot apply");
     }
 }
+
+#[test]
+fn mut_parameter_call_site_enforcement_and_copy_deepcopy_builtins() {
+    // 1. Passing immutable `let` binding to `mut` parameter is rejected with E0206
+    assert_errors(
+        r#"
+fn bump(mut v: Vec<float, ?>) {
+    v[0] = 1.0
+}
+fn main() {
+    let a = [0.0, 0.0]
+    bump(a)
+}
+"#,
+        "E0206",
+    );
+
+    // 2. Passing a field of an immutable `let` struct to `mut` parameter is rejected with E0206
+    assert_errors(
+        r#"
+struct Boxed { data: Vec<float, ?> }
+fn bump(mut v: Vec<float, ?>) { v[0] = 1.0 }
+fn main() {
+    let b = Boxed { data: [0.0] }
+    bump(b.data)
+}
+"#,
+        "E0206",
+    );
+
+    // 3. Calling a `mut self` method on an immutable `let` binding is rejected with E0206
+    assert_errors(
+        r#"
+struct Acc { total: float }
+impl Acc {
+    fn add(mut self, x: float) { self.total += x }
+}
+fn main() {
+    let a = Acc { total: 0.0 }
+    a.add(1.0)
+}
+"#,
+        "E0206",
+    );
+
+    // 4. Passing `var`, forwarding `mut` param, `copy(a)`, `deepcopy(a)`, and `mut self` on `var` all succeed
+    assert_ok(
+        r#"
+struct Body {
+    pos: Vec<float[m], 3>,
+    mass: float[kg],
+}
+impl Body {
+    fn shift(mut self, dx: float[m]) {
+        self.pos[0] = self.pos[0] + dx
+    }
+}
+fn step(mut v: Vec<float[m], ?>) {
+    v[0] = 1.0 [m]
+}
+fn forward(mut v: Vec<float[m], ?>) {
+    step(v)
+}
+fn main() {
+    let ro = [0.0, 0.0, 0.0] [m]
+    var rw = copy(ro)
+    step(rw)
+    forward(rw)
+    step(copy(ro))
+    var b = Body { pos: [1.0, 2.0, 3.0] [m], mass: 5.0 [kg] }
+    b.shift(2.0 [m])
+    let b2: Body = copy(b)
+    let b3: Body = deepcopy(b)
+    let m: Mat<float, ?, ?> = zeros(4, 4)
+    let o: Mat<float, ?, ?> = ones(2, 3)
+    let _ = (b2, b3, m, o)
+}
+"#,
+    );
+
+    // 5. Wrong arity for copy / deepcopy rejected
+    assert_errors("fn main() { let _ = copy() }", "argument");
+    assert_errors("fn main() { let _ = deepcopy(1, 2) }", "argument");
+
+    // 6. `@drop("sym")` on `extern type` is recorded in `CheckedProgram`
+    let src = r#"
+@drop("res_free")
+pub extern type Resource
+fn main() {}
+"#;
+    let (prog, p_diags) = parse(FileId(0), src);
+    assert!(!p_diags.has_errors(), "parse errors: {:?}", p_diags.items());
+    let (checked, t_diags) = sciscript_ty::check(&prog);
+    assert!(
+        !t_diags.has_errors(),
+        "unexpected errors: {:?}",
+        t_diags.items()
+    );
+    assert_eq!(
+        checked
+            .extern_types
+            .get("Resource")
+            .and_then(|e| e.drop_sym.as_deref()),
+        Some("res_free")
+    );
+}
+
+#[test]
+fn dynamic_to_fixed_shape_narrowing_rejected_and_widening_allowed() {
+    // Exact reproduction of `examples/test.sci`: catches E0206, E0306, AND E0307 simultaneously!
+    let test_sci_let = r#"
+fn main() {
+    let a: Vec<float, ?> = [1.0, 2.2]
+    function(a)
+    print(a)
+}
+
+fn function(mut a: Vec<float, 1>) {
+    a[0] = 2.0
+    a[2] = 3.0
+}
+"#;
+    let (prog, _) = parse(FileId(0), test_sci_let);
+    let (_, diags) = sciscript_ty::check(&prog);
+    let rendered: Vec<String> = diags
+        .items()
+        .iter()
+        .map(|d| format!("{:?}: {}", d.code, d.message))
+        .collect();
+    assert!(
+        rendered.iter().any(|s| s.contains("E0206")),
+        "expected E0206 (let -> mut), got: {rendered:?}"
+    );
+    assert!(
+        rendered.iter().any(|s| s.contains("E0306")),
+        "expected E0306 (Vec<float, ?> -> Vec<float, 1>), got: {rendered:?}"
+    );
+    assert!(
+        rendered.iter().any(|s| s.contains("E0307")),
+        "expected E0307 (index 2 out of bounds for length 1), got: {rendered:?}"
+    );
+
+    // Dynamic Vec -> fixed Vec in arg, let-annotation, reassignment, return, struct field, tuple, cross
+    assert_errors(
+        r#"
+fn take3(v: Vec<float, 3>) {}
+fn main() {
+    let d: Vec<float, ?> = [1.0, 2.0, 3.0]
+    take3(d)
+}
+"#,
+        "E0306",
+    );
+    assert_errors(
+        r#"
+fn main() {
+    let d: Vec<float, ?> = [1.0, 2.0]
+    let f: Vec<float, 2> = d
+}
+"#,
+        "E0306",
+    );
+    assert_errors(
+        r#"
+fn main() {
+    var f: Vec<float, 2> = [1.0, 2.0]
+    var d: Vec<float, ?> = [3.0, 4.0]
+    f = d
+}
+"#,
+        "E0306",
+    );
+    assert_errors(
+        r#"
+fn narrow(d: Vec<float, ?>) -> Vec<float, 2> { d }
+"#,
+        "E0306",
+    );
+    assert_errors(
+        r#"
+struct S { v: Vec<float, 3> }
+fn main() {
+    let d: Vec<float, ?> = [1.0, 2.0, 3.0]
+    let _ = S { v: d }
+}
+"#,
+        "E0306",
+    );
+    assert_errors(
+        r#"
+fn take_pair(p: (Vec<float, 2>, int)) {}
+fn main() {
+    let d: Vec<float, ?> = [1.0, 2.0]
+    take_pair((d, 1))
+}
+"#,
+        "E0306",
+    );
+    assert_errors(
+        r#"
+fn main() {
+    let d: Vec<float, ?> = [1.0, 2.0, 3.0]
+    let _ = cross(d, [1.0, 0.0, 0.0])
+}
+"#,
+        "E0306",
+    );
+
+    // Dynamic Mat -> fixed Mat (both axes or single axis)
+    assert_errors(
+        r#"
+fn take22(m: Mat<float, 2, 2>) {}
+fn main() {
+    let m: Mat<float, ?, ?> = [1.0, 2.0; 3.0, 4.0]
+    take22(m)
+}
+"#,
+        "E0306",
+    );
+    assert_errors(
+        r#"
+fn take22(m: Mat<float, 2, 2>) {}
+fn main() {
+    let m: Mat<float, 2, ?> = [1.0, 2.0; 3.0, 4.0]
+    take22(m)
+}
+"#,
+        "E0306",
+    );
+
+    // Runtime-length `zeros(n)` is dynamic and cannot narrow to fixed `Vec<float, 3>`
+    assert_errors(
+        r#"
+fn take3(v: Vec<float, 3>) {}
+fn main() {
+    let n = 3
+    let v = zeros(n)
+    take3(v)
+}
+"#,
+        "E0306",
+    );
+
+    // `if` branch joining fixed + dynamic widens to dynamic and cannot narrow to fixed
+    assert_errors(
+        r#"
+fn take2(v: Vec<float, 2>) {}
+fn main() {
+    let d: Vec<float, ?> = [1.0, 2.0]
+    let picked = if true { [1.0, 2.0] } else { d }
+    take2(picked)
+}
+"#,
+        "E0306",
+    );
+
+    // Widening fixed -> dynamic and constant-length zeros/ones/linspace ARE allowed
+    assert_ok(
+        r#"
+fn take_dyn_v(v: Vec<float, ?>) {}
+fn take_dyn_m(m: Mat<float, ?, ?>) {}
+fn take_pair(p: (Vec<float, ?>, int)) {}
+fn take3(v: Vec<float, 3>) {}
+fn take23(m: Mat<float, 2, 3>) {}
+
+fn main() {
+    let v3: Vec<float, 3> = zeros(3)
+    let o3: Vec<float, 3> = ones(3)
+    let l3: Vec<float, 3> = linspace(0.0, 1.0, 3)
+    let m23: Mat<float, 2, 3> = zeros(2, 3)
+    take3(v3)
+    take3(o3)
+    take3(l3)
+    take23(m23)
+    take_dyn_v(v3)
+    take_dyn_m(m23)
+    take_pair((v3, 7))
+}
+"#,
+    );
+}
+
+#[test]
+fn compile_time_bounds_index_arity_masks_dims_and_square_solve_checked() {
+    // Out-of-bounds positive & negative constant indices on Vec
+    assert_errors("fn main() { let v = [1.0]; let _ = v[1] }", "E0307");
+    assert_errors("fn main() { let v = [1.0]; let _ = v[2] }", "E0307");
+    assert_errors("fn main() { let v = [1.0]; let _ = v[-2] }", "E0307");
+    assert_errors("fn main() { let v: Vec<float, 0> = []; let _ = v[0] }", "E0307");
+    assert_errors("fn main() { let v: Vec<float, 0> = []; let _ = v[-1] }", "E0307");
+    assert_errors(
+        "const K: int = 5\nfn main() { let v = [1.0, 2.0]; let _ = v[K] }",
+        "E0307",
+    );
+    assert_errors("fn main() { let v = [1.0, 2.0]; let _ = v[1 + 1] }", "E0307");
+
+    // Out-of-bounds constant indices on Mat
+    assert_errors(
+        "fn main() { let M = [1.0, 2.0, 3.0; 4.0, 5.0, 6.0]; let _ = M[2, 0] }",
+        "E0307",
+    );
+    assert_errors(
+        "fn main() { let M = [1.0, 2.0, 3.0; 4.0, 5.0, 6.0]; let _ = M[-3, 0] }",
+        "E0307",
+    );
+    assert_errors(
+        "fn main() { let M = [1.0, 2.0, 3.0; 4.0, 5.0, 6.0]; let _ = M[0, 3] }",
+        "E0307",
+    );
+    assert_errors(
+        "fn main() { let M = [1.0, 2.0, 3.0; 4.0, 5.0, 6.0]; let _ = M[0, -4] }",
+        "E0307",
+    );
+
+    // Out-of-bounds & inverted slices
+    assert_errors("fn main() { let v = [1.0, 2.0, 3.0]; let _ = v[0..=3] }", "E0307");
+    assert_errors("fn main() { let v = [1.0, 2.0, 3.0]; let _ = v[2..1] }", "E0307");
+    assert_errors("fn main() { let v = [1.0, 2.0, 3.0]; let _ = v[-5..1] }", "E0307");
+
+    // Wrong index arity on Vec & Mat
+    assert_errors("fn main() { let v = [1.0, 2.0]; let _ = v[0, 1] }", "E0306");
+    assert_errors("fn main() { let M = [1.0, 2.0; 3.0, 4.0]; let _ = M[0] }", "E0306");
+    assert_errors(
+        "fn main() { let M = [1.0, 2.0; 3.0, 4.0]; let _ = M[0, 1, 2] }",
+        "E0306",
+    );
+
+    // Boolean mask length mismatch & correct Vec return type
+    assert_errors(
+        "fn main() { let v = [1.0, 2.0, 3.0]; let m = [true, false]; let _ = v[m] }",
+        "E0306",
+    );
+    assert_errors(
+        "fn main() { let v = [1.0, 2.0]; let m = [true, false]; let s: float = v[m] }",
+        "E0204",
+    );
+
+    // Negative / invalid tensor dimensions & non-square linear solve
+    assert_errors("fn main() { let _ = zeros(-1) }", "E0301");
+    assert_errors("fn main() { let _ = ones(-2, 3) }", "E0301");
+    assert_errors("fn main() { let _ = linspace(0.0, 1.0, -4) }", "E0301");
+    assert_errors("fn f(v: Vec<float, UnknownDim>) {}", "E0301");
+    assert_errors("fn f(m: Mat<float, 2>) {}", "E0301");
+    assert_errors("fn main() { let _ = ['a', 'b'; 'c', 'd'] }", "E0301");
+    assert_errors("fn main() { let _ = ['a', 'b'] + ['c'] }", "E0304");
+    assert_errors("fn main() { let _ = ['a', 'b'] - ['c', 'd'] }", "E0204");
+    assert_errors(
+        "fn main() { let A = [1.0, 2.0, 3.0; 4.0, 5.0, 6.0]; let _ = A \\ [1.0, 2.0] }",
+        "E0305",
+    );
+
+    // Valid edge indices & slices pass
+    assert_ok(
+        r#"
+fn main() {
+    let v = [10.0, 20.0, 30.0]
+    let a = v[0]
+    let b = v[2]
+    let c = v[-1]
+    let d = v[-3]
+    let s1 = v[0..3]
+    let s2 = v[0..=2]
+    let mask = v .> 15.0
+    let filtered: Vec<float, ?> = v[mask]
+    let M = [1.0, 2.0, 3.0; 4.0, 5.0, 6.0]
+    let e1 = M[1, 2]
+    let e2 = M[-2, -3]
+    let row0: Vec<float, 3> = M[0, ..]
+    let col1: Vec<float, 2> = M[.., 1]
+    let _ = (a, b, c, d, s1, s2, filtered, e1, e2, row0, col1)
+}
+"#,
+    );
+}
+
+#[test]
+fn all_let_to_mut_aliasing_bypasses_rejected() {
+    // 1. `var b = a` aliasing immutable `let` vector/matrix/struct
+    assert_errors(
+        r#"
+fn main() {
+    let a = [1.0, 2.0]
+    var b = a
+}
+"#,
+        "E0206",
+    );
+    // 2. `var b = a` aliasing non-`mut` parameter
+    assert_errors(
+        r#"
+fn sneak(a: Vec<float, ?>) {
+    var b = a
+    b[0] = 99.0
+}
+"#,
+        "E0206",
+    );
+    // 3. Reassigning mutable `var` to immutable `let` reference
+    assert_errors(
+        r#"
+fn main() {
+    let ro = [1.0, 2.0]
+    var rw = [3.0, 4.0]
+    rw = ro
+}
+"#,
+        "E0206",
+    );
+    // 4. Pipe operator passing immutable `let` to `mut` param
+    assert_errors(
+        r#"
+fn mutate(mut v: Vec<float, ?>) { v[0] = 1.0 }
+fn main() {
+    let a = [0.0, 0.0]
+    a |> mutate
+}
+"#,
+        "E0206",
+    );
+    // 5. Closure with `mut` parameter called with `let`
+    assert_errors(
+        r#"
+fn main() {
+    let f = |mut v: Vec<float, ?>| { v[0] = 1.0 }
+    let a = [0.0]
+    f(a)
+}
+"#,
+        "E0206",
+    );
+    // 6. Function value alias with `mut` parameter called with `let`
+    assert_errors(
+        r#"
+fn mutate(mut v: Vec<float, ?>) { v[0] = 1.0 }
+fn main() {
+    let g = mutate
+    let a = [0.0]
+    g(a)
+}
+"#,
+        "E0206",
+    );
+    // 7. Generic user function enforces both `mut` and matching `const N`
+    assert_errors(
+        r#"
+fn scale<const N: int>(mut v: Vec<float, N>) { v[0] = 1.0 }
+fn main() {
+    let a = [1.0, 2.0]
+    scale(a)
+}
+"#,
+        "E0206",
+    );
+    assert_errors(
+        r#"
+fn pair_same<const N: int>(a: Vec<float, N>, b: Vec<float, N>) {}
+fn main() {
+    pair_same([1.0, 2.0], [1.0, 2.0, 3.0])
+}
+"#,
+        "E0304",
+    );
+    // 8. Scalars and explicit `copy` are still allowed!
+    assert_ok(
+        r#"
+fn main() {
+    let n = 5
+    var m = n
+    m += 1
+    let s = "hello"
+    var s2 = s
+    s2 = "world"
+    let ro = [1.0, 2.0]
+    var rw = copy(ro)
+    rw[0] = 9.0
+    var rw2 = [0.0, 0.0]
+    rw2 = copy(ro)
+}
+"#,
+    );
+}

@@ -156,13 +156,13 @@ where
 // C ABI Exports & JIT Symbol Table (`stdlib/ode/ode.sci`)
 // ============================================================================
 
-use sciscript_rt::SciVec;
+use sciscript_rt::{sci_release, sci_runtime_error, SciVec};
 
 /// Callback signature matching any compiled SciScript `fn(float[s], Vec<float, N>) -> Vec<float, N>`.
 pub type OdeRhsFn = extern "C" fn(t: f64, y: *mut SciVec) -> *mut SciVec;
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sci_ode_solve_rk45(
+pub extern "C-unwind" fn sci_ode_solve_rk45(
     rhs: OdeRhsFn,
     y0_ptr: *mut SciVec,
     t0: f64,
@@ -170,6 +170,14 @@ pub extern "C" fn sci_ode_solve_rk45(
     rtol: f64,
     atol: f64,
 ) -> *mut OdeSolution {
+    if y0_ptr.is_null() {
+        sci_runtime_error("null initial state vector `y0` in `ode.solve`");
+        return Box::into_raw(Box::new(OdeSolution {
+            t: Vec::new(),
+            cols: Vec::new(),
+            n_vars: 0,
+        }));
+    }
     let y0 = unsafe { (*y0_ptr).as_slice() };
     let sol = solve_rk45(
         |t_eval, state| {
@@ -178,11 +186,20 @@ pub extern "C" fn sci_ode_solve_rk45(
             let res = if dy_box.is_null() {
                 vec![0.0; state.len()]
             } else {
-                unsafe { (*dy_box).as_slice().to_vec() }
+                let s = unsafe { (*dy_box).as_slice() };
+                if s.len() != state.len() {
+                    sci_runtime_error(&format!(
+                        "ODE rhs returned vector of length {}, expected {}",
+                        s.len(),
+                        state.len()
+                    ));
+                    vec![0.0; state.len()]
+                } else {
+                    s.to_vec()
+                }
             };
-            unsafe {
-                drop(Box::from_raw(y_box));
-            }
+            sci_release(dy_box as *mut u8);
+            sci_release(y_box as *mut u8);
             res
         },
         y0,
@@ -195,30 +212,48 @@ pub extern "C" fn sci_ode_solve_rk45(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn sci_ode_sol_free(sol: *mut OdeSolution) {
+    if !sol.is_null() {
+        unsafe { drop(Box::from_raw(sol)) };
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn sci_ode_sol_t(sol: *mut OdeSolution) -> *mut SciVec {
+    if sol.is_null() {
+        sci_runtime_error("null OdeSolution pointer in `.t`");
+        return SciVec::from_vec(Vec::new());
+    }
     let s = unsafe { &*sol };
     SciVec::from_vec(s.t.clone())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn sci_ode_sol_col(sol: *mut OdeSolution, col: i64) -> *mut SciVec {
+    if sol.is_null() {
+        sci_runtime_error("null OdeSolution pointer in `.y[col]`");
+        return SciVec::from_vec(Vec::new());
+    }
     let s = unsafe { &*sol };
     let idx = if col < 0 {
         s.n_vars as i64 + col
     } else {
         col
     };
-    assert!(
-        idx >= 0 && (idx as usize) < s.n_vars,
-        "ODE state column {col} out of bounds for {} state variables",
-        s.n_vars
-    );
+    if idx < 0 || (idx as usize) >= s.n_vars {
+        sci_runtime_error(&format!(
+            "ODE state column {col} out of bounds for {} state variables",
+            s.n_vars
+        ));
+        return SciVec::from_vec(Vec::new());
+    }
     SciVec::from_vec(s.cols[idx as usize].clone())
 }
 
 pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
     vec![
         ("sci_ode_solve_rk45", sci_ode_solve_rk45 as *const u8),
+        ("sci_ode_sol_free", sci_ode_sol_free as *const u8),
         ("sci_ode_sol_t", sci_ode_sol_t as *const u8),
         ("sci_ode_sol_col", sci_ode_sol_col as *const u8),
     ]

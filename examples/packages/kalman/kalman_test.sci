@@ -15,7 +15,6 @@ fn test_default_initialization_and_properties() {
     assert abs((kf.std_dev() in [m]) - 5.0) < 1e-12
     assert kf.steps == 0
     assert abs(kf.last_innovation in [m]) < 1e-12
-    kf.free()
 }
 
 @test
@@ -28,7 +27,6 @@ fn test_predict_constant_velocity_kinematics() {
     assert abs((kf.velocity in [m/s]) - 5.0) < 1e-12
     assert (kf.variance in [m^2]) > (var_before in [m^2]), "variance should grow on predict"
     assert kf.steps == 0
-    kf.free()
 }
 
 @test
@@ -47,7 +45,6 @@ fn test_update_reduces_uncertainty_and_records_innovation() {
     assert abs((kf.variance in [m^2]) - 0.8) < 1e-12
     assert abs((kf.last_innovation in [m]) - 5.0) < 1e-12
     assert kf.steps == 1
-    kf.free()
 }
 
 @test
@@ -76,7 +73,6 @@ fn test_step_tracks_noisy_constant_velocity_trajectory() {
     assert abs((kf.position - true_pos) in [m]) < 0.5
     assert abs((kf.velocity - true_v) in [m/s]) < 0.5
     assert (kf.std_dev() in [m]) < 0.35
-    kf.free()
 }
 
 @test
@@ -91,5 +87,4 @@ fn test_state_indexed_getter_and_normalized_innovation_sq() {
     // Unit conversion on residual before NIS: 50 cm = 0.5 m => 0.25 / 0.25 = 1.0
     let nis_cm = kalman.normalized_innovation_sq(50.0 [cm], 0.25 [m^2])
     assert abs(nis_cm - 1.0) < 1e-12
-    kf.free()
 }

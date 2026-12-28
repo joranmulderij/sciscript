@@ -74,7 +74,9 @@ fn work(k: int) -> float {
         })
         .collect();
     for expected in [
-        "sci_vec_set",
+        "sci_tuple_new",
+        "sci_tuple_set_f64",
+        "sci_tuple_set_i64",
         "sci_tuple_set_bool",
         "sci_tuple_get_bool",
         "sci_tanh",
@@ -193,4 +195,65 @@ fn update(flag: bool) -> float {
     assert!(syms.contains(&"sci_abs"));
     assert!(syms.contains(&"sci_mat_set"));
     assert!(syms.contains(&"sci_vec_set"));
+}
+
+#[test]
+fn rc_pass_borrows_non_rebound_params_retains_rebound_params_and_lowers_copy_deepcopy() {
+    let mir = lower_src(
+        r#"
+fn in_place(mut u: Vec<float, ?>, n: int) {
+    for i in 0..n {
+        u[i] = 1.0
+    }
+}
+
+fn rebind(mut u: Vec<float, ?>) -> Vec<float, ?> {
+    u = [1.0, 2.0]
+    u
+}
+
+fn dup(a: Vec<float, ?>, x: int) -> (Vec<float, ?>, Vec<float, ?>, int) {
+    let b = copy(a)
+    let c = deepcopy(a)
+    let y = copy(x)
+    (b, c, y)
+}
+"#,
+    );
+
+    // 1. `in_place` never rebinds `u`: zero Retain and zero Release instructions in the entire function!
+    let in_place = mir.functions.iter().find(|f| f.name == "in_place").unwrap();
+    let rc_ops: usize = in_place
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .filter(|i| matches!(i, MirInst::Retain { .. } | MirInst::Release { .. }))
+        .count();
+    assert_eq!(
+        rc_ops, 0,
+        "borrowed parameter in tight loop must have zero RC traffic"
+    );
+
+    // 2. `rebind` rebinds `u`: must emit Retain on entry so overwriting `u` does not free caller's vec.
+    let rebind = mir.functions.iter().find(|f| f.name == "rebind").unwrap();
+    let entry_retains = rebind.blocks[0]
+        .insts
+        .iter()
+        .filter(|i| matches!(i, MirInst::Retain { .. }))
+        .count();
+    assert!(entry_retains >= 1, "rebound RC param must be retained on entry");
+
+    // 3. `dup` calls `sci_copy` and `sci_deepcopy` on `Vec` (and NOT on scalar `int`).
+    let dup = mir.functions.iter().find(|f| f.name == "dup").unwrap();
+    let syms: Vec<&str> = dup
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .filter_map(|i| match i {
+            MirInst::RuntimeCall { symbol, .. } => Some(symbol.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(syms.iter().filter(|&&s| s == "sci_copy").count(), 1);
+    assert_eq!(syms.iter().filter(|&&s| s == "sci_deepcopy").count(), 1);
 }

@@ -117,21 +117,41 @@ pub fn solve_lu(n: usize, a_col_major: &[f64], b: &[f64]) -> Result<Vec<f64>, St
 // C ABI Exports & JIT Symbol Table (`stdlib/linalg/linalg.sci`)
 // ============================================================================
 
-use sciscript_rt::{SciMat, SciVec};
+use sciscript_rt::{sci_runtime_error, SciMat, SciVec};
 
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn sci_vec_dot(a: *mut SciVec, b: *mut SciVec) -> f64 {
+    if a.is_null() || b.is_null() {
+        sci_runtime_error("null vector pointer in `dot`");
+        return 0.0;
+    }
     let (sa, sb) = unsafe { ((*a).as_slice(), (*b).as_slice()) };
+    if sa.len() != sb.len() {
+        sci_runtime_error(&format!(
+            "dot product length mismatch: {} vs {}",
+            sa.len(),
+            sb.len()
+        ));
+        return 0.0;
+    }
     dot(sa, sb)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sci_vec_norm(a: *mut SciVec) -> f64 {
+    if a.is_null() {
+        sci_runtime_error("null vector pointer in `norm`");
+        return 0.0;
+    }
     norm(unsafe { (*a).as_slice() })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sci_mat_transpose(m: *mut SciMat) -> *mut SciMat {
+    if m.is_null() {
+        sci_runtime_error("null matrix pointer in transpose");
+        return SciMat::from_col_major(0, 0, Vec::new());
+    }
     let mat = unsafe { &*m };
     let out = transpose(mat.rows, mat.cols, mat.as_slice());
     SciMat::from_col_major(mat.cols, mat.rows, out)
@@ -139,14 +159,38 @@ pub extern "C" fn sci_mat_transpose(m: *mut SciMat) -> *mut SciMat {
 
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn sci_mat_mul_vec(m: *mut SciMat, v: *mut SciVec) -> *mut SciVec {
+    if m.is_null() || v.is_null() {
+        sci_runtime_error("null pointer in matrix-vector multiplication");
+        return SciVec::from_vec(Vec::new());
+    }
     let mat = unsafe { &*m };
     let vec = unsafe { (*v).as_slice() };
+    if mat.cols != vec.len() {
+        sci_runtime_error(&format!(
+            "matrix-vector multiply dimension mismatch: ({}, {}) * ({})",
+            mat.rows,
+            mat.cols,
+            vec.len()
+        ));
+        return SciVec::from_vec(Vec::new());
+    }
     SciVec::from_vec(mat_mul_vec(mat.rows, mat.cols, mat.as_slice(), vec))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn sci_mat_mul_mat(a: *mut SciMat, b: *mut SciMat) -> *mut SciMat {
+    if a.is_null() || b.is_null() {
+        sci_runtime_error("null pointer in matrix-matrix multiplication");
+        return SciMat::from_col_major(0, 0, Vec::new());
+    }
     let (ma, mb) = unsafe { (&*a, &*b) };
+    if ma.cols != mb.rows {
+        sci_runtime_error(&format!(
+            "matrix multiplication dimension mismatch: ({}, {}) * ({}, {})",
+            ma.rows, ma.cols, mb.rows, mb.cols
+        ));
+        return SciMat::from_col_major(0, 0, Vec::new());
+    }
     let out = mat_mul_mat(
         ma.rows,
         ma.cols,
@@ -160,10 +204,34 @@ pub extern "C-unwind" fn sci_mat_mul_mat(a: *mut SciMat, b: *mut SciMat) -> *mut
 
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn sci_mat_solve(a: *mut SciMat, b: *mut SciVec) -> *mut SciVec {
+    if a.is_null() || b.is_null() {
+        sci_runtime_error("null pointer in linear solve");
+        return SciVec::from_vec(Vec::new());
+    }
     let (ma, vb) = unsafe { (&*a, (*b).as_slice()) };
-    assert_eq!(ma.rows, ma.cols, "linear solve requires square matrix");
-    let x = solve_lu(ma.rows, ma.as_slice(), vb).expect("linear solve failed");
-    SciVec::from_vec(x)
+    if ma.rows != ma.cols {
+        sci_runtime_error(&format!(
+            "linear solve requires square matrix, found ({}, {})",
+            ma.rows, ma.cols
+        ));
+        return SciVec::from_vec(Vec::new());
+    }
+    if ma.rows != vb.len() {
+        sci_runtime_error(&format!(
+            "linear solve dimension mismatch: ({}, {}) \\ ({})",
+            ma.rows,
+            ma.cols,
+            vb.len()
+        ));
+        return SciVec::from_vec(Vec::new());
+    }
+    match solve_lu(ma.rows, ma.as_slice(), vb) {
+        Ok(x) => SciVec::from_vec(x),
+        Err(msg) => {
+            sci_runtime_error(&format!("linear solve failed: {msg}"));
+            SciVec::from_vec(Vec::new())
+        }
+    }
 }
 
 pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {

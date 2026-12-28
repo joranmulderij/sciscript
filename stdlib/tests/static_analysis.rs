@@ -151,6 +151,19 @@ fn all_stdlib_abi_symbols_exist_in_runtime_or_stdlib() {
                     );
                 }
                 ItemKind::ExternType(et) => {
+                    for attr in &item.attrs {
+                        if attr.name == "drop" {
+                            if let Some(sym) = attr.args.first() {
+                                assert!(
+                                    available.contains(sym.as_str()),
+                                    "stdlib package `{}` extern type `{}` `@drop` references ABI symbol `{}` which is missing from `jit_symbols()`",
+                                    pkg.path.join("."),
+                                    et.name,
+                                    sym
+                                );
+                            }
+                        }
+                    }
                     for f in &et.fields {
                         for attr in &f.attrs {
                             if attr.name == "get" || attr.name == "index_get" {
@@ -204,6 +217,42 @@ fn packages_for_sci_file(path: &Path, stdlib_pkgs: &[PackageSource]) -> Vec<Pack
                         doc: None,
                         program,
                     });
+                }
+            }
+        }
+        // Also discover `packages/<name>/<name>.sci` packages relative to the file's directory
+        // (mirrors `sciscript-driver` auto-discovery for imports like `use packages.counter`).
+        let pkgs_subdir = parent.join("packages");
+        if pkgs_subdir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&pkgs_subdir) {
+                for entry in entries.flatten() {
+                    let dir = entry.path();
+                    if !dir.is_dir() {
+                        continue;
+                    }
+                    if let Some(dir_name) = dir.file_name().and_then(|n| n.to_str()) {
+                        let pkg_file = dir.join(format!("{dir_name}.sci"));
+                        if pkg_file.exists() && pkg_file != path {
+                            let src = std::fs::read_to_string(&pkg_file).unwrap_or_else(|e| {
+                                panic!("failed to read package `{}`: {e}", pkg_file.display())
+                            });
+                            let mut sm = SourceMap::new();
+                            let fid = sm.add_file(pkg_file.display().to_string(), &src);
+                            let (program, diags) = parse(fid, &src);
+                            assert!(
+                                !diags.has_errors(),
+                                "parse errors in package `{}`:\n{}",
+                                pkg_file.display(),
+                                diags.render_all(&sm)
+                            );
+                            pkgs.push(PackageSource {
+                                path: vec!["packages".to_string(), dir_name.to_string()],
+                                name: dir_name.to_string(),
+                                doc: None,
+                                program,
+                            });
+                        }
+                    }
                 }
             }
         }
