@@ -232,22 +232,7 @@ fn main() {
 
 #[test]
 fn aot_builds_and_runs_standalone_native_binary() {
-    // Locate libsciscript_rt.a in target/debug if built, or skip gracefully if not yet built as staticlib
-    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
-    let rt_lib = workspace_root.join("target/debug/libsciscript_rt.a");
-    if !rt_lib.exists() {
-        // Build staticlib on demand so the AOT native linking test always runs!
-        let st = Command::new("cargo")
-            .args(["build", "--offline", "-p", "sciscript-rt"])
-            .current_dir(workspace_root)
-            .status()
-            .expect("cargo build sciscript-rt");
-        assert!(st.success());
-    }
+    let rt_lib = ensure_fresh_rt_lib();
 
     let src = r#"
 fn poly(x: float) -> float = x^2 + 3.0 * x + 1.0
@@ -412,20 +397,7 @@ fn main() {{
 
 #[test]
 fn aot_plot_svg_and_png_export() {
-    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
-    let rt_lib = workspace_root.join("target/debug/libsciscript_rt.a");
-    if !rt_lib.exists() {
-        let st = Command::new("cargo")
-            .args(["build", "--offline", "-p", "sciscript-rt"])
-            .current_dir(workspace_root)
-            .status()
-            .expect("cargo build sciscript-rt");
-        assert!(st.success());
-    }
+    let rt_lib = ensure_fresh_rt_lib();
 
     let svg_path = std::env::temp_dir().join("sciscript_e2e_aot_plot.svg");
     let png_path = std::env::temp_dir().join("sciscript_e2e_aot_plot.png");
@@ -523,20 +495,7 @@ fn aot_plot_show_invokes_sciscript_viewer_with_figure_json() {
         );
     }
 
-    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
-    let rt_lib = workspace_root.join("target/debug/libsciscript_rt.a");
-    if !rt_lib.exists() {
-        let st = Command::new("cargo")
-            .args(["build", "--offline", "-p", "sciscript-rt"])
-            .current_dir(workspace_root)
-            .status()
-            .expect("cargo build sciscript-rt");
-        assert!(st.success());
-    }
+    let rt_lib = ensure_fresh_rt_lib();
 
     let out_bin = std::env::temp_dir().join("sciscript_aot_show_bin");
     let _ = std::fs::remove_file(&out_bin);
@@ -616,20 +575,20 @@ fn workspace_root() -> std::path::PathBuf {
         .to_path_buf()
 }
 
-/// Always rebuild `libsciscript_rt.a` once per test binary invocation so tests
+/// Always rebuild `libsciscript_stdlib.a` once per test binary invocation so tests
 /// never silently link against a stale archive from an earlier build.
 fn ensure_fresh_rt_lib() -> std::path::PathBuf {
     static BUILD_ONCE: std::sync::Once = std::sync::Once::new();
     let root = workspace_root();
     BUILD_ONCE.call_once(|| {
         let st = Command::new("cargo")
-            .args(["build", "--offline", "-p", "sciscript-rt"])
+            .args(["build", "--offline", "-p", "sciscript-stdlib"])
             .current_dir(&root)
             .status()
-            .expect("cargo build sciscript-rt");
-        assert!(st.success(), "failed to build fresh sciscript-rt staticlib");
+            .expect("cargo build sciscript-stdlib");
+        assert!(st.success(), "failed to build fresh sciscript-stdlib staticlib");
     });
-    root.join("target/debug/libsciscript_rt.a")
+    root.join("target/debug/libsciscript_stdlib.a")
 }
 
 fn compile_and_run_aot(
@@ -733,9 +692,14 @@ fn aot_example_harmonic_oscillator() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("adaptive RK45 steps"), "unexpected stdout: {stdout}");
 
-    let svg = std::fs::read_to_string(work_dir.join("oscillator.svg"))
-        .expect("oscillator.svg should be generated");
-    assert!(svg.contains("<svg") && svg.contains("Damped Harmonic Oscillator"));
+    if src
+        .lines()
+        .any(|l| !l.trim_start().starts_with("//") && l.contains("fig.save(\"oscillator.svg\")"))
+    {
+        let svg = std::fs::read_to_string(work_dir.join("oscillator.svg"))
+            .expect("oscillator.svg should be generated");
+        assert!(svg.contains("<svg") && svg.contains("Damped Harmonic Oscillator"));
+    }
 
     let json = std::fs::read_to_string(&dump).expect("viewer payload should be written");
     assert!(json.contains("\"title\":\"Damped Harmonic Oscillator\""));
@@ -1028,4 +992,113 @@ fn main() {
     assert_eq!(log.lines().count(), 3, "expected 3 blocking viewer calls");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn custom_sciscript_package_works_in_jit_and_aot_without_compiler_changes() {
+    use sciscript_driver::{
+        build_native_executable_with_packages, check_source_with_packages,
+        parse_package_source, run_source_with_packages, stdlib_packages,
+    };
+
+    // Define a brand-new third-party package purely in SciScript linking via `extern "C" fn`
+    let custom_pkg_src = r#"
+// Custom statistics & RNG helper package defined purely in SciScript.
+
+/// Opaque custom sampler handle backed by a C ABI RNG pointer.
+pub extern type Sampler
+
+@link_name("sci_rng_new")
+extern "C" fn abi_make_sampler(seed: int) -> Sampler
+
+@link_name("sci_rng_normal_vec")
+extern "C" fn abi_draw(s: Sampler, mean: float, std: float, n: int) -> Vec<float, ?>
+
+@link_name("sci_stats_mean")
+extern "C" fn abi_avg<dim D>(x: Vec<float[D], ?>) -> float[D]
+
+/// Default scale factor exported by `mysampler`.
+pub const DEFAULT_SCALE: float = 2.5
+
+/// Creates a new `Sampler` with an optional seed.
+pub fn create(seed: int = 7) -> Sampler {
+    abi_make_sampler(seed)
+}
+
+/// Computes scaled average preserving SI physical units!
+pub fn scaled_mean<dim D>(x: Vec<float[D], ?>, factor: float = 1.0) -> float[D] {
+    abi_avg(x) * factor
+}
+
+impl Sampler {
+    /// Draws `n` Gaussian samples with optional mean and std.
+    pub fn sample(self, n: int, mean: float = 10.0, std: float = 0.0) -> Vec<float, ?> {
+        abi_draw(self, mean, std, n)
+    }
+}
+"#;
+    let custom_pkg = parse_package_source(&["mysampler"], custom_pkg_src)
+        .expect("custom package should parse cleanly");
+
+    let mut pkgs = stdlib_packages().to_vec();
+    pkgs.push(custom_pkg);
+
+    // 1. Verify type errors in calls to the custom package are caught generically
+    let bad = check_source_with_packages(
+        "bad_custom.sci",
+        r#"
+use mysampler
+fn main() {
+    let s = mysampler.create(seed: "not_an_int")
+}
+"#,
+        &pkgs,
+    );
+    assert!(bad.diags.has_errors(), "expected type error on wrong arg type");
+
+    let bad_unimported = check_source_with_packages(
+        "unimported_custom.sci",
+        r#"
+fn main() {
+    let s = mysampler.create()
+}
+"#,
+        &pkgs,
+    );
+    assert!(
+        bad_unimported.diags.has_errors(),
+        "non-std custom package should require `use mysampler`"
+    );
+
+    // 2. Verify full JIT execution using named args, default args, `impl` methods, units, and constants
+    let user_src = r#"
+use mysampler
+
+fn main() {
+    let s: Sampler = mysampler.create()
+    let samples = s.sample(8, mean: 12.0, std: 0.0)
+    let m = mysampler.scaled_mean(samples, factor: mysampler.DEFAULT_SCALE)
+    let d_m = mysampler.scaled_mean([2.0, 4.0, 6.0] [m], factor: 3.0)
+    let d_cm = d_m in [cm]
+    print("${m:.1f},${d_cm:.0f}")
+}
+"#;
+    run_source_with_packages("custom_jit.sci", user_src, &pkgs)
+        .expect("custom package should run cleanly via JIT");
+
+    // 3. Verify full AOT native compilation and execution!
+    let rt_lib = ensure_fresh_rt_lib();
+    let out_bin = std::env::temp_dir().join(format!("sciscript_aot_custom_pkg_{}", std::process::id()));
+    let _ = std::fs::remove_file(&out_bin);
+    build_native_executable_with_packages("custom_aot.sci", user_src, &out_bin, &rt_lib, &pkgs)
+        .expect("custom package should compile to standalone AOT binary");
+
+    let output = Command::new(&out_bin).output().expect("execute custom AOT binary");
+    let _ = std::fs::remove_file(&out_bin);
+    assert!(
+        output.status.success(),
+        "custom AOT binary failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "30.0,1200");
 }

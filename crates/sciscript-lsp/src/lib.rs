@@ -360,7 +360,7 @@ impl LspServer {
             .filter(|(s, _)| !s.is_empty() && s.start <= off && off <= s.end)
             .min_by_key(|(s, _)| s.len())
         {
-            let md = format_builtin_hover(bname);
+            let md = format_builtin_hover(bname, &res.checked);
             return json!({
                 "range": span_to_lsp_range(file, *bspan),
                 "contents": {
@@ -395,7 +395,7 @@ impl LspServer {
                 "range": span_to_lsp_range(file, Span::new(res.file, s, e)),
                 "contents": {
                     "kind": "markdown",
-                    "value": format_builtin_hover(h)
+                    "value": format_builtin_hover(h, &res.checked)
                 }
             }),
             Some((&(s, e), ty)) => json!({
@@ -648,12 +648,12 @@ impl LspServer {
             });
         }
 
-        // Builtin & stdlib signatures from canonical compiler registry (`sciscript_ty::builtins`)
-        if let Some(sig) = sciscript_ty::builtins::lookup_builtin(callee) {
+        // Builtin & package module signatures (queried dynamically from CheckedProgram + core intrinsics)
+        if let Some(sig) = sciscript_ty::builtins::resolve_callable_sig(callee, &res.checked) {
             let params_json: Vec<Value> = sig.params.iter().map(|p| json!({ "label": p })).collect();
             return json!({
                 "signatures": [{
-                    "label": sig.format_signature(),
+                    "label": sig.label,
                     "documentation": { "kind": "markdown", "value": sig.doc },
                     "parameters": params_json
                 }],
@@ -671,13 +671,15 @@ impl LspServer {
                 let recv_prefix = before[..dot_idx].trim_end();
                 let enclosing_fn = enclosing_function_at(res, off);
                 if let Some(recv_ty) = resolve_receiver_type(res, enclosing_fn, off, recv_prefix) {
-                    if let Some(def) = sciscript_ty::builtins::lookup_type_member(&recv_ty, method_name) {
+                    if let Some(sig) =
+                        sciscript_ty::builtins::resolve_method_sig(&recv_ty, method_name, &res.checked)
+                    {
                         let params_json: Vec<Value> =
-                            def.params.iter().map(|p| json!({ "label": p })).collect();
+                            sig.params.iter().map(|p| json!({ "label": p })).collect();
                         return json!({
                             "signatures": [{
-                                "label": def.format_signature(),
-                                "documentation": { "kind": "markdown", "value": def.doc },
+                                "label": sig.label,
+                                "documentation": { "kind": "markdown", "value": sig.doc },
                                 "parameters": params_json
                             }],
                             "activeSignature": 0,
@@ -1322,14 +1324,9 @@ impl LspServer {
                 }));
             }
         }
-        for m in sciscript_ty::builtins::std_modules() {
-            if seen.insert(m.name.to_string()) {
-                items.push(json!({
-                    "label": m.name,
-                    "detail": format!("module {}", m.path),
-                    "documentation": { "kind": "markdown", "value": m.doc },
-                    "kind": 9
-                }));
+        for m in sciscript_ty::builtins::all_modules(&res.checked) {
+            if seen.insert(m.name.clone()) {
+                items.push(member_to_completion(&m));
             }
         }
         json!(items)
@@ -1445,8 +1442,7 @@ fn resolve_receiver_type(
 
     if cur_ty.is_none() && segments.len() == 1 {
         if root_name == "std"
-            || root_name == "c"
-            || sciscript_ty::builtins::lookup_module(root_name).is_some()
+            || sciscript_ty::builtins::is_known_module(root_name, &res.checked)
         {
             return Some(Ty::Handle(format!("mod:{root_name}")));
         }
@@ -1459,20 +1455,10 @@ fn resolve_receiver_type(
                 .structs
                 .get(&sname)
                 .and_then(|info| info.fields.get(seg).cloned()),
-            Some(Ty::Handle(h)) if h == "OdeSolution" => match seg {
-                "t" => Some(Ty::Vec(
-                    Box::new(Ty::float_dimless()),
-                    sciscript_ty::ShapeDim::Dynamic,
-                )),
-                "y" => Some(Ty::Vec(
-                    Box::new(Ty::Vec(
-                        Box::new(Ty::float_dimless()),
-                        sciscript_ty::ShapeDim::Dynamic,
-                    )),
-                    sciscript_ty::ShapeDim::Dynamic,
-                )),
-                _ => None,
-            },
+            Some(Ty::Handle(h)) => res
+                .checked
+                .lookup_extern_field(&h, seg)
+                .map(|f| f.ty.clone()),
             Some(Ty::Mat(e, r, c)) if seg == "T" || seg == "H" => Some(Ty::Mat(e, c, r)),
             Some(Ty::Complex(d)) if seg == "re" || seg == "im" => Some(Ty::Float(d)),
             _ => None,
@@ -1501,8 +1487,8 @@ fn member_to_completion(m: &sciscript_ty::builtins::MemberInfo) -> Value {
     item
 }
 
-fn format_builtin_hover(name: &str) -> String {
-    sciscript_ty::builtins::format_builtin_hover(name)
+fn format_builtin_hover(name: &str, checked: &sciscript_ty::CheckedProgram) -> String {
+    sciscript_ty::builtins::format_hover(name, checked)
 }
 
 fn format_symbol_hover(checked: &sciscript_ty::CheckedProgram, sym: &SymbolDef) -> String {

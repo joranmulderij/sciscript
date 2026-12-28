@@ -299,6 +299,7 @@ impl Figure {
                 )));
             }
         } else {
+            sciscript_rt::register_exit_hook(wait_for_open_plots);
             let mut open = OPEN_PLOT_VIEWERS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -409,6 +410,131 @@ fn escape_xml(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+// ============================================================================
+// C ABI Exports & JIT Symbol Table (`stdlib/plot/plot.sci`)
+// ============================================================================
+
+use sciscript_rt::{SciStr, SciVec};
+
+unsafe fn sci_str_as_str<'a>(s: *mut SciStr) -> &'a str {
+    if s.is_null() {
+        ""
+    } else {
+        unsafe { (&*s).as_str() }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_plot_new(title: *mut SciStr) -> *mut Figure {
+    let title = unsafe { sci_str_as_str(title) };
+    Box::into_raw(Box::new(Figure::new(title)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_plot_title(fig: *mut Figure, title: *mut SciStr) {
+    let f = unsafe { &mut *fig };
+    f.title = unsafe { sci_str_as_str(title) }.to_owned();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_plot_xlabel(fig: *mut Figure, label: *mut SciStr) {
+    let f = unsafe { &mut *fig };
+    f.set_xlabel(unsafe { sci_str_as_str(label) });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_plot_ylabel(fig: *mut Figure, label: *mut SciStr) {
+    let f = unsafe { &mut *fig };
+    f.set_ylabel(unsafe { sci_str_as_str(label) });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_plot_line(
+    fig: *mut Figure,
+    x: *mut SciVec,
+    y: *mut SciVec,
+    label: *mut SciStr,
+) {
+    let f = unsafe { &mut *fig };
+    let (sx, sy) = unsafe { ((*x).as_slice(), (*y).as_slice()) };
+    f.add_line(sx, sy, unsafe { sci_str_as_str(label) });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_plot_scatter(
+    fig: *mut Figure,
+    x: *mut SciVec,
+    y: *mut SciVec,
+    label: *mut SciStr,
+) {
+    let f = unsafe { &mut *fig };
+    let (sx, sy) = unsafe { ((*x).as_slice(), (*y).as_slice()) };
+    f.add_scatter(sx, sy, unsafe { sci_str_as_str(label) });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_plot_size(fig: *mut Figure, width: i64, height: i64) {
+    let f = unsafe { &mut *fig };
+    f.set_size(width.max(0) as u32, height.max(0) as u32);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_plot_legend(_fig: *mut Figure) {
+    // Legend is automatically rendered by `ruviz` when series carry labels.
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_plot_axes(fig: *mut Figure) -> *mut Figure {
+    fig
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_plot_show(fig: *mut Figure, block: u8) -> i64 {
+    let f = unsafe { &*fig };
+    match f.show_with_block(block != 0) {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("error: failed to show plot: {e}");
+            -1
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_plot_wait_all() {
+    wait_for_open_plots();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_plot_save(fig: *mut Figure, path: *mut SciStr) -> i64 {
+    let f = unsafe { &*fig };
+    let path = unsafe { sci_str_as_str(path) };
+    match f.save(path) {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("error: failed to save plot `{path}`: {e}");
+            -1
+        }
+    }
+}
+
+pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
+    vec![
+        ("sci_plot_new", sci_plot_new as *const u8),
+        ("sci_plot_title", sci_plot_title as *const u8),
+        ("sci_plot_xlabel", sci_plot_xlabel as *const u8),
+        ("sci_plot_ylabel", sci_plot_ylabel as *const u8),
+        ("sci_plot_line", sci_plot_line as *const u8),
+        ("sci_plot_scatter", sci_plot_scatter as *const u8),
+        ("sci_plot_size", sci_plot_size as *const u8),
+        ("sci_plot_legend", sci_plot_legend as *const u8),
+        ("sci_plot_axes", sci_plot_axes as *const u8),
+        ("sci_plot_show", sci_plot_show as *const u8),
+        ("sci_plot_wait_all", sci_plot_wait_all as *const u8),
+        ("sci_plot_save", sci_plot_save as *const u8),
+    ]
 }
 
 #[cfg(test)]

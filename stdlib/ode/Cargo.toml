@@ -2,3 +2,6 @@
 name = "sciscript-ode"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+sciscript-rt.workspace = true

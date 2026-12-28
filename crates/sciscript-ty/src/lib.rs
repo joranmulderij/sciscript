@@ -11,11 +11,35 @@ use sciscript_span::Span;
 use sciscript_units::{Dimension, Ratio, ResolvedUnit, UnitRegistry, UnitScale};
 use std::fmt;
 
+/// Copyable short identifier for generic const-dimension parameters (e.g. `N`, `M`, `R`, `C`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct DimParamName {
+    bytes: [u8; 16],
+    len: u8,
+}
+
+impl DimParamName {
+    pub fn new(s: &str) -> Self {
+        let mut bytes = [0u8; 16];
+        let n = s.len().min(16);
+        bytes[..n].copy_from_slice(&s.as_bytes()[..n]);
+        Self {
+            bytes,
+            len: n as u8,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("N")
+    }
+}
+
 /// Static or dynamic axis size (exact identity only; no type-level arithmetic).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum ShapeDim {
     Const(usize),
     Dynamic,
+    Param(DimParamName),
 }
 
 impl ShapeDim {
@@ -40,6 +64,7 @@ impl fmt::Display for ShapeDim {
         match self {
             ShapeDim::Const(n) => write!(f, "{n}"),
             ShapeDim::Dynamic => write!(f, "?"),
+            ShapeDim::Param(p) => write!(f, "{}", p.as_str()),
         }
     }
 }
@@ -50,6 +75,10 @@ pub enum Ty {
     Int,
     Float(Dimension),
     Complex(Dimension),
+    /// Generic dimension-polymorphic float (`float[D]` from `<dim D>`).
+    DimFloat(String),
+    /// Generic type parameter (`T`, `U`, ...).
+    TypeParam(String),
     Bool,
     Str,
     Bytes,
@@ -60,7 +89,7 @@ pub enum Ty {
     Struct(String),
     Enum(String),
     Fn { params: Vec<Ty>, ret: Box<Ty> },
-    /// Builtin opaque handles (`OdeSolution`, `Figure`, `Axes`, `Rng`, `mod:<name>`)
+    /// Opaque `extern type` handles (defined in SciScript packages) or module handles (`mod:<name>`).
     Handle(String),
     /// Poison type to suppress cascading diagnostics after an earlier error
     Error,
@@ -118,6 +147,8 @@ impl fmt::Display for Ty {
             Ty::Float(d) => write!(f, "float[{d}]"),
             Ty::Complex(d) if d.is_dimensionless() => write!(f, "complex"),
             Ty::Complex(d) => write!(f, "complex[{d}]"),
+            Ty::DimFloat(d) => write!(f, "float[{d}]"),
+            Ty::TypeParam(n) => write!(f, "{n}"),
             Ty::Bool => write!(f, "bool"),
             Ty::Str => write!(f, "str"),
             Ty::Bytes => write!(f, "bytes"),
@@ -227,12 +258,114 @@ pub struct FnInfo {
     pub doc: Option<String>,
 }
 
+/// ABI-backed field metadata on an `extern type` (e.g. `@get("sym")` or `@index_get("sym")`).
+#[derive(Clone, Debug)]
+pub struct ExternFieldInfo {
+    pub name: String,
+    pub ty: Ty,
+    pub doc: Option<String>,
+    pub getter_sym: Option<String>,
+    pub index_getter_sym: Option<String>,
+}
+
+/// Opaque type declared via `extern type Name` in a SciScript package or program.
+#[derive(Clone, Debug)]
+pub struct ExternTypeInfo {
+    pub name: String,
+    pub doc: Option<String>,
+    pub fields: IndexMap<String, ExternFieldInfo>,
+}
+
+/// Parameter metadata for package functions, `extern fn`s, and `impl` methods.
+#[derive(Clone, Debug)]
+pub struct ParamInfo {
+    pub name: String,
+    pub ty: Ty,
+    pub has_default: bool,
+}
+
+impl ParamInfo {
+    pub fn format_param(&self) -> String {
+        if self.has_default {
+            format!("{}?: {}", self.name, self.ty)
+        } else {
+            format!("{}: {}", self.name, self.ty)
+        }
+    }
+}
+
+/// Signature & documentation metadata for a package function, `extern fn`, or `impl` method.
+#[derive(Clone, Debug)]
+pub struct CallableInfo {
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub params: Vec<ParamInfo>,
+    pub required_params: usize,
+    pub ret: Ty,
+    pub doc: Option<String>,
+    pub extern_symbol: Option<String>,
+}
+
+impl CallableInfo {
+    pub fn format_params(&self) -> Vec<String> {
+        self.params.iter().map(|p| p.format_param()).collect()
+    }
+
+    pub fn format_signature(&self, qualified_name: &str) -> String {
+        let ps = self.format_params().join(", ");
+        if self.ret == Ty::Unit {
+            format!("fn {qualified_name}({ps})")
+        } else {
+            format!("fn {qualified_name}({ps}) -> {}", self.ret)
+        }
+    }
+
+    pub fn format_detail(&self) -> String {
+        let ps = self.format_params().join(", ");
+        if self.ret == Ty::Unit {
+            format!("fn({ps})")
+        } else {
+            format!("fn({ps}) -> {}", self.ret)
+        }
+    }
+}
+
+/// Exported constant defined in a SciScript package (`pub const`).
+#[derive(Clone, Debug)]
+pub struct ModuleConstInfo {
+    pub name: String,
+    pub ty: Ty,
+    pub doc: Option<String>,
+}
+
+/// Loaded SciScript package/module metadata (populated purely from `.sci` package ASTs).
+#[derive(Clone, Debug)]
+pub struct ModuleDefInfo {
+    pub path: Vec<String>,
+    pub name: String,
+    pub doc: Option<String>,
+    pub functions: IndexMap<String, CallableInfo>,
+    pub consts: IndexMap<String, ModuleConstInfo>,
+    pub exported_types: Vec<String>,
+}
+
+impl ModuleDefInfo {
+    pub fn full_path(&self) -> String {
+        self.path.join(".")
+    }
+}
+
 /// Complete result of static analysis: symbol tables, per-span inferred types,
-/// lexical definitions/references, inlay hints, and resolved unit conversion scales.
+/// lexical definitions/references, inlay hints, loaded package metadata, and unit scales.
 #[derive(Clone, Debug)]
 pub struct CheckedProgram {
     pub structs: IndexMap<String, StructInfo>,
     pub functions: IndexMap<String, FnInfo>,
+    pub extern_types: IndexMap<String, ExternTypeInfo>,
+    pub extern_fns: IndexMap<String, CallableInfo>,
+    pub methods: IndexMap<String, IndexMap<String, CallableInfo>>,
+    pub modules: IndexMap<String, ModuleDefInfo>,
+    pub module_aliases: IndexMap<String, String>,
     pub units: UnitRegistry,
     pub expr_types: IndexMap<(u32, u32), Ty>,
     pub unit_scales: IndexMap<(u32, u32), UnitScale>,
@@ -240,13 +373,30 @@ pub struct CheckedProgram {
     pub refs: Vec<SymbolRef>,
     pub inlay_hints: Vec<InlayHintInfo>,
     pub calls: Vec<CallEdge>,
-    /// Spans of builtin functions / module functions (e.g. `print`, `cos`, `abs`, `ode.solve`)
+    /// Spans of builtin or package functions / methods / fields (e.g. `print`, `cos`, `ode.solve`)
     pub builtin_refs: Vec<(Span, String)>,
     /// Spans of string literals (so hover skips plain prose text outside `${...}` interpolations)
     pub string_spans: Vec<Span>,
 }
 
 impl CheckedProgram {
+    pub fn resolve_module(&self, name: &str) -> Option<&ModuleDefInfo> {
+        let canonical = self
+            .module_aliases
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or(name);
+        self.modules.get(canonical)
+    }
+
+    pub fn lookup_method(&self, type_name: &str, method: &str) -> Option<&CallableInfo> {
+        self.methods.get(type_name)?.get(method)
+    }
+
+    pub fn lookup_extern_field(&self, type_name: &str, field: &str) -> Option<&ExternFieldInfo> {
+        self.extern_types.get(type_name)?.fields.get(field)
+    }
+
     /// Find the `SymbolId` at a given byte offset (either on its definition or on any reference).
     pub fn symbol_at(&self, offset: u32) -> Option<SymbolId> {
         for sym in &self.symbols {
@@ -275,12 +425,27 @@ impl CheckedProgram {
     }
 }
 
+/// Type-check a program with no external packages loaded (pure core language only).
 pub fn check(program: &Program) -> (CheckedProgram, DiagBag) {
+    check_with_packages(program, &[])
+}
+
+/// Type-check a program with the given SciScript packages available.
+pub fn check_with_packages(
+    program: &Program,
+    packages: &[PackageSource],
+) -> (CheckedProgram, DiagBag) {
     let mut tc = TypeChecker::new();
+    tc.load_packages(packages);
     tc.check_program(program);
     let out = CheckedProgram {
         structs: tc.structs,
         functions: tc.functions,
+        extern_types: tc.extern_types,
+        extern_fns: tc.extern_fns,
+        methods: tc.methods,
+        modules: tc.modules,
+        module_aliases: tc.module_aliases,
         units: tc.units,
         expr_types: tc.expr_types,
         unit_scales: tc.unit_scales,
@@ -306,6 +471,17 @@ struct TypeChecker {
     structs: IndexMap<String, StructInfo>,
     enums: IndexMap<String, SymbolId>,
     type_aliases: IndexMap<String, (Ty, SymbolId)>,
+    extern_types: IndexMap<String, ExternTypeInfo>,
+    extern_fns: IndexMap<String, CallableInfo>,
+    methods: IndexMap<String, IndexMap<String, CallableInfo>>,
+    /// All loaded packages by canonical module name (e.g. `"plot"`, `"ode"`, `"mypkg"`).
+    modules: IndexMap<String, ModuleDefInfo>,
+    /// Modules visible in the current program's scope (std.* prelude + `use` imports).
+    visible_modules: IndexMap<String, String>,
+    /// Types visible in the current program's scope (std.* prelude + `use` imports).
+    visible_extern_types: IndexMap<String, String>,
+    /// Explicit aliases created via `use a.b as alias`.
+    module_aliases: IndexMap<String, String>,
     functions: IndexMap<String, FnInfo>,
     consts: IndexMap<String, (Ty, Option<SymbolId>)>,
     scopes: Vec<IndexMap<String, VarBinding>>,
@@ -323,6 +499,10 @@ struct TypeChecker {
     current_fn_sym: Option<SymbolId>,
     saw_return: bool,
     loop_depth: usize,
+    active_const_params: Vec<String>,
+    active_dim_params: Vec<String>,
+    active_type_params: Vec<String>,
+    active_self_ty: Option<Ty>,
 }
 
 impl TypeChecker {
@@ -332,6 +512,13 @@ impl TypeChecker {
             structs: IndexMap::new(),
             enums: IndexMap::new(),
             type_aliases: IndexMap::new(),
+            extern_types: IndexMap::new(),
+            extern_fns: IndexMap::new(),
+            methods: IndexMap::new(),
+            modules: IndexMap::new(),
+            visible_modules: IndexMap::new(),
+            visible_extern_types: IndexMap::new(),
+            module_aliases: IndexMap::new(),
             functions: IndexMap::new(),
             consts: IndexMap::new(),
             scopes: vec![IndexMap::new()],
@@ -349,9 +536,258 @@ impl TypeChecker {
             current_fn_sym: None,
             saw_return: false,
             loop_depth: 0,
+            active_const_params: Vec::new(),
+            active_dim_params: Vec::new(),
+            active_type_params: Vec::new(),
+            active_self_ty: None,
         };
         tc.register_builtins();
         tc
+    }
+
+    fn push_generics(&mut self, generics: &[GenericParam]) {
+        for g in generics {
+            match g.kind {
+                GenericParamKind::ConstInt => self.active_const_params.push(g.name.clone()),
+                GenericParamKind::Dim => self.active_dim_params.push(g.name.clone()),
+                GenericParamKind::Type => self.active_type_params.push(g.name.clone()),
+            }
+        }
+    }
+
+    fn pop_generics(&mut self, generics: &[GenericParam]) {
+        for g in generics {
+            match g.kind {
+                GenericParamKind::ConstInt => {
+                    self.active_const_params.pop();
+                }
+                GenericParamKind::Dim => {
+                    self.active_dim_params.pop();
+                }
+                GenericParamKind::Type => {
+                    self.active_type_params.pop();
+                }
+            }
+        }
+    }
+
+    fn build_callable_from_fn(
+        &mut self,
+        f: &FnDecl,
+        skip_self: bool,
+        doc: Option<String>,
+    ) -> CallableInfo {
+        self.push_generics(&f.generics);
+        let mut params = Vec::new();
+        let mut required_params = 0;
+        for (idx, p) in f.params.iter().enumerate() {
+            if skip_self && idx == 0 && p.name == "self" {
+                continue;
+            }
+            let ty = self.resolve_type(&p.ty);
+            let has_default = p.default.is_some();
+            if !has_default {
+                required_params += 1;
+            }
+            params.push(ParamInfo {
+                name: p.name.clone(),
+                ty,
+                has_default,
+            });
+        }
+        let ret = f
+            .ret_ty
+            .as_ref()
+            .map(|t| self.resolve_type(t))
+            .unwrap_or(Ty::Unit);
+        self.pop_generics(&f.generics);
+        CallableInfo {
+            name: f.name.clone(),
+            generics: f.generics.clone(),
+            params,
+            required_params,
+            ret,
+            doc: doc.or_else(|| f.doc.clone()),
+            extern_symbol: None,
+        }
+    }
+
+    fn build_callable_from_extern_fn(
+        &mut self,
+        ef: &ExternFnDecl,
+        doc: Option<String>,
+    ) -> CallableInfo {
+        self.push_generics(&ef.generics);
+        let mut params = Vec::new();
+        let mut required_params = 0;
+        for p in &ef.params {
+            let ty = self.resolve_type(&p.ty);
+            let has_default = p.default.is_some();
+            if !has_default {
+                required_params += 1;
+            }
+            params.push(ParamInfo {
+                name: p.name.clone(),
+                ty,
+                has_default,
+            });
+        }
+        let ret = ef
+            .ret_ty
+            .as_ref()
+            .map(|t| self.resolve_type(t))
+            .unwrap_or(Ty::Unit);
+        self.pop_generics(&ef.generics);
+        CallableInfo {
+            name: ef.name.clone(),
+            generics: ef.generics.clone(),
+            params,
+            required_params,
+            ret,
+            doc,
+            extern_symbol: Some(ef.symbol.clone()),
+        }
+    }
+
+    fn register_extern_type(&mut self, et: &ExternTypeDecl, doc: Option<String>, visible: bool) {
+        // Pre-insert name so self-referential fields resolve cleanly.
+        if visible {
+            self.visible_extern_types
+                .insert(et.name.clone(), et.name.clone());
+        }
+        self.extern_types.entry(et.name.clone()).or_insert_with(|| {
+            ExternTypeInfo {
+                name: et.name.clone(),
+                doc: doc.clone(),
+                fields: IndexMap::new(),
+            }
+        });
+        let mut fields = IndexMap::new();
+        for f in &et.fields {
+            let ty = self.resolve_type(&f.ty);
+            let getter_sym = f
+                .attrs
+                .iter()
+                .find(|a| a.name == "get")
+                .and_then(|a| a.args.first().cloned());
+            let index_getter_sym = f
+                .attrs
+                .iter()
+                .find(|a| a.name == "index_get")
+                .and_then(|a| a.args.first().cloned());
+            fields.insert(
+                f.name.clone(),
+                ExternFieldInfo {
+                    name: f.name.clone(),
+                    ty,
+                    doc: f.doc.clone(),
+                    getter_sym,
+                    index_getter_sym,
+                },
+            );
+        }
+        self.extern_types.insert(
+            et.name.clone(),
+            ExternTypeInfo {
+                name: et.name.clone(),
+                doc,
+                fields,
+            },
+        );
+    }
+
+    /// Load parsed SciScript packages (e.g., `std.*` and any user packages) without
+    /// hardcoding any package names, types, or functions in the type checker.
+    fn load_packages(&mut self, packages: &[PackageSource]) {
+        // Pass A: register all package types so cross-package signatures resolve cleanly.
+        for pkg in packages {
+            let is_std_prelude = pkg.path.first().map(String::as_str) == Some("std");
+            let mut exported_types = Vec::new();
+            for item in &pkg.program.items {
+                if let ItemKind::ExternType(et) = &item.kind {
+                    self.register_extern_type(et, item.doc.clone(), is_std_prelude);
+                    if item.is_pub {
+                        exported_types.push(et.name.clone());
+                    }
+                }
+            }
+            let mod_info = ModuleDefInfo {
+                path: pkg.path.clone(),
+                name: pkg.name.clone(),
+                doc: pkg.doc.clone(),
+                functions: IndexMap::new(),
+                consts: IndexMap::new(),
+                exported_types,
+            };
+            self.modules.insert(pkg.name.clone(), mod_info);
+            if is_std_prelude {
+                self.visible_modules
+                    .insert(pkg.name.clone(), pkg.name.clone());
+            }
+        }
+
+        // Pass B: register package functions, constants, and `impl` methods.
+        for pkg in packages {
+            let mut mod_fns = IndexMap::new();
+            let mut mod_consts = IndexMap::new();
+
+            // Temporarily make this package's own extern types visible while resolving signatures.
+            let prev_visible_types = self.visible_extern_types.clone();
+            for item in &pkg.program.items {
+                if let ItemKind::ExternType(et) = &item.kind {
+                    self.visible_extern_types
+                        .insert(et.name.clone(), et.name.clone());
+                }
+            }
+
+            for item in &pkg.program.items {
+                match &item.kind {
+                    ItemKind::Fn(f) if item.is_pub => {
+                        let callable = self.build_callable_from_fn(f, false, item.doc.clone());
+                        mod_fns.insert(f.name.clone(), callable);
+                    }
+                    ItemKind::ExternFn(ef) if item.is_pub => {
+                        let callable = self.build_callable_from_extern_fn(ef, item.doc.clone());
+                        mod_fns.insert(ef.name.clone(), callable);
+                    }
+                    ItemKind::Const(c) if item.is_pub => {
+                        let ty = self.resolve_type(&c.ty);
+                        mod_consts.insert(
+                            c.name.clone(),
+                            ModuleConstInfo {
+                                name: c.name.clone(),
+                                ty,
+                                doc: item.doc.clone(),
+                            },
+                        );
+                    }
+                    ItemKind::Impl(imp) => {
+                        let target_name = match &imp.target_ty.kind {
+                            TypeKind::Path { name, .. } => name.clone(),
+                            _ => continue,
+                        };
+                        let prev_self = self.active_self_ty.replace(Ty::Handle(target_name.clone()));
+                        self.push_generics(&imp.generics);
+                        for m in &imp.methods {
+                            let callable = self.build_callable_from_fn(m, true, m.doc.clone());
+                            self.methods
+                                .entry(target_name.clone())
+                                .or_default()
+                                .insert(m.name.clone(), callable);
+                        }
+                        self.pop_generics(&imp.generics);
+                        self.active_self_ty = prev_self;
+                    }
+                    _ => {}
+                }
+            }
+
+            self.visible_extern_types = prev_visible_types;
+            if let Some(m) = self.modules.get_mut(&pkg.name) {
+                m.functions = mod_fns;
+                m.consts = mod_consts;
+            }
+        }
     }
 
     fn alloc_symbol(
@@ -463,10 +899,60 @@ impl TypeChecker {
         for item in &prog.items {
             match &item.kind {
                 ItemKind::Use(u) => {
-                    if u.path.len() >= 2 && u.path[0] == "std" {
-                        self.builtin_refs
-                            .push((item.span, format!("mod:{}", u.path[1])));
+                    // Resolve `use a.b`, `use a.b as alias`, `use a.b.{x, y}`, or `use a.b.item`
+                    let mut matched_mod: Option<(String, Option<String>)> = None;
+                    for (mname, minfo) in &self.modules {
+                        if minfo.path == u.path {
+                            matched_mod = Some((mname.clone(), None));
+                            break;
+                        }
+                        if u.path.len() == minfo.path.len() + 1
+                            && u.path[..minfo.path.len()] == minfo.path[..]
+                        {
+                            matched_mod =
+                                Some((mname.clone(), Some(u.path.last().unwrap().clone())));
+                            break;
+                        }
                     }
+                    if let Some((canonical, single_member)) = matched_mod {
+                        let local_name = u.alias.clone().unwrap_or_else(|| canonical.clone());
+                        self.visible_modules
+                            .insert(local_name.clone(), canonical.clone());
+                        if local_name != canonical {
+                            self.module_aliases
+                                .insert(local_name.clone(), canonical.clone());
+                        }
+                        if let Some(minfo) = self.modules.get(&canonical).cloned() {
+                            for tname in &minfo.exported_types {
+                                self.visible_extern_types
+                                    .insert(tname.clone(), tname.clone());
+                            }
+                            let mut direct_items = u.imports.clone().unwrap_or_default();
+                            if let Some(m) = single_member {
+                                direct_items.push(m);
+                            }
+                            for item_name in direct_items {
+                                if let Some(cinfo) = minfo.consts.get(&item_name) {
+                                    self.consts
+                                        .insert(item_name.clone(), (cinfo.ty.clone(), None));
+                                } else if let Some(finfo) = minfo.functions.get(&item_name) {
+                                    self.extern_fns.insert(item_name.clone(), finfo.clone());
+                                }
+                            }
+                        }
+                        self.builtin_refs
+                            .push((item.span, format!("mod:{canonical}")));
+                    } else if u.path.len() >= 2 && u.path[0] == "std" {
+                        // Builtin compiler module (e.g. `use std.ad`)
+                        let mname = u.path[1].clone();
+                        if let Some(alias) = &u.alias {
+                            self.module_aliases.insert(alias.clone(), mname.clone());
+                        }
+                        self.builtin_refs.push((item.span, format!("mod:{mname}")));
+                    }
+                }
+                ItemKind::ExternType(et) => {
+                    self.register_extern_type(et, item.doc.clone(), true);
                 }
                 ItemKind::DimDecl(d) => match self.units.resolve(&d.unit_expr) {
                     Ok(u) => {
@@ -581,6 +1067,7 @@ impl TypeChecker {
         for item in &prog.items {
             match &item.kind {
                 ItemKind::Fn(f) => {
+                    self.push_generics(&f.generics);
                     let params: Vec<(String, Ty)> = f
                         .params
                         .iter()
@@ -592,6 +1079,7 @@ impl TypeChecker {
                         .as_ref()
                         .map(|t| self.resolve_type(t))
                         .unwrap_or(Ty::Unit);
+                    self.pop_generics(&f.generics);
                     let fn_ty = Ty::Fn {
                         params: params.iter().map(|(_, t)| t.clone()).collect(),
                         ret: Box::new(ret.clone()),
@@ -620,6 +1108,28 @@ impl TypeChecker {
                         },
                     );
                 }
+                ItemKind::ExternFn(ef) => {
+                    let callable = self.build_callable_from_extern_fn(ef, item.doc.clone());
+                    self.extern_fns.insert(ef.name.clone(), callable);
+                }
+                ItemKind::Impl(imp) => {
+                    let target_name = match &imp.target_ty.kind {
+                        TypeKind::Path { name, .. } => name.clone(),
+                        _ => continue,
+                    };
+                    let self_ty = self.resolve_type(&imp.target_ty);
+                    let prev_self = self.active_self_ty.replace(self_ty);
+                    self.push_generics(&imp.generics);
+                    for m in &imp.methods {
+                        let callable = self.build_callable_from_fn(m, true, m.doc.clone());
+                        self.methods
+                            .entry(target_name.clone())
+                            .or_default()
+                            .insert(m.name.clone(), callable);
+                    }
+                    self.pop_generics(&imp.generics);
+                    self.active_self_ty = prev_self;
+                }
                 ItemKind::Const(c) => {
                     let ty = self.resolve_type(&c.ty);
                     let sym = self.alloc_symbol(
@@ -638,10 +1148,20 @@ impl TypeChecker {
             }
         }
 
-        // Pass 3: typecheck function bodies & consts
+        // Pass 3: typecheck function bodies, impl methods & consts
         for item in &prog.items {
             match &item.kind {
                 ItemKind::Fn(f) => self.check_fn(f),
+                ItemKind::Impl(imp) => {
+                    let self_ty = self.resolve_type(&imp.target_ty);
+                    let prev_self = self.active_self_ty.replace(self_ty);
+                    self.push_generics(&imp.generics);
+                    for m in &imp.methods {
+                        self.check_fn(m);
+                    }
+                    self.pop_generics(&imp.generics);
+                    self.active_self_ty = prev_self;
+                }
                 ItemKind::Const(c) => {
                     let expected = self.resolve_type(&c.ty);
                     let got = self.check_expr(&c.value);
@@ -700,9 +1220,27 @@ impl TypeChecker {
         }
     }
 
+    fn resolve_shape_arg(&self, arg: &TypeArg) -> ShapeDim {
+        match arg {
+            TypeArg::ConstInt(n) if *n >= 0 => ShapeDim::Const(*n as usize),
+            TypeArg::Type(TypeExpr {
+                kind: TypeKind::Path { name, args },
+                ..
+            }) if args.is_empty() && self.active_const_params.contains(name) => {
+                ShapeDim::Param(DimParamName::new(name))
+            }
+            _ => ShapeDim::Dynamic,
+        }
+    }
+
     fn resolve_type(&mut self, ty: &TypeExpr) -> Ty {
         match &ty.kind {
             TypeKind::Unit { inner, unit } => {
+                if let UnitExpr::Atom(dname) = unit {
+                    if self.active_dim_params.contains(dname) {
+                        return Ty::DimFloat(dname.clone());
+                    }
+                }
                 let base = self.resolve_type(inner);
                 if !base.is_numeric() && !base.is_numeric_container() && base != Ty::Error {
                     self.diags.push(
@@ -738,6 +1276,7 @@ impl TypeChecker {
                 ret: Box::new(self.resolve_type(ret)),
             },
             TypeKind::Path { name, args } => match name.as_str() {
+                "Self" => self.active_self_ty.clone().unwrap_or(Ty::Error),
                 "int" => Ty::Int,
                 "float" => Ty::float_dimless(),
                 "complex" => Ty::complex_dimless(),
@@ -754,10 +1293,7 @@ impl TypeChecker {
                         .unwrap_or_else(Ty::float_dimless);
                     let len = args
                         .get(1)
-                        .map(|a| match a {
-                            TypeArg::ConstInt(n) if *n >= 0 => ShapeDim::Const(*n as usize),
-                            _ => ShapeDim::Dynamic,
-                        })
+                        .map(|a| self.resolve_shape_arg(a))
                         .unwrap_or(ShapeDim::Dynamic);
                     Ty::Vec(Box::new(elem), len)
                 }
@@ -771,17 +1307,11 @@ impl TypeChecker {
                         .unwrap_or_else(Ty::float_dimless);
                     let r = args
                         .get(1)
-                        .map(|a| match a {
-                            TypeArg::ConstInt(n) if *n >= 0 => ShapeDim::Const(*n as usize),
-                            _ => ShapeDim::Dynamic,
-                        })
+                        .map(|a| self.resolve_shape_arg(a))
                         .unwrap_or(ShapeDim::Dynamic);
                     let c = args
                         .get(2)
-                        .map(|a| match a {
-                            TypeArg::ConstInt(n) if *n >= 0 => ShapeDim::Const(*n as usize),
-                            _ => ShapeDim::Dynamic,
-                        })
+                        .map(|a| self.resolve_shape_arg(a))
                         .unwrap_or(ShapeDim::Dynamic);
                     Ty::Mat(Box::new(elem), r, c)
                 }
@@ -795,7 +1325,6 @@ impl TypeChecker {
                         .unwrap_or_else(Ty::float_dimless);
                     Ty::Vec(Box::new(elem), ShapeDim::Dynamic)
                 }
-                "OdeSolution" | "Figure" | "Axes" | "Rng" => Ty::Handle(name.clone()),
                 "Result" | "Option" => args
                     .first()
                     .and_then(|a| match a {
@@ -804,7 +1333,9 @@ impl TypeChecker {
                     })
                     .unwrap_or(Ty::Unit),
                 other => {
-                    if let Some((aliased, sym)) = self.type_aliases.get(other).cloned() {
+                    if args.is_empty() && self.active_type_params.iter().any(|p| p == other) {
+                        Ty::TypeParam(other.to_string())
+                    } else if let Some((aliased, sym)) = self.type_aliases.get(other).cloned() {
                         self.record_ref(sym, ty.span);
                         aliased
                     } else if let Some(info) = self.structs.get(other) {
@@ -814,6 +1345,8 @@ impl TypeChecker {
                     } else if let Some(&sym) = self.enums.get(other) {
                         self.record_ref(sym, ty.span);
                         Ty::Enum(other.to_string())
+                    } else if let Some(canonical) = self.visible_extern_types.get(other).cloned() {
+                        Ty::Handle(canonical)
                     } else {
                         self.diags.push(
                             Diagnostic::error(format!("unknown type `{other}`"))
@@ -829,6 +1362,7 @@ impl TypeChecker {
 
     fn check_fn(&mut self, f: &FnDecl) {
         self.push_scope();
+        self.push_generics(&f.generics);
         let ret_ty = f
             .ret_ty
             .as_ref()
@@ -896,6 +1430,7 @@ impl TypeChecker {
         self.current_fn_name = prev_fn;
         self.current_fn_sym = prev_fn_sym;
         self.saw_return = prev_saw;
+        self.pop_generics(&f.generics);
         self.pop_scope();
     }
 
@@ -1173,25 +1708,17 @@ impl TypeChecker {
                         ret: Box::new(f.ret),
                     };
                 }
-                if matches!(
-                    name.as_str(),
-                    "std"
-                        | "ode"
-                        | "plot"
-                        | "ad"
-                        | "linalg"
-                        | "consts"
-                        | "c"
-                        | "math"
-                        | "signal"
-                        | "stats"
-                        | "parallel"
-                        | "opt"
-                        | "units"
-                        | "data"
-                        | "print"
-                        | "println"
-                ) {
+                if let Some(ef) = self.extern_fns.get(name).cloned() {
+                    return Ty::Fn {
+                        params: ef.params.iter().map(|p| p.ty.clone()).collect(),
+                        ret: Box::new(ef.ret),
+                    };
+                }
+                if let Some(canonical) = self.visible_modules.get(name).cloned() {
+                    self.builtin_refs.push((expr.span, format!("mod:{canonical}")));
+                    return Ty::Handle(format!("mod:{canonical}"));
+                }
+                if matches!(name.as_str(), "std" | "ad" | "print" | "println") {
                     self.builtin_refs.push((expr.span, format!("mod:{name}")));
                     return Ty::Handle(format!("mod:{name}"));
                 }
@@ -1549,35 +2076,56 @@ impl TypeChecker {
                             .push((*name_span, format!("Complex.{name}")));
                         Ty::Float(*d)
                     }
-                    Ty::Handle(h) if h == "mod:consts" || h == "mod:c" => {
-                        self.builtin_refs
-                            .push((*name_span, format!("consts.{name}")));
-                        self.lookup_physical_constant(name)
-                    }
-                    Ty::Handle(h) if h == "OdeSolution" => match name.as_str() {
-                        "t" => {
-                            self.builtin_refs
-                                .push((*name_span, "OdeSolution.t".into()));
-                            Ty::Vec(Box::new(Ty::Float(Dimension::TIME)), ShapeDim::Dynamic)
-                        }
-                        "y" => {
-                            self.builtin_refs
-                                .push((*name_span, "OdeSolution.y".into()));
-                            Ty::Vec(
-                                Box::new(Ty::Vec(Box::new(Ty::float_dimless()), ShapeDim::Dynamic)),
-                                ShapeDim::Dynamic,
-                            )
-                        }
-                        _ => {
+                    Ty::Handle(h) if h.starts_with("mod:") => {
+                        let mod_name = h.strip_prefix("mod:").unwrap_or("");
+                        if let Some(minfo) = self.modules.get(mod_name).cloned() {
+                            if let Some(cinfo) = minfo.consts.get(name) {
+                                self.builtin_refs
+                                    .push((*name_span, format!("{mod_name}.{name}")));
+                                return cinfo.ty.clone();
+                            }
+                            if minfo.functions.contains_key(name) {
+                                self.builtin_refs
+                                    .push((*name_span, format!("{mod_name}.{name}")));
+                                let finfo = &minfo.functions[name];
+                                return Ty::Fn {
+                                    params: finfo.params.iter().map(|p| p.ty.clone()).collect(),
+                                    ret: Box::new(finfo.ret.clone()),
+                                };
+                            }
                             self.diags.push(
-                                Diagnostic::error(format!("unknown field `{name}` on `OdeSolution`"))
-                                    .with_code("E0207")
-                                    .with_label(*name_span, "expected `t` or `y`"),
+                                Diagnostic::error(format!(
+                                    "unknown member `{name}` in module `{}`",
+                                    minfo.full_path()
+                                ))
+                                .with_code("E0207")
+                                .with_label(*name_span, "not found in module"),
                             );
-                            Ty::Error
+                            return Ty::Error;
                         }
-                    },
-                    Ty::Handle(h) if h.starts_with("mod:") => Ty::Handle(format!("{h}.{name}")),
+                        Ty::Handle(format!("{h}.{name}"))
+                    }
+                    Ty::Handle(h) => {
+                        if let Some(et) = self.extern_types.get(h.as_str()).cloned() {
+                            if let Some(finfo) = et.fields.get(name) {
+                                self.builtin_refs
+                                    .push((*name_span, format!("{h}.{name}")));
+                                return finfo.ty.clone();
+                            }
+                            self.diags.push(
+                                Diagnostic::error(format!("unknown field `{name}` on `{h}`"))
+                                    .with_code("E0207")
+                                    .with_label(*name_span, "unknown field"),
+                            );
+                            return Ty::Error;
+                        }
+                        self.diags.push(
+                            Diagnostic::error(format!("no field `{name}` on type `{h}`"))
+                                .with_code("E0207")
+                                .with_label(*name_span, "unknown field"),
+                        );
+                        Ty::Error
+                    }
                     other => {
                         self.diags.push(
                             Diagnostic::error(format!("no field `{name}` on type `{other}`"))
@@ -2582,6 +3130,9 @@ impl TypeChecker {
                     };
                 }
             }
+                if let Some(ef) = self.extern_fns.get(fname).cloned() {
+                    return self.check_callable_call(fname, &ef, args, &arg_tys, span);
+                }
             }
         }
 
@@ -2601,180 +3152,65 @@ impl TypeChecker {
                     let mod_fn = format!("{mod_name}.{name}");
                     self.builtin_refs.push((callee.span, mod_fn.clone()));
                     self.builtin_refs.push((*name_span, mod_fn.clone()));
-                    return match mod_fn.as_str() {
-                        "ad.deriv" => {
-                            if arg_tys.len() != 2 {
-                                self.arity_error("ad.deriv", 2, arg_tys.len(), span);
-                                return Ty::Error;
-                            }
-                            if let (Ty::Fn { params, ret }, x_ty) = (&arg_tys[0], &arg_tys[1]) {
-                                if let Some(p0) = params.first() {
-                                    self.expect_compatible(p0, x_ty, args[1].value.span);
+                    // Core compiler-intrinsic AD module (`ad.deriv`, `ad.grad`)
+                    if mod_name == "ad" {
+                        return match name.as_str() {
+                            "deriv" => {
+                                if arg_tys.len() != 2 {
+                                    self.arity_error("ad.deriv", 2, arg_tys.len(), span);
+                                    return Ty::Error;
                                 }
-                                let dy = ret.elem_dim().unwrap_or(Dimension::DIMENSIONLESS);
-                                let dx = params
-                                    .first()
-                                    .and_then(|t| t.elem_dim())
-                                    .or_else(|| x_ty.elem_dim())
-                                    .unwrap_or(Dimension::DIMENSIONLESS);
-                                return Ty::Float(dy.div(dx));
+                                if let (Ty::Fn { params, ret }, x_ty) = (&arg_tys[0], &arg_tys[1]) {
+                                    if let Some(p0) = params.first() {
+                                        self.expect_compatible(p0, x_ty, args[1].value.span);
+                                    }
+                                    let dy = ret.elem_dim().unwrap_or(Dimension::DIMENSIONLESS);
+                                    let dx = params
+                                        .first()
+                                        .and_then(|t| t.elem_dim())
+                                        .or_else(|| x_ty.elem_dim())
+                                        .unwrap_or(Dimension::DIMENSIONLESS);
+                                    return Ty::Float(dy.div(dx));
+                                }
+                                if arg_tys[0] != Ty::Error {
+                                    self.diags.push(
+                                        Diagnostic::error(format!(
+                                            "`ad.deriv` first argument must be a function, found `{}`",
+                                            arg_tys[0]
+                                        ))
+                                        .with_code("E0204")
+                                        .with_label(args[0].value.span, "expected function"),
+                                    );
+                                    return Ty::Error;
+                                }
+                                Ty::float_dimless()
                             }
-                            if arg_tys[0] != Ty::Error {
+                            "grad" => arg_tys.get(1).cloned().unwrap_or(Ty::Vec(
+                                Box::new(Ty::float_dimless()),
+                                ShapeDim::Dynamic,
+                            )),
+                            _ => {
                                 self.diags.push(
-                                    Diagnostic::error(format!(
-                                        "`ad.deriv` first argument must be a function, found `{}`",
-                                        arg_tys[0]
-                                    ))
-                                    .with_code("E0204")
-                                    .with_label(args[0].value.span, "expected function"),
+                                    Diagnostic::error(format!("unknown function `{mod_fn}`"))
+                                        .with_code("E0207")
+                                        .with_label(*name_span, "not found in module"),
                                 );
-                                return Ty::Error;
+                                Ty::Error
                             }
-                            Ty::float_dimless()
+                        };
+                    }
+                    // Package-defined module functions (loaded dynamically from `.sci` files)
+                    if let Some(minfo) = self.modules.get(mod_name).cloned() {
+                        if let Some(callable) = minfo.functions.get(name) {
+                            return self.check_callable_call(&mod_fn, callable, args, &arg_tys, span);
                         }
-                        "ad.grad" => arg_tys.get(1).cloned().unwrap_or(Ty::Vec(
-                            Box::new(Ty::float_dimless()),
-                            ShapeDim::Dynamic,
-                        )),
-                        "ode.solve" => {
-                            if args.len() < 3 || args.len() > 4 {
-                                self.arity_error("ode.solve", 3, args.len(), span);
-                                return Ty::Error;
-                            }
-                            let rhs_pair = args
-                                .iter()
-                                .zip(arg_tys.iter())
-                                .find(|(a, _)| a.name.as_deref() == Some("rhs"))
-                                .or_else(|| args.first().zip(arg_tys.first()));
-                            let y0_pair = args
-                                .iter()
-                                .zip(arg_tys.iter())
-                                .find(|(a, _)| a.name.as_deref() == Some("y0"))
-                                .or_else(|| args.get(1).zip(arg_tys.get(1)));
-                            let tspan_pair = args
-                                .iter()
-                                .zip(arg_tys.iter())
-                                .find(|(a, _)| a.name.as_deref() == Some("t_span"))
-                                .or_else(|| args.get(2).zip(arg_tys.get(2)));
-
-                            let mut state_dim = ShapeDim::Dynamic;
-                            if let Some((y0_arg, y0_ty)) = y0_pair {
-                                match y0_ty {
-                                    Ty::Vec(elem, n)
-                                        if matches!(elem.as_ref(), Ty::Float(d) if d.is_dimensionless()) =>
-                                    {
-                                        state_dim = *n;
-                                    }
-                                    Ty::Error => {}
-                                    other => {
-                                        self.diags.push(
-                                            Diagnostic::error(format!(
-                                                "`ode.solve` `y0` must be `Vec<float, N>`, found `{other}`"
-                                            ))
-                                            .with_code("E0204")
-                                            .with_label(y0_arg.value.span, "expected `Vec<float, N>`"),
-                                        );
-                                    }
-                                }
-                            }
-                            if let Some((rhs_arg, rhs_ty)) = rhs_pair {
-                                match rhs_ty {
-                                    Ty::Fn { params, ret } => {
-                                        if params.len() != 2 {
-                                            self.diags.push(
-                                                Diagnostic::error(format!(
-                                                    "`ode.solve` `rhs` must take 2 parameters `(t: float[s], y: Vec<float, N>)`, found {}",
-                                                    params.len()
-                                                ))
-                                                .with_code("E0204")
-                                                .with_label(rhs_arg.value.span, "expected `fn(float[s], Vec<float, N>) -> Vec<float, N>`"),
-                                            );
-                                        } else {
-                                            let expected_t = Ty::Float(Dimension::TIME);
-                                            let expected_y = Ty::Vec(Box::new(Ty::float_dimless()), state_dim);
-                                            self.expect_compatible(&expected_t, &params[0], rhs_arg.value.span);
-                                            self.expect_compatible(&expected_y, &params[1], rhs_arg.value.span);
-                                            self.expect_compatible(&expected_y, ret, rhs_arg.value.span);
-                                        }
-                                    }
-                                    Ty::Error => {}
-                                    other => {
-                                        self.diags.push(
-                                            Diagnostic::error(format!(
-                                                "`ode.solve` first argument must be a function, found `{other}`"
-                                            ))
-                                            .with_code("E0204")
-                                            .with_label(rhs_arg.value.span, "expected RHS function"),
-                                        );
-                                    }
-                                }
-                            }
-                            if let Some((ts_arg, ts_ty)) = tspan_pair {
-                                let expected_span = Ty::Tuple(vec![
-                                    Ty::Float(Dimension::TIME),
-                                    Ty::Float(Dimension::TIME),
-                                ]);
-                                self.expect_compatible(&expected_span, ts_ty, ts_arg.value.span);
-                            }
-                            Ty::Handle("OdeSolution".into())
-                        }
-                        "plot.figure" => {
-                            if args.len() > 3 {
-                                self.arity_error("plot.figure", 3, args.len(), span);
-                                return Ty::Error;
-                            }
-                            for (i, (arg, ty)) in args.iter().zip(arg_tys.iter()).enumerate() {
-                                match arg.name.as_deref() {
-                                    Some("title") => {
-                                        self.expect_compatible(&Ty::Str, ty, arg.value.span);
-                                    }
-                                    Some("width") | Some("height") => {
-                                        self.expect_compatible(&Ty::Int, ty, arg.value.span);
-                                    }
-                                    Some(other) => {
-                                        self.diags.push(
-                                            Diagnostic::error(format!(
-                                                "unknown named argument `{other}` in call to `plot.figure`"
-                                            ))
-                                            .with_code("E0209")
-                                            .with_label(
-                                                arg.value.span,
-                                                "expected `title`, `width`, or `height`",
-                                            ),
-                                        );
-                                    }
-                                    None => {
-                                        let expected = if i == 0 { &Ty::Str } else { &Ty::Int };
-                                        self.expect_compatible(expected, ty, arg.value.span);
-                                    }
-                                }
-                            }
-                            Ty::Handle("Figure".into())
-                        }
-                        "signal.fft_mag" => {
-                            Ty::Vec(Box::new(Ty::float_dimless()), ShapeDim::Dynamic)
-                        }
-                        "stats.mean" | "stats.std" => arg_tys
-                            .first()
-                            .and_then(|t| t.elem_dim())
-                            .map(Ty::Float)
-                            .unwrap_or_else(Ty::float_dimless),
-                        "parallel.map" => {
-                            if let Some(Ty::Fn { ret, .. }) = arg_tys.get(1) {
-                                Ty::Vec(ret.clone(), ShapeDim::Dynamic)
-                            } else {
-                                Ty::Vec(Box::new(Ty::float_dimless()), ShapeDim::Dynamic)
-                            }
-                        }
-                        _ => {
-                            self.diags.push(
-                                Diagnostic::error(format!("unknown function `{mod_fn}`"))
-                                    .with_code("E0207")
-                                    .with_label(*name_span, "not found in module"),
-                            );
-                            Ty::Error
-                        }
-                    };
+                    }
+                    self.diags.push(
+                        Diagnostic::error(format!("unknown function `{mod_fn}`"))
+                            .with_code("E0207")
+                            .with_label(*name_span, "not found in module"),
+                    );
+                    return Ty::Error;
                 }
             }
             // If struct has a callable field, invoke it
@@ -2793,6 +3229,24 @@ impl TypeChecker {
                         }
                         return (**ret).clone();
                     }
+                }
+            }
+            // Check package-defined or user-defined `impl` methods on any named type
+            let recv_type_name: Option<&str> = match &receiver {
+                Ty::Handle(h) if !h.starts_with("mod:") => Some(h.as_str()),
+                Ty::Struct(s) | Ty::Enum(s) => Some(s.as_str()),
+                _ => None,
+            };
+            if let Some(tname) = recv_type_name {
+                if let Some(callable) = self
+                    .methods
+                    .get(tname)
+                    .and_then(|ms| ms.get(name))
+                    .cloned()
+                {
+                    let qualified = format!("{tname}.{name}");
+                    self.builtin_refs.push((*name_span, qualified.clone()));
+                    return self.check_callable_call(&qualified, &callable, args, &arg_tys, span);
                 }
             }
             return match (&receiver, name.as_str()) {
@@ -2814,64 +3268,6 @@ impl TypeChecker {
                         return Ty::Error;
                     }
                     Ty::Tuple(vec![Ty::Int, Ty::Int])
-                }
-                (Ty::Handle(h), "axes") if h == "Figure" => {
-                    self.builtin_refs.push((*name_span, "Figure.axes".into()));
-                    Ty::Handle("Axes".into())
-                }
-                (Ty::Handle(h), "show") if h == "Figure" || h == "Axes" => {
-                    self.builtin_refs.push((*name_span, format!("{h}.show")));
-                    if args.len() > 1 {
-                        self.arity_error("show", 1, args.len(), span);
-                        return Ty::Error;
-                    }
-                    if let Some((arg, ty)) = args.first().zip(arg_tys.first()) {
-                        if let Some(aname) = arg.name.as_deref() {
-                            if aname != "block" {
-                                self.diags.push(
-                                    Diagnostic::error(format!(
-                                        "unknown named argument `{aname}` in call to `show`"
-                                    ))
-                                    .with_code("E0209")
-                                    .with_label(arg.value.span, "expected `block`"),
-                                );
-                                return Ty::Error;
-                            }
-                        }
-                        self.expect_compatible(&Ty::Bool, ty, arg.value.span);
-                    }
-                    Ty::Unit
-                }
-                (Ty::Handle(h), "size") if h == "Figure" || h == "Axes" => {
-                    self.builtin_refs.push((*name_span, format!("{h}.size")));
-                    if args.len() != 2 {
-                        self.arity_error("size", 2, args.len(), span);
-                        return Ty::Error;
-                    }
-                    for (arg, ty) in args.iter().zip(arg_tys.iter()) {
-                        if let Some(aname) = arg.name.as_deref() {
-                            if aname != "width" && aname != "height" {
-                                self.diags.push(
-                                    Diagnostic::error(format!(
-                                        "unknown named argument `{aname}` in call to `size`"
-                                    ))
-                                    .with_code("E0209")
-                                    .with_label(arg.value.span, "expected `width` or `height`"),
-                                );
-                                continue;
-                            }
-                        }
-                        self.expect_compatible(&Ty::Int, ty, arg.value.span);
-                    }
-                    Ty::Unit
-                }
-                (
-                    Ty::Handle(h),
-                    "line" | "scatter" | "xlabel" | "ylabel" | "title" | "save" | "legend"
-                    | "heatmap",
-                ) if h == "Figure" || h == "Axes" => {
-                    self.builtin_refs.push((*name_span, format!("{h}.{name}")));
-                    Ty::Unit
                 }
                 (other, _) => {
                     self.diags.push(
@@ -2908,16 +3304,221 @@ impl TypeChecker {
         Ty::Error
     }
 
-    fn lookup_physical_constant(&self, name: &str) -> Ty {
-        match name {
-            "G" => Ty::Float(Dimension::from_ints([3, -1, -2, 0, 0, 0, 0, 0])),
-            "C" => Ty::Float(Dimension::from_ints([1, 0, -1, 0, 0, 0, 0, 0])),
-            "G_0" => Ty::Float(Dimension::from_ints([1, 0, -2, 0, 0, 0, 0, 0])),
-            "H" | "HBAR" => Ty::Float(Dimension::from_ints([2, 1, -1, 0, 0, 0, 0, 0])),
-            "K_B" => Ty::Float(Dimension::from_ints([2, 1, -2, 0, -1, 0, 0, 0])),
-            "R_GAS" => Ty::Float(Dimension::from_ints([2, 1, -2, 0, -1, -1, 0, 0])),
-            "E_CHARGE" => Ty::Float(Dimension::from_ints([0, 0, 1, 1, 0, 0, 0, 0])),
-            _ => Ty::float_dimless(),
+    fn check_callable_call(
+        &mut self,
+        call_name: &str,
+        callable: &CallableInfo,
+        args: &[CallArg],
+        arg_tys: &[Ty],
+        span: Span,
+    ) -> Ty {
+        let min_args = callable.required_params;
+        let max_args = callable.params.len();
+        if args.len() < min_args || args.len() > max_args {
+            if min_args == max_args {
+                self.arity_error(call_name, min_args, args.len(), span);
+            } else if args.len() < min_args {
+                self.diags.push(
+                    Diagnostic::error(format!(
+                        "`{call_name}` expects {min_args} argument(s) (up to {max_args}), found {}",
+                        args.len()
+                    ))
+                    .with_code("E0209")
+                    .with_label(span, "too few arguments"),
+                );
+            } else {
+                self.diags.push(
+                    Diagnostic::error(format!(
+                        "`{call_name}` expects at most {max_args} argument(s), found {}",
+                        args.len()
+                    ))
+                    .with_code("E0209")
+                    .with_label(span, "too many arguments"),
+                );
+            }
+            return callable.ret.clone();
+        }
+
+        // Map each argument (positional or named) to its parameter slot.
+        let mut matched: Vec<(usize, usize)> = Vec::new();
+        for (arg_idx, arg) in args.iter().enumerate() {
+            let param_idx = if let Some(aname) = arg.name.as_deref() {
+                match callable.params.iter().position(|p| p.name == aname) {
+                    Some(pi) => pi,
+                    None => {
+                        let valid: Vec<&str> =
+                            callable.params.iter().map(|p| p.name.as_str()).collect();
+                        self.diags.push(
+                            Diagnostic::error(format!(
+                                "unknown named argument `{aname}` in call to `{call_name}`"
+                            ))
+                            .with_code("E0209")
+                            .with_label(
+                                arg.value.span,
+                                if valid.is_empty() {
+                                    "takes no arguments".to_string()
+                                } else {
+                                    format!("expected one of: {}", valid.join(", "))
+                                },
+                            ),
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                arg_idx
+            };
+            matched.push((param_idx, arg_idx));
+        }
+
+        // Unify generic const-int, dimension, and type parameters from arguments.
+        let mut const_env: IndexMap<String, ShapeDim> = IndexMap::new();
+        let mut dim_env: IndexMap<String, Dimension> = IndexMap::new();
+        let mut ty_env: IndexMap<String, Ty> = IndexMap::new();
+        if !callable.generics.is_empty() {
+            for &(param_idx, arg_idx) in &matched {
+                if let Some(pinfo) = callable.params.get(param_idx) {
+                    Self::unify_ty(
+                        &pinfo.ty,
+                        &arg_tys[arg_idx],
+                        &mut const_env,
+                        &mut dim_env,
+                        &mut ty_env,
+                    );
+                }
+            }
+        }
+
+        // Check argument compatibility against substituted parameter types.
+        for &(param_idx, arg_idx) in &matched {
+            if let Some(pinfo) = callable.params.get(param_idx) {
+                let expected = if callable.generics.is_empty() {
+                    pinfo.ty.clone()
+                } else {
+                    Self::subst_ty(&pinfo.ty, &const_env, &dim_env, &ty_env)
+                };
+                self.expect_compatible(&expected, &arg_tys[arg_idx], args[arg_idx].value.span);
+            }
+        }
+
+        if callable.generics.is_empty() {
+            callable.ret.clone()
+        } else {
+            Self::subst_ty(&callable.ret, &const_env, &dim_env, &ty_env)
+        }
+    }
+
+    fn unify_shape(
+        param: ShapeDim,
+        arg: ShapeDim,
+        const_env: &mut IndexMap<String, ShapeDim>,
+    ) {
+        if let ShapeDim::Param(p) = param {
+            let key = p.as_str().to_string();
+            match (const_env.get(&key).copied(), arg) {
+                (None, a) => {
+                    const_env.insert(key, a);
+                }
+                (Some(ShapeDim::Dynamic), ShapeDim::Const(n)) => {
+                    const_env.insert(key, ShapeDim::Const(n));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn unify_ty(
+        param: &Ty,
+        arg: &Ty,
+        const_env: &mut IndexMap<String, ShapeDim>,
+        dim_env: &mut IndexMap<String, Dimension>,
+        ty_env: &mut IndexMap<String, Ty>,
+    ) {
+        if *arg == Ty::Error {
+            return;
+        }
+        match (param, arg) {
+            (Ty::TypeParam(name), concrete) => {
+                ty_env.entry(name.clone()).or_insert_with(|| concrete.clone());
+            }
+            (Ty::DimFloat(name), Ty::Float(d)) => {
+                dim_env.entry(name.clone()).or_insert(*d);
+            }
+            (Ty::Vec(pe, pn), Ty::Vec(ae, an)) => {
+                Self::unify_shape(*pn, *an, const_env);
+                Self::unify_ty(pe, ae, const_env, dim_env, ty_env);
+            }
+            (Ty::Mat(pe, pr, pc), Ty::Mat(ae, ar, ac)) => {
+                Self::unify_shape(*pr, *ar, const_env);
+                Self::unify_shape(*pc, *ac, const_env);
+                Self::unify_ty(pe, ae, const_env, dim_env, ty_env);
+            }
+            (Ty::Tuple(ps), Ty::Tuple(as_)) if ps.len() == as_.len() => {
+                for (p, a) in ps.iter().zip(as_.iter()) {
+                    Self::unify_ty(p, a, const_env, dim_env, ty_env);
+                }
+            }
+            (
+                Ty::Fn {
+                    params: pp,
+                    ret: pr,
+                },
+                Ty::Fn {
+                    params: ap,
+                    ret: ar,
+                },
+            ) if pp.len() == ap.len() => {
+                for (p, a) in pp.iter().zip(ap.iter()) {
+                    Self::unify_ty(p, a, const_env, dim_env, ty_env);
+                }
+                Self::unify_ty(pr, ar, const_env, dim_env, ty_env);
+            }
+            _ => {}
+        }
+    }
+
+    fn subst_shape(s: ShapeDim, const_env: &IndexMap<String, ShapeDim>) -> ShapeDim {
+        match s {
+            ShapeDim::Param(p) => const_env.get(p.as_str()).copied().unwrap_or(s),
+            other => other,
+        }
+    }
+
+    fn subst_ty(
+        ty: &Ty,
+        const_env: &IndexMap<String, ShapeDim>,
+        dim_env: &IndexMap<String, Dimension>,
+        ty_env: &IndexMap<String, Ty>,
+    ) -> Ty {
+        match ty {
+            Ty::TypeParam(name) => ty_env.get(name).cloned().unwrap_or_else(|| ty.clone()),
+            Ty::DimFloat(name) => dim_env
+                .get(name)
+                .copied()
+                .map(Ty::Float)
+                .unwrap_or_else(Ty::float_dimless),
+            Ty::Vec(e, n) => Ty::Vec(
+                Box::new(Self::subst_ty(e, const_env, dim_env, ty_env)),
+                Self::subst_shape(*n, const_env),
+            ),
+            Ty::Mat(e, r, c) => Ty::Mat(
+                Box::new(Self::subst_ty(e, const_env, dim_env, ty_env)),
+                Self::subst_shape(*r, const_env),
+                Self::subst_shape(*c, const_env),
+            ),
+            Ty::Tuple(ts) => Ty::Tuple(
+                ts.iter()
+                    .map(|t| Self::subst_ty(t, const_env, dim_env, ty_env))
+                    .collect(),
+            ),
+            Ty::Fn { params, ret } => Ty::Fn {
+                params: params
+                    .iter()
+                    .map(|t| Self::subst_ty(t, const_env, dim_env, ty_env))
+                    .collect(),
+                ret: Box::new(Self::subst_ty(ret, const_env, dim_env, ty_env)),
+            },
+            other => other.clone(),
         }
     }
 
@@ -2926,6 +3527,8 @@ impl TypeChecker {
             return;
         }
         match (expected, got) {
+            (Ty::TypeParam(_), _) | (_, Ty::TypeParam(_)) => {}
+            (Ty::DimFloat(_), Ty::Float(_)) | (Ty::Float(_), Ty::DimFloat(_)) => {}
             (Ty::Float(d1), Ty::Float(d2)) if d1 != d2 => {
                 self.diags.push(
                     Diagnostic::error(format!(
@@ -2946,6 +3549,36 @@ impl TypeChecker {
                     self.shape_mismatch_error(expected, got, span);
                 }
                 self.expect_compatible(e1, e2, span);
+            }
+            (Ty::Tuple(ts1), Ty::Tuple(ts2)) if ts1.len() == ts2.len() => {
+                for (a, b) in ts1.iter().zip(ts2.iter()) {
+                    if a != b {
+                        // Emit full tuple mismatch so diagnostics show `(float[s], float[s])`
+                        self.diags.push(
+                            Diagnostic::error(format!(
+                                "type mismatch: expected `{expected}`, found `{got}`"
+                            ))
+                            .with_code("E0204")
+                            .with_label(span, format!("expected `{expected}`, found `{got}`")),
+                        );
+                        return;
+                    }
+                }
+            }
+            (
+                Ty::Fn {
+                    params: p1,
+                    ret: r1,
+                },
+                Ty::Fn {
+                    params: p2,
+                    ret: r2,
+                },
+            ) if p1.len() == p2.len() => {
+                for (a, b) in p1.iter().zip(p2.iter()) {
+                    self.expect_compatible(a, b, span);
+                }
+                self.expect_compatible(r1, r2, span);
             }
             (Ty::Complex(d1), Ty::Float(d2)) if d1 == d2 => {}
             (a, b) if a == b => {}
@@ -3190,11 +3823,29 @@ fn main() {
     print("${ts.len()} ${x_end}")
 }
 "#;
+        let (ode_prog, ode_pdiags) = parse(
+            FileId(1),
+            include_str!("../../../stdlib/ode/ode.sci"),
+        );
+        assert!(!ode_pdiags.has_errors(), "{:?}", ode_pdiags);
+        let ode_pkg = PackageSource {
+            path: vec!["std".into(), "ode".into()],
+            name: "ode".into(),
+            doc: None,
+            program: ode_prog,
+        };
         let (prog, pdiags) = parse(FileId(0), src);
         assert!(!pdiags.has_errors(), "{:?}", pdiags);
-        let (checked, tdiags) = check(&prog);
+        let (checked, tdiags) = check_with_packages(&prog, &[ode_pkg]);
         assert!(!tdiags.has_errors(), "{:?}", tdiags);
         let sol = checked.symbols.iter().find(|s| s.name == "sol").unwrap();
         assert_eq!(sol.ty.to_string(), "OdeSolution");
+
+        // Verify type checker has ZERO hardcoded knowledge of std packages when none are loaded
+        let (_, bare_diags) = check(&prog);
+        assert!(
+            bare_diags.has_errors(),
+            "type checker should not know about `ode` or `OdeSolution` without packages"
+        );
     }
 }

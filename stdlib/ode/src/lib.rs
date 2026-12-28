@@ -133,6 +133,70 @@ where
     }
 }
 
+// ============================================================================
+// C ABI Exports & JIT Symbol Table (`stdlib/ode/ode.sci`)
+// ============================================================================
+
+use sciscript_rt::SciVec;
+
+/// Callback signature matching any compiled SciScript `fn(float[s], Vec<float, N>) -> Vec<float, N>`.
+pub type OdeRhsFn = extern "C" fn(t: f64, y: *mut SciVec) -> *mut SciVec;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_ode_solve_rk45(
+    rhs: OdeRhsFn,
+    y0_ptr: *mut SciVec,
+    t0: f64,
+    t1: f64,
+    rtol: f64,
+    atol: f64,
+) -> *mut OdeSolution {
+    let y0 = unsafe { (*y0_ptr).as_slice() };
+    let sol = solve_rk45(
+        |t_eval, state| {
+            let y_box = SciVec::from_vec(state.to_vec());
+            let dy_box = rhs(t_eval, y_box);
+            let res = if dy_box.is_null() {
+                vec![0.0; state.len()]
+            } else {
+                unsafe { (*dy_box).as_slice().to_vec() }
+            };
+            unsafe {
+                drop(Box::from_raw(y_box));
+            }
+            res
+        },
+        y0,
+        t0,
+        t1,
+        rtol,
+        atol,
+    );
+    Box::into_raw(Box::new(sol))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_ode_sol_t(sol: *mut OdeSolution) -> *mut SciVec {
+    let s = unsafe { &*sol };
+    SciVec::from_vec(s.t.clone())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_ode_sol_col(sol: *mut OdeSolution, col: i64) -> *mut SciVec {
+    let s = unsafe { &*sol };
+    let idx = col.max(0) as usize;
+    assert!(idx < s.n_vars, "ODE state column {idx} out of bounds");
+    SciVec::from_vec(s.cols[idx].clone())
+}
+
+pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
+    vec![
+        ("sci_ode_solve_rk45", sci_ode_solve_rk45 as *const u8),
+        ("sci_ode_sol_t", sci_ode_sol_t as *const u8),
+        ("sci_ode_sol_col", sci_ode_sol_col as *const u8),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

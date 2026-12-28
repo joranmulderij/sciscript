@@ -7,6 +7,23 @@ pub struct Program {
     pub items: Vec<Item>,
 }
 
+/// A parsed SciScript package/module source (e.g. `std.plot` or a user package).
+///
+/// Packages are defined in regular SciScript `.sci` files (using `extern type` and
+/// `extern "C" fn` to bind to native C ABI symbols) so the type checker and MIR
+/// lowerer never need hardcoded knowledge of standard-library or third-party packages.
+#[derive(Clone, Debug)]
+pub struct PackageSource {
+    /// Full module path segments, e.g. `["std", "plot"]` or `["mypkg"]`.
+    pub path: Vec<String>,
+    /// Short module name exposed when imported (typically the last segment, e.g. `"plot"`).
+    pub name: String,
+    /// Optional module-level documentation comment.
+    pub doc: Option<String>,
+    /// Parsed AST of the package `.sci` file.
+    pub program: Program,
+}
+
 #[derive(Clone, Debug)]
 pub struct Attribute {
     pub name: String,
@@ -27,6 +44,8 @@ pub struct Item {
 pub enum ItemKind {
     Use(UseDecl),
     Fn(FnDecl),
+    ExternFn(ExternFnDecl),
+    ExternType(ExternTypeDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
     Trait(TraitDecl),
@@ -35,6 +54,24 @@ pub enum ItemKind {
     UnitDecl(UnitDecl),
     DimDecl(DimDecl),
     Const(ConstDecl),
+}
+
+#[derive(Clone, Debug)]
+pub struct ExternFnDecl {
+    pub abi: String,
+    pub symbol: String,
+    pub name: String,
+    pub name_span: Span,
+    pub generics: Vec<GenericParam>,
+    pub params: Vec<Param>,
+    pub ret_ty: Option<TypeExpr>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExternTypeDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub fields: Vec<StructField>,
 }
 
 #[derive(Clone, Debug)]
@@ -71,6 +108,9 @@ pub struct Param {
 
 #[derive(Clone, Debug)]
 pub struct FnDecl {
+    pub doc: Option<String>,
+    pub attrs: Vec<Attribute>,
+    pub is_pub: bool,
     pub name: String,
     pub name_span: Span,
     pub generics: Vec<GenericParam>,
@@ -82,6 +122,7 @@ pub struct FnDecl {
 #[derive(Clone, Debug)]
 pub struct StructField {
     pub doc: Option<String>,
+    pub attrs: Vec<Attribute>,
     pub is_pub: bool,
     pub name: String,
     pub name_span: Span,

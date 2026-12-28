@@ -2,21 +2,14 @@
 //!
 //! Provides only the minimal low-level runtime primitives needed by generated machine code:
 //! - Copy-on-Write dense vectors (`SciVec`) and column-major matrices (`SciMat`)
-//! - Printing and `assert`
+//! - Runtime strings (`SciStr`) and tuples (`SciTuple`)
+//! - Printing, `assert`, and generic program-exit hooks (`register_exit_hook`)
 //! - Scalar math intrinsics and elementwise vector operations
 //!
-//! Higher-level domain libraries live in their own pure-Rust crates:
-//! - `sciscript-linalg` (linear algebra & LU solve)
-//! - `sciscript-ode` (adaptive RK45 ODE integration)
-//! - `sciscript-signal` (FFT, statistics, PCG RNG)
-//! - `sciscript-plot` (SVG / HTML plotting)
-
-mod stdlib_bridge;
-
-pub use stdlib_bridge::*;
+//! All standard-library packages live under `stdlib/` and depend on `sciscript-rt`.
 
 use std::slice;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 // ============================================================================
 // Core Vector & Matrix Runtime Types (Copy-on-Write)
@@ -43,8 +36,8 @@ impl SciVec {
 
 #[repr(C)]
 pub struct SciMat {
-    pub(crate) rows: usize,
-    pub(crate) cols: usize,
+    pub rows: usize,
+    pub cols: usize,
     /// Column-major storage: element (r, c) is at `c * rows + r`.
     data: Arc<Vec<f64>>,
 }
@@ -180,6 +173,58 @@ pub extern "C" fn sci_print_sci_str(ptr: *mut SciStr) {
         let s = unsafe { (&*ptr).as_str() };
         print!("{s}");
     }
+}
+
+// ============================================================================
+// Runtime Tuple Type (`SciTuple`)
+// ============================================================================
+
+#[repr(C)]
+pub struct SciTuple {
+    slots: Vec<u64>,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_tuple_new(len: i64) -> *mut SciTuple {
+    Box::into_raw(Box::new(SciTuple {
+        slots: vec![0u64; len.max(0) as usize],
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_tuple_set_i64(t: *mut SciTuple, idx: i64, val: i64) {
+    let tup = unsafe { &mut *t };
+    tup.slots[idx as usize] = val as u64;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_tuple_get_i64(t: *mut SciTuple, idx: i64) -> i64 {
+    let tup = unsafe { &*t };
+    tup.slots[idx as usize] as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_tuple_set_f64(t: *mut SciTuple, idx: i64, val: f64) {
+    let tup = unsafe { &mut *t };
+    tup.slots[idx as usize] = val.to_bits();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_tuple_get_f64(t: *mut SciTuple, idx: i64) -> f64 {
+    let tup = unsafe { &*t };
+    f64::from_bits(tup.slots[idx as usize])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_tuple_set_ptr(t: *mut SciTuple, idx: i64, val: *mut u8) {
+    let tup = unsafe { &mut *t };
+    tup.slots[idx as usize] = val as usize as u64;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_tuple_get_ptr(t: *mut SciTuple, idx: i64) -> *mut u8 {
+    let tup = unsafe { &*t };
+    tup.slots[idx as usize] as usize as *mut u8
 }
 
 #[unsafe(no_mangle)]
@@ -451,9 +496,35 @@ pub extern "C" fn sci_mat_scale(m: *mut SciMat, s: f64) -> *mut SciMat {
     SciMat::from_col_major(mat.rows, mat.cols, out)
 }
 
-/// Complete list of runtime & stdlib-bridge symbols registered in Cranelift JIT.
+// ============================================================================
+// Program Exit Hooks (used by packages like `stdlib/plot` to wait on windows)
+// ============================================================================
+
+static EXIT_HOOKS: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
+
+/// Register a callback invoked once `main()` finishes (both JIT and AOT).
+pub fn register_exit_hook(hook: fn()) {
+    let mut hooks = EXIT_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    if !hooks.iter().any(|&h| std::ptr::fn_addr_eq(h, hook)) {
+        hooks.push(hook);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_rt_run_exit_hooks() {
+    let hooks = {
+        let guard = EXIT_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clone()
+    };
+    for hook in hooks {
+        hook();
+    }
+}
+
+/// Core runtime symbols registered in Cranelift JIT (stdlib packages add their own via `sciscript-stdlib`).
 pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
-    let mut syms = vec![
+    vec![
+        ("sci_rt_run_exit_hooks", sci_rt_run_exit_hooks as *const u8),
         ("sci_str_new", sci_str_new as *const u8),
         ("sci_str_concat", sci_str_concat as *const u8),
         ("sci_str_eq", sci_str_eq as *const u8),
@@ -464,6 +535,13 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_str_from_bool", sci_str_from_bool as *const u8),
         ("sci_str_from_vec", sci_str_from_vec as *const u8),
         ("sci_print_sci_str", sci_print_sci_str as *const u8),
+        ("sci_tuple_new", sci_tuple_new as *const u8),
+        ("sci_tuple_set_i64", sci_tuple_set_i64 as *const u8),
+        ("sci_tuple_get_i64", sci_tuple_get_i64 as *const u8),
+        ("sci_tuple_set_f64", sci_tuple_set_f64 as *const u8),
+        ("sci_tuple_get_f64", sci_tuple_get_f64 as *const u8),
+        ("sci_tuple_set_ptr", sci_tuple_set_ptr as *const u8),
+        ("sci_tuple_get_ptr", sci_tuple_get_ptr as *const u8),
         ("sci_print_str", sci_print_str as *const u8),
         ("sci_print_i64", sci_print_i64 as *const u8),
         ("sci_print_f64", sci_print_f64 as *const u8),
@@ -512,7 +590,5 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_mat_get", sci_mat_get as *const u8),
         ("sci_mat_set", sci_mat_set as *const u8),
         ("sci_mat_scale", sci_mat_scale as *const u8),
-    ];
-    syms.extend(stdlib_bridge::stdlib_jit_symbols());
-    syms
+    ]
 }

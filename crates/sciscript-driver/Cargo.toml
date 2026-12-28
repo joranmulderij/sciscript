@@ -11,3 +11,4 @@ sciscript-parser.workspace = true
 sciscript-ty.workspace = true
 sciscript-mir.workspace = true
 sciscript-codegen.workspace = true
+sciscript-stdlib.workspace = true

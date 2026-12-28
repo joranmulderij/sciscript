@@ -113,6 +113,70 @@ pub fn solve_lu(n: usize, a_col_major: &[f64], b: &[f64]) -> Result<Vec<f64>, St
     Ok(x)
 }
 
+// ============================================================================
+// C ABI Exports & JIT Symbol Table (`stdlib/linalg/linalg.sci`)
+// ============================================================================
+
+use sciscript_rt::{SciMat, SciVec};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_vec_dot(a: *mut SciVec, b: *mut SciVec) -> f64 {
+    let (sa, sb) = unsafe { ((*a).as_slice(), (*b).as_slice()) };
+    dot(sa, sb)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_vec_norm(a: *mut SciVec) -> f64 {
+    norm(unsafe { (*a).as_slice() })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_mat_transpose(m: *mut SciMat) -> *mut SciMat {
+    let mat = unsafe { &*m };
+    let out = transpose(mat.rows, mat.cols, mat.as_slice());
+    SciMat::from_col_major(mat.cols, mat.rows, out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_mat_mul_vec(m: *mut SciMat, v: *mut SciVec) -> *mut SciVec {
+    let mat = unsafe { &*m };
+    let vec = unsafe { (*v).as_slice() };
+    SciVec::from_vec(mat_mul_vec(mat.rows, mat.cols, mat.as_slice(), vec))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_mat_mul_mat(a: *mut SciMat, b: *mut SciMat) -> *mut SciMat {
+    let (ma, mb) = unsafe { (&*a, &*b) };
+    let out = mat_mul_mat(
+        ma.rows,
+        ma.cols,
+        ma.as_slice(),
+        mb.rows,
+        mb.cols,
+        mb.as_slice(),
+    );
+    SciMat::from_col_major(ma.rows, mb.cols, out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_mat_solve(a: *mut SciMat, b: *mut SciVec) -> *mut SciVec {
+    let (ma, vb) = unsafe { (&*a, (*b).as_slice()) };
+    assert_eq!(ma.rows, ma.cols, "linear solve requires square matrix");
+    let x = solve_lu(ma.rows, ma.as_slice(), vb).expect("linear solve failed");
+    SciVec::from_vec(x)
+}
+
+pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
+    vec![
+        ("sci_vec_dot", sci_vec_dot as *const u8),
+        ("sci_vec_norm", sci_vec_norm as *const u8),
+        ("sci_mat_transpose", sci_mat_transpose as *const u8),
+        ("sci_mat_mul_vec", sci_mat_mul_vec as *const u8),
+        ("sci_mat_mul_mat", sci_mat_mul_mat as *const u8),
+        ("sci_mat_solve", sci_mat_solve as *const u8),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

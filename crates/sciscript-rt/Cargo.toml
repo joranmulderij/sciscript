@@ -4,10 +4,4 @@ version.workspace = true
 edition.workspace = true
 
 [lib]
-crate-type = ["rlib", "staticlib"]
-
-[dependencies]
-sciscript-linalg.workspace = true
-sciscript-ode.workspace = true
-sciscript-signal.workspace = true
-sciscript-plot.workspace = true
+crate-type = ["rlib"]

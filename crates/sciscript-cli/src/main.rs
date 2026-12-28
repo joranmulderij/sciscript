@@ -26,7 +26,7 @@ enum Commands {
         file: PathBuf,
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Path to `libsciscript_rt.a` (auto-detected from target/ if omitted)
+        /// Path to `libsciscript_stdlib.a` (auto-detected from target/ if omitted)
         #[arg(long)]
         runtime: Option<PathBuf>,
     },
@@ -76,7 +76,7 @@ fn main() -> ExitCode {
             let rt_lib = runtime.unwrap_or_else(find_runtime_archive);
             if !rt_lib.exists() {
                 eprintln!(
-                    "error: could not locate `libsciscript_rt.a` at `{}`. Build it with `cargo build -p sciscript-rt` or pass `--runtime`.",
+                    "error: could not locate `libsciscript_stdlib.a` at `{}`. Build it with `cargo build -p sciscript-stdlib` or pass `--runtime`.",
                     rt_lib.display()
                 );
                 return ExitCode::FAILURE;
@@ -192,13 +192,13 @@ fn main() -> ExitCode {
 fn find_runtime_archive() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let candidate = dir.join("libsciscript_rt.a");
+            let candidate = dir.join("libsciscript_stdlib.a");
             if candidate.exists() {
                 return candidate;
             }
         }
     }
-    PathBuf::from("target/debug/libsciscript_rt.a")
+    PathBuf::from("target/debug/libsciscript_stdlib.a")
 }
 
 fn run_repl() {

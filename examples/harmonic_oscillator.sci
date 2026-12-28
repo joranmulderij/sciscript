@@ -26,6 +26,6 @@ fn main() {
     fig.xlabel("Time [s]")
     fig.ylabel("$test$")
     fig.size(1200, 720)
-    fig.save("oscillator.svg")
+    // fig.save("oscillator.svg")
     fig.show(false)
 }

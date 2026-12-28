@@ -2439,6 +2439,7 @@ dependencies = [
  "sciscript-mir",
  "sciscript-parser",
  "sciscript-span",
+ "sciscript-stdlib",
  "sciscript-ty",
 ]
 
@@ -2453,6 +2454,9 @@ dependencies = [
 [[package]]
 name = "sciscript-linalg"
 version = "0.1.0"
+dependencies = [
+ "sciscript-rt",
+]
 
 [[package]]
 name = "sciscript-lsp"
@@ -2479,6 +2483,9 @@ dependencies = [
 [[package]]
 name = "sciscript-ode"
 version = "0.1.0"
+dependencies = [
+ "sciscript-rt",
+]
 
 [[package]]
 name = "sciscript-parser"
@@ -2496,6 +2503,7 @@ version = "0.1.0"
 dependencies = [
  "pollster",
  "ruviz",
+ "sciscript-rt",
  "serde",
  "serde_json",
 ]
@@ -2503,20 +2511,32 @@ dependencies = [
 [[package]]
 name = "sciscript-rt"
 version = "0.1.0"
-dependencies = [
- "sciscript-linalg",
- "sciscript-ode",
- "sciscript-plot",
- "sciscript-signal",
-]
 
 [[package]]
 name = "sciscript-signal"
 version = "0.1.0"
+dependencies = [
+ "sciscript-rt",
+]
 
 [[package]]
 name = "sciscript-span"
 version = "0.1.0"
+
+[[package]]
+name = "sciscript-stdlib"
+version = "0.1.0"
+dependencies = [
+ "sciscript-ast",
+ "sciscript-linalg",
+ "sciscript-ode",
+ "sciscript-parser",
+ "sciscript-plot",
+ "sciscript-rt",
+ "sciscript-signal",
+ "sciscript-span",
+ "sciscript-ty",
+]
 
 [[package]]
 name = "sciscript-ty"

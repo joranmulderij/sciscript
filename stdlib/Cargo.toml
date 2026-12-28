@@ -1,0 +1,20 @@
+[package]
+name = "sciscript-stdlib"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+sciscript-rt.workspace = true
+sciscript-linalg.workspace = true
+sciscript-ode.workspace = true
+sciscript-signal.workspace = true
+sciscript-plot.workspace = true
+
+[dev-dependencies]
+sciscript-ast.workspace = true
+sciscript-parser.workspace = true
+sciscript-span.workspace = true
+sciscript-ty.workspace = true

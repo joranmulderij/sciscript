@@ -81,6 +81,48 @@ impl Rng {
     }
 }
 
+// ============================================================================
+// C ABI Exports & JIT Symbol Table (`signal.sci`, `stats.sci`, `rng.sci`)
+// ============================================================================
+
+use sciscript_rt::SciVec;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_fft_mag(v: *mut SciVec) -> *mut SciVec {
+    SciVec::from_vec(fft_mag(unsafe { (*v).as_slice() }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_stats_mean(v: *mut SciVec) -> f64 {
+    mean(unsafe { (*v).as_slice() })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_stats_std(v: *mut SciVec) -> f64 {
+    std_dev(unsafe { (*v).as_slice() })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_rng_new(seed: i64) -> *mut Rng {
+    Box::into_raw(Box::new(Rng::from_seed(seed)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_rng_normal_vec(rng: *mut Rng, mean: f64, std: f64, n: i64) -> *mut SciVec {
+    let r = unsafe { &mut *rng };
+    SciVec::from_vec(r.normal_vec(mean, std, n.max(0) as usize))
+}
+
+pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
+    vec![
+        ("sci_fft_mag", sci_fft_mag as *const u8),
+        ("sci_stats_mean", sci_stats_mean as *const u8),
+        ("sci_stats_std", sci_stats_std as *const u8),
+        ("sci_rng_new", sci_rng_new as *const u8),
+        ("sci_rng_normal_vec", sci_rng_normal_vec as *const u8),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

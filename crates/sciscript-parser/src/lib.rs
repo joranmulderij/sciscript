@@ -193,7 +193,14 @@ impl Parser {
 
         let kind = match self.cur().kind {
             TokenKind::KwUse => ItemKind::Use(self.parse_use()),
-            TokenKind::KwFn => ItemKind::Fn(self.parse_fn()),
+            TokenKind::KwFn => {
+                let mut f = self.parse_fn();
+                f.doc = doc.clone();
+                f.attrs = attrs.clone();
+                f.is_pub = is_pub;
+                ItemKind::Fn(f)
+            }
+            TokenKind::KwExtern => self.parse_extern(&attrs),
             TokenKind::KwStruct => ItemKind::Struct(self.parse_struct()),
             TokenKind::KwEnum => ItemKind::Enum(self.parse_enum()),
             TokenKind::KwTrait => ItemKind::Trait(self.parse_trait()),
@@ -369,6 +376,9 @@ impl Parser {
         };
 
         FnDecl {
+            doc: None,
+            attrs: Vec::new(),
+            is_pub: false,
             name,
             name_span,
             generics,
@@ -376,6 +386,56 @@ impl Parser {
             ret_ty,
             body,
         }
+    }
+
+    fn parse_extern(&mut self, item_attrs: &[Attribute]) -> ItemKind {
+        self.bump(); // `extern`
+        let abi = if let TokenKind::Str(s) = self.cur().kind.clone() {
+            self.bump();
+            s
+        } else {
+            "C".to_string()
+        };
+        self.skip_newlines();
+        if self.eat(&TokenKind::KwType) {
+            let (name, name_span) = self.expect_ident();
+            let mut fields = Vec::new();
+            if self.eat(&TokenKind::LBrace) {
+                fields = self.parse_struct_fields();
+            }
+            return ItemKind::ExternType(ExternTypeDecl {
+                name,
+                name_span,
+                fields,
+            });
+        }
+        self.expect(&TokenKind::KwFn, "`fn` or `type` after `extern`");
+        let (name, name_span) = self.expect_ident();
+        let generics = self.parse_generic_params();
+        self.expect(&TokenKind::LParen, "`(`");
+        let params = self.parse_params();
+        self.expect(&TokenKind::RParen, "`)`");
+        let ret_ty = if self.at_ignore_nl(&TokenKind::Arrow) {
+            self.skip_newlines();
+            self.bump();
+            Some(self.parse_type())
+        } else {
+            None
+        };
+        let symbol = item_attrs
+            .iter()
+            .find(|a| a.name == "link_name")
+            .and_then(|a| a.args.first().cloned())
+            .unwrap_or_else(|| name.clone());
+        ItemKind::ExternFn(ExternFnDecl {
+            abi,
+            symbol,
+            name,
+            name_span,
+            generics,
+            params,
+            ret_ty,
+        })
     }
 
     fn parse_params(&mut self) -> Vec<Param> {
@@ -425,6 +485,16 @@ impl Parser {
         let (name, name_span) = self.expect_ident();
         let generics = self.parse_generic_params();
         self.expect(&TokenKind::LBrace, "`{`");
+        let fields = self.parse_struct_fields();
+        StructDecl {
+            name,
+            name_span,
+            generics,
+            fields,
+        }
+    }
+
+    fn parse_struct_fields(&mut self) -> Vec<StructField> {
         let mut fields = Vec::new();
         self.skip_separators();
         while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
@@ -434,6 +504,13 @@ impl Parser {
                 break;
             }
             let start = self.cur().span;
+            let attrs = self.parse_attributes();
+            let doc2 = self.collect_doc_comments();
+            let doc = match (doc, doc2) {
+                (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+                (a, b) => a.or(b),
+            };
+            self.skip_newlines();
             let is_pub = self.eat(&TokenKind::KwPub);
             let (fname, fname_span) = self.expect_ident();
             self.expect(&TokenKind::Colon, "`:`");
@@ -446,6 +523,7 @@ impl Parser {
             let end = self.tokens[self.pos.saturating_sub(1)].span;
             fields.push(StructField {
                 doc,
+                attrs,
                 is_pub,
                 name: fname,
                 name_span: fname_span,
@@ -457,12 +535,7 @@ impl Parser {
             self.skip_separators();
         }
         self.expect(&TokenKind::RBrace, "`}`");
-        StructDecl {
-            name,
-            name_span,
-            generics,
-            fields,
-        }
+        fields
     }
 
     fn parse_enum(&mut self) -> EnumDecl {
@@ -578,14 +651,25 @@ impl Parser {
         let mut methods = Vec::new();
         self.skip_separators();
         while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
-            let _doc = self.collect_doc_comments();
+            let doc = self.collect_doc_comments();
             self.skip_newlines();
             if self.at(&TokenKind::RBrace) || self.at(&TokenKind::Eof) {
                 break;
             }
-            let _is_pub = self.eat(&TokenKind::KwPub);
+            let attrs = self.parse_attributes();
+            let doc2 = self.collect_doc_comments();
+            let doc = match (doc, doc2) {
+                (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+                (a, b) => a.or(b),
+            };
+            self.skip_newlines();
+            let is_pub = self.eat(&TokenKind::KwPub);
             if self.at(&TokenKind::KwFn) {
-                methods.push(self.parse_fn());
+                let mut f = self.parse_fn();
+                f.doc = doc;
+                f.attrs = attrs;
+                f.is_pub = is_pub;
+                methods.push(f);
             } else {
                 self.bump();
             }

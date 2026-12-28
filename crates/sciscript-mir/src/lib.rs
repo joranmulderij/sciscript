@@ -113,16 +113,8 @@ pub enum MirInst {
         str_id: u32,
         ret_ty: MirTy,
     },
-    /// Pass a compiled SciScript ODE callback function pointer into `sci_ode_solve_rk45`.
-    OdeSolve {
-        dst: LocalId,
-        rhs_fn_name: String,
-        y0: LocalId,
-        t0: LocalId,
-        t1: LocalId,
-        rtol: LocalId,
-        atol: LocalId,
-    },
+    /// Load the native function pointer address of a compiled SciScript function.
+    FnAddr { dst: LocalId, name: String },
 }
 
 #[derive(Clone, Debug)]
@@ -137,30 +129,385 @@ pub enum MirTerm {
 }
 
 // ============================================================================
-// AST + CheckedProgram -> MIR Lowering (with Unit Erasure & AD Synthesis!)
+// AST + CheckedProgram -> MIR Lowering (Package-Agnostic, Unit-Erased, AD Pass)
 // ============================================================================
 
+#[derive(Clone)]
+struct LoweredFnSig {
+    mir_name: String,
+    params: Vec<Param>,
+    param_tys: Vec<Ty>,
+    ret_ty: Ty,
+    /// If `Some(sym)`, this is an `extern "C" fn` lowered directly to `MirInst::RuntimeCall`.
+    extern_symbol: Option<String>,
+}
+
 pub fn lower_program(prog: &Program, checked: &CheckedProgram) -> MirModule {
+    lower_program_with_packages(prog, checked, &[])
+}
+
+pub fn lower_program_with_packages(
+    prog: &Program,
+    checked: &CheckedProgram,
+    packages: &[PackageSource],
+) -> MirModule {
     let mut ctx = LowerCtx {
         checked,
         strings: Vec::new(),
         functions: Vec::new(),
         ad_requests: Vec::new(),
-        ode_callbacks: Vec::new(),
-        next_ode_cb: 0,
+        user_fns: IndexMap::new(),
+        pkg_fns: IndexMap::new(),
+        pkg_private_fns: IndexMap::new(),
+        method_fns: IndexMap::new(),
+        module_consts: IndexMap::new(),
+        imported_fns: IndexMap::new(),
+        cur_pkg: None,
     };
 
-    // Lower every top-level function
+    // 1. Register all package declarations (`extern fn`, `pub fn`, private `fn`, `impl` methods, `const`)
+    for pkg in packages {
+        let mod_info = checked.modules.get(&pkg.name);
+        let mut priv_map: IndexMap<String, LoweredFnSig> = IndexMap::new();
+
+        for item in &pkg.program.items {
+            match &item.kind {
+                ItemKind::ExternFn(ef) => {
+                    let param_tys: Vec<Ty> = ef
+                        .params
+                        .iter()
+                        .map(|p| resolve_ast_ty_for_mir(&p.ty))
+                        .collect();
+                    let ret_ty = ef
+                        .ret_ty
+                        .as_ref()
+                        .map(resolve_ast_ty_for_mir)
+                        .unwrap_or(Ty::Unit);
+                    let sig = LoweredFnSig {
+                        mir_name: ef.symbol.clone(),
+                        params: ef.params.clone(),
+                        param_tys,
+                        ret_ty,
+                        extern_symbol: Some(ef.symbol.clone()),
+                    };
+                    priv_map.insert(ef.name.clone(), sig.clone());
+                    if item.is_pub {
+                        ctx.pkg_fns.insert((pkg.name.clone(), ef.name.clone()), sig);
+                    }
+                }
+                ItemKind::Fn(f) => {
+                    let mir_name = format!("__pkg_{}__{}", pkg.name, f.name);
+                    let (param_tys, ret_ty) = mod_info
+                        .and_then(|m| m.functions.get(&f.name))
+                        .map(|c| {
+                            (
+                                c.params.iter().map(|p| p.ty.clone()).collect(),
+                                c.ret.clone(),
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            (
+                                f.params
+                                    .iter()
+                                    .map(|p| resolve_ast_ty_for_mir(&p.ty))
+                                    .collect(),
+                                f.ret_ty
+                                    .as_ref()
+                                    .map(resolve_ast_ty_for_mir)
+                                    .unwrap_or(Ty::Unit),
+                            )
+                        });
+                    let sig = LoweredFnSig {
+                        mir_name,
+                        params: f.params.clone(),
+                        param_tys,
+                        ret_ty,
+                        extern_symbol: None,
+                    };
+                    priv_map.insert(f.name.clone(), sig.clone());
+                    if item.is_pub {
+                        ctx.pkg_fns.insert((pkg.name.clone(), f.name.clone()), sig);
+                    }
+                }
+                ItemKind::Const(c) if item.is_pub => {
+                    let cty = mod_info
+                        .and_then(|m| m.consts.get(&c.name))
+                        .map(|ci| ci.ty.clone())
+                        .unwrap_or_else(|| resolve_ast_ty_for_mir(&c.ty));
+                    ctx.module_consts
+                        .insert((pkg.name.clone(), c.name.clone()), (c.value.clone(), cty));
+                }
+                ItemKind::Impl(imp) => {
+                    if let TypeKind::Path { name: tname, .. } = &imp.target_ty.kind {
+                        for m in &imp.methods {
+                            let mir_name = format!("__method_{tname}__{}", m.name);
+                            let params_no_self: Vec<Param> = m
+                                .params
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, p)| !(*i == 0 && p.name == "self"))
+                                .map(|(_, p)| p.clone())
+                                .collect();
+                            let (param_tys, ret_ty) = checked
+                                .lookup_method(tname, &m.name)
+                                .map(|c| {
+                                    (
+                                        c.params.iter().map(|p| p.ty.clone()).collect(),
+                                        c.ret.clone(),
+                                    )
+                                })
+                                .unwrap_or_else(|| {
+                                    (
+                                        params_no_self
+                                            .iter()
+                                            .map(|p| resolve_ast_ty_for_mir(&p.ty))
+                                            .collect(),
+                                        m.ret_ty
+                                            .as_ref()
+                                            .map(resolve_ast_ty_for_mir)
+                                            .unwrap_or(Ty::Unit),
+                                    )
+                                });
+                            ctx.method_fns.insert(
+                                (tname.clone(), m.name.clone()),
+                                LoweredFnSig {
+                                    mir_name,
+                                    params: params_no_self,
+                                    param_tys,
+                                    ret_ty,
+                                    extern_symbol: None,
+                                },
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        ctx.pkg_private_fns.insert(pkg.name.clone(), priv_map);
+    }
+
+    // 2. Register user program functions, extern fns, impl methods, and direct `use` imports
     for item in &prog.items {
-        if let ItemKind::Fn(f) = &item.kind {
-            let is_test = item.attrs.iter().any(|a| a.name == "test");
-            let is_exported = f.name == "main" || is_test || item.is_pub;
-            let mir_fn = ctx.lower_fn(f, is_exported, is_test);
-            ctx.functions.push(mir_fn);
+        match &item.kind {
+            ItemKind::Use(u) => {
+                // Match `use pkg.{f1, f2}` or `use pkg.f1`
+                for pkg in packages {
+                    let mut direct = Vec::new();
+                    if pkg.path == u.path {
+                        if let Some(list) = &u.imports {
+                            direct.extend(list.iter().cloned());
+                        }
+                    } else if u.path.len() == pkg.path.len() + 1
+                        && u.path[..pkg.path.len()] == pkg.path[..]
+                    {
+                        if let Some(last) = u.path.last() {
+                            direct.push(last.clone());
+                        }
+                    }
+                    for item_name in direct {
+                        if let Some(sig) = ctx.pkg_fns.get(&(pkg.name.clone(), item_name.clone())).cloned() {
+                            ctx.imported_fns.insert(item_name, sig);
+                        }
+                    }
+                }
+            }
+            ItemKind::Fn(f) => {
+                let info = checked.functions.get(&f.name);
+                let param_tys = info
+                    .map(|i| i.params.iter().map(|(_, t)| t.clone()).collect())
+                    .unwrap_or_else(|| {
+                        f.params
+                            .iter()
+                            .map(|p| resolve_ast_ty_for_mir(&p.ty))
+                            .collect()
+                    });
+                let ret_ty = info
+                    .map(|i| i.ret.clone())
+                    .unwrap_or_else(|| {
+                        f.ret_ty
+                            .as_ref()
+                            .map(resolve_ast_ty_for_mir)
+                            .unwrap_or(Ty::Unit)
+                    });
+                ctx.user_fns.insert(
+                    f.name.clone(),
+                    LoweredFnSig {
+                        mir_name: f.name.clone(),
+                        params: f.params.clone(),
+                        param_tys,
+                        ret_ty,
+                        extern_symbol: None,
+                    },
+                );
+            }
+            ItemKind::ExternFn(ef) => {
+                let info = checked.extern_fns.get(&ef.name);
+                let param_tys = info
+                    .map(|c| c.params.iter().map(|p| p.ty.clone()).collect())
+                    .unwrap_or_else(|| {
+                        ef.params
+                            .iter()
+                            .map(|p| resolve_ast_ty_for_mir(&p.ty))
+                            .collect()
+                    });
+                let ret_ty = info
+                    .map(|c| c.ret.clone())
+                    .unwrap_or_else(|| {
+                        ef.ret_ty
+                            .as_ref()
+                            .map(resolve_ast_ty_for_mir)
+                            .unwrap_or(Ty::Unit)
+                    });
+                ctx.user_fns.insert(
+                    ef.name.clone(),
+                    LoweredFnSig {
+                        mir_name: ef.symbol.clone(),
+                        params: ef.params.clone(),
+                        param_tys,
+                        ret_ty,
+                        extern_symbol: Some(ef.symbol.clone()),
+                    },
+                );
+            }
+            ItemKind::Impl(imp) => {
+                if let TypeKind::Path { name: tname, .. } = &imp.target_ty.kind {
+                    for m in &imp.methods {
+                        let mir_name = format!("__method_{tname}__{}", m.name);
+                        let params_no_self: Vec<Param> = m
+                            .params
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, p)| !(*i == 0 && p.name == "self"))
+                            .map(|(_, p)| p.clone())
+                            .collect();
+                        let (param_tys, ret_ty) = checked
+                            .lookup_method(tname, &m.name)
+                            .map(|c| {
+                                (
+                                    c.params.iter().map(|p| p.ty.clone()).collect(),
+                                    c.ret.clone(),
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                (
+                                    params_no_self
+                                        .iter()
+                                        .map(|p| resolve_ast_ty_for_mir(&p.ty))
+                                        .collect(),
+                                    m.ret_ty
+                                        .as_ref()
+                                        .map(resolve_ast_ty_for_mir)
+                                        .unwrap_or(Ty::Unit),
+                                )
+                            });
+                        ctx.method_fns.insert(
+                            (tname.clone(), m.name.clone()),
+                            LoweredFnSig {
+                                mir_name,
+                                params: params_no_self,
+                                param_tys,
+                                ret_ty,
+                                extern_symbol: None,
+                            },
+                        );
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
-    // Run Forward-Mode Automatic Differentiation MIR pass for every requested `ad.deriv(fn)`!
+    // 3. Lower package functions & impl methods into regular MIR functions
+    for pkg in packages {
+        ctx.cur_pkg = Some(pkg.name.clone());
+        for item in &pkg.program.items {
+            match &item.kind {
+                ItemKind::Fn(f) => {
+                    let sig = ctx
+                        .pkg_private_fns
+                        .get(&pkg.name)
+                        .and_then(|m| m.get(&f.name))
+                        .cloned();
+                    if let Some(s) = sig {
+                        let mir_fn = ctx.lower_fn_with_sig(
+                            f,
+                            &s.mir_name,
+                            None,
+                            &s.param_tys,
+                            &s.ret_ty,
+                            false,
+                            false,
+                        );
+                        ctx.functions.push(mir_fn);
+                    }
+                }
+                ItemKind::Impl(imp) => {
+                    if let TypeKind::Path { name: tname, .. } = &imp.target_ty.kind {
+                        let self_ty = Ty::Handle(tname.clone());
+                        for m in &imp.methods {
+                            if let Some(s) =
+                                ctx.method_fns.get(&(tname.clone(), m.name.clone())).cloned()
+                            {
+                                let mir_fn = ctx.lower_fn_with_sig(
+                                    m,
+                                    &s.mir_name,
+                                    Some(self_ty.clone()),
+                                    &s.param_tys,
+                                    &s.ret_ty,
+                                    false,
+                                    false,
+                                );
+                                ctx.functions.push(mir_fn);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    ctx.cur_pkg = None;
+
+    // 4. Lower every top-level user function & user impl method
+    for item in &prog.items {
+        match &item.kind {
+            ItemKind::Fn(f) => {
+                let is_test = item.attrs.iter().any(|a| a.name == "test");
+                let is_exported = f.name == "main" || is_test || item.is_pub;
+                let mir_fn = ctx.lower_fn(f, is_exported, is_test);
+                ctx.functions.push(mir_fn);
+            }
+            ItemKind::Impl(imp) => {
+                if let TypeKind::Path { name: tname, .. } = &imp.target_ty.kind {
+                    let self_ty = if checked.structs.contains_key(tname) {
+                        Ty::Struct(tname.clone())
+                    } else {
+                        Ty::Handle(tname.clone())
+                    };
+                    for m in &imp.methods {
+                        if let Some(s) =
+                            ctx.method_fns.get(&(tname.clone(), m.name.clone())).cloned()
+                        {
+                            let mir_fn = ctx.lower_fn_with_sig(
+                                m,
+                                &s.mir_name,
+                                Some(self_ty.clone()),
+                                &s.param_tys,
+                                &s.ret_ty,
+                                false,
+                                false,
+                            );
+                            ctx.functions.push(mir_fn);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 5. Run Forward-Mode Automatic Differentiation MIR pass for every requested `ad.deriv(fn)`!
     let ad_reqs = std::mem::take(&mut ctx.ad_requests);
     for (target_fn, jvp_name) in ad_reqs {
         if let Some(orig) = ctx.functions.iter().find(|f| f.name == target_fn).cloned() {
@@ -169,12 +516,54 @@ pub fn lower_program(prog: &Program, checked: &CheckedProgram) -> MirModule {
         }
     }
 
-    // Append generated ODE callback adapters
-    ctx.functions.extend(ctx.ode_callbacks);
-
     MirModule {
         functions: ctx.functions,
         strings: ctx.strings,
+    }
+}
+
+fn resolve_ast_ty_for_mir(ty: &TypeExpr) -> Ty {
+    match &ty.kind {
+        TypeKind::Unit { inner, .. } => resolve_ast_ty_for_mir(inner),
+        TypeKind::Tuple(elems) if elems.is_empty() => Ty::Unit,
+        TypeKind::Tuple(elems) => Ty::Tuple(elems.iter().map(resolve_ast_ty_for_mir).collect()),
+        TypeKind::Fn { params, ret } => Ty::Fn {
+            params: params.iter().map(resolve_ast_ty_for_mir).collect(),
+            ret: Box::new(resolve_ast_ty_for_mir(ret)),
+        },
+        TypeKind::Path { name, args } => match name.as_str() {
+            "int" => Ty::Int,
+            "float" => Ty::float_dimless(),
+            "complex" => Ty::complex_dimless(),
+            "bool" => Ty::Bool,
+            "str" => Ty::Str,
+            "bytes" => Ty::Bytes,
+            "Vec" => {
+                let elem = args
+                    .first()
+                    .and_then(|a| match a {
+                        TypeArg::Type(t) => Some(resolve_ast_ty_for_mir(t)),
+                        _ => None,
+                    })
+                    .unwrap_or_else(Ty::float_dimless);
+                Ty::Vec(Box::new(elem), sciscript_ty::ShapeDim::Dynamic)
+            }
+            "Mat" => {
+                let elem = args
+                    .first()
+                    .and_then(|a| match a {
+                        TypeArg::Type(t) => Some(resolve_ast_ty_for_mir(t)),
+                        _ => None,
+                    })
+                    .unwrap_or_else(Ty::float_dimless);
+                Ty::Mat(
+                    Box::new(elem),
+                    sciscript_ty::ShapeDim::Dynamic,
+                    sciscript_ty::ShapeDim::Dynamic,
+                )
+            }
+            other => Ty::Handle(other.to_string()),
+        },
     }
 }
 
@@ -183,8 +572,13 @@ struct LowerCtx<'a> {
     strings: Vec<String>,
     functions: Vec<MirFunction>,
     ad_requests: Vec<(String, String)>,
-    ode_callbacks: Vec<MirFunction>,
-    next_ode_cb: usize,
+    user_fns: IndexMap<String, LoweredFnSig>,
+    pkg_fns: IndexMap<(String, String), LoweredFnSig>,
+    pkg_private_fns: IndexMap<String, IndexMap<String, LoweredFnSig>>,
+    method_fns: IndexMap<(String, String), LoweredFnSig>,
+    module_consts: IndexMap<(String, String), (Expr, Ty)>,
+    imported_fns: IndexMap<String, LoweredFnSig>,
+    cur_pkg: Option<String>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -205,7 +599,7 @@ impl<'a> LowerCtx<'a> {
     fn mir_ty_of(&self, ty: &Ty) -> MirTy {
         match ty {
             Ty::Int => MirTy::I64,
-            Ty::Float(_) => MirTy::F64, // Physical units erased!
+            Ty::Float(_) | Ty::DimFloat(_) => MirTy::F64, // Physical units erased!
             Ty::Bool => MirTy::Bool,
             Ty::Unit | Ty::Error => MirTy::Void,
             _ => MirTy::Ptr,
@@ -214,18 +608,44 @@ impl<'a> LowerCtx<'a> {
 
     fn lower_fn(&mut self, f: &FnDecl, is_exported: bool, is_test: bool) -> MirFunction {
         let info = self.checked.functions.get(&f.name);
-        let ret_ty = info
-            .map(|i| self.mir_ty_of(&i.ret))
-            .unwrap_or(MirTy::Void);
+        let param_tys: Vec<Ty> = info
+            .map(|i| i.params.iter().map(|(_, t)| t.clone()).collect())
+            .unwrap_or_else(|| {
+                f.params
+                    .iter()
+                    .map(|p| resolve_ast_ty_for_mir(&p.ty))
+                    .collect()
+            });
+        let ret_ty = info.map(|i| i.ret.clone()).unwrap_or(Ty::Unit);
+        self.lower_fn_with_sig(f, &f.name, None, &param_tys, &ret_ty, is_exported, is_test)
+    }
 
-        let mut b = FnBuilder::new(self, &f.name, ret_ty, is_exported, is_test);
+    #[allow(clippy::too_many_arguments)]
+    fn lower_fn_with_sig(
+        &mut self,
+        f: &FnDecl,
+        mir_name: &str,
+        self_ty: Option<Ty>,
+        param_tys: &[Ty],
+        ret_ty_ast: &Ty,
+        is_exported: bool,
+        is_test: bool,
+    ) -> MirFunction {
+        let ret_ty = self.mir_ty_of(ret_ty_ast);
+        let mut b = FnBuilder::new(self, mir_name, ret_ty, is_exported, is_test);
 
-        // Register parameters
+        let mut non_self_idx = 0usize;
         for (idx, p) in f.params.iter().enumerate() {
-            let pty = info
-                .and_then(|i| i.params.get(idx))
-                .map(|(_, t)| t.clone())
-                .unwrap_or_else(Ty::float_dimless);
+            let pty = if idx == 0 && p.name == "self" {
+                self_ty.clone().unwrap_or_else(|| Ty::Handle("Self".into()))
+            } else {
+                let t = param_tys
+                    .get(non_self_idx)
+                    .cloned()
+                    .unwrap_or_else(Ty::float_dimless);
+                non_self_idx += 1;
+                t
+            };
             let mty = b.ctx.mir_ty_of(&pty);
             let local = b.new_local(mty);
             b.params.push((local, mty));
@@ -237,7 +657,16 @@ impl<'a> LowerCtx<'a> {
             let ret_val = if ret_ty == MirTy::Void {
                 None
             } else {
-                tail.map(|(l, _)| l)
+                Some(tail.map(|(l, _)| l).unwrap_or_else(|| {
+                    let z = b.new_local(ret_ty);
+                    match ret_ty {
+                        MirTy::I64 => b.emit(MirInst::ConstInt { dst: z, val: 0 }),
+                        MirTy::F64 => b.emit(MirInst::ConstFloat { dst: z, val: 0.0 }),
+                        MirTy::Bool => b.emit(MirInst::ConstBool { dst: z, val: false }),
+                        MirTy::Ptr | MirTy::Void => {}
+                    }
+                    z
+                }))
             };
             b.terminate(MirTerm::Return(ret_val));
         }
@@ -377,9 +806,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         match &stmt.kind {
             StmtKind::Let { pat, value, .. } => {
                 if let Some((val, ty)) = self.lower_expr(value) {
-                    if let Pattern::Ident(name, _) = pat {
-                        self.bind_var(name.clone(), val, ty);
-                    }
+                    self.bind_pattern(pat, val, ty);
                 }
             }
             StmtKind::Var { name, value, .. } => {
@@ -625,7 +1052,24 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         });
                         Some((dst, Ty::float_dimless()))
                     }
-                    _ => None,
+                    _ => {
+                        // Function passed as a first-class value (e.g. callback to `ode.solve`)
+                        if let Some(sig) = self.ctx.user_fns.get(name).cloned() {
+                            let dst = self.new_local(MirTy::Ptr);
+                            self.emit(MirInst::FnAddr {
+                                dst,
+                                name: sig.mir_name,
+                            });
+                            return Some((
+                                dst,
+                                Ty::Fn {
+                                    params: sig.param_tys,
+                                    ret: Box::new(sig.ret_ty),
+                                },
+                            ));
+                        }
+                        None
+                    }
                 }
             }
             ExprKind::UnitAttach { expr: inner, .. } => {
@@ -783,6 +1227,44 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 args,
                 broadcast,
             } => self.lower_call(callee, args, *broadcast, inferred_ty),
+            ExprKind::Tuple(elems) => {
+                let len_loc = self.new_local(MirTy::I64);
+                self.emit(MirInst::ConstInt {
+                    dst: len_loc,
+                    val: elems.len() as i64,
+                });
+                let tup_ptr = self.new_local(MirTy::Ptr);
+                self.emit(MirInst::RuntimeCall {
+                    dst: Some(tup_ptr),
+                    symbol: "sci_tuple_new".into(),
+                    args: vec![len_loc],
+                    ret_ty: MirTy::Ptr,
+                });
+                let mut elem_tys = Vec::with_capacity(elems.len());
+                for (i, e) in elems.iter().enumerate() {
+                    if let Some((val, ty)) = self.lower_expr(e) {
+                        let iloc = self.new_local(MirTy::I64);
+                        self.emit(MirInst::ConstInt {
+                            dst: iloc,
+                            val: i as i64,
+                        });
+                        let mty = self.locals[val.0 as usize];
+                        let set_sym = match mty {
+                            MirTy::F64 => "sci_tuple_set_f64",
+                            MirTy::I64 => "sci_tuple_set_i64",
+                            _ => "sci_tuple_set_ptr",
+                        };
+                        self.emit(MirInst::RuntimeCall {
+                            dst: None,
+                            symbol: set_sym.into(),
+                            args: vec![tup_ptr, iloc, val],
+                            ret_ty: MirTy::Void,
+                        });
+                        elem_tys.push(ty);
+                    }
+                }
+                Some((tup_ptr, Ty::Tuple(elem_tys)))
+            }
             ExprKind::Try(inner) => self.lower_expr(inner),
             ExprKind::Block(blk) => self.lower_block(blk),
             ExprKind::If {
@@ -1486,27 +1968,32 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         indices: &[IndexArg],
         inferred_ty: Ty,
     ) -> Option<(LocalId, Ty)> {
-        // `sol.y[col]` on a plain Vec-state ODE solution
+        // Generic `@index_get("sym")` on any `extern type` field (e.g. `sol.y[col]`)
         if indices.len() == 1 {
             if let (
                 ExprKind::Field {
-                    target: sol_expr,
+                    target: obj_expr,
                     name,
                     ..
                 },
                 IndexArg::Expr(ie),
             ) = (&target.kind, &indices[0])
             {
-                if name == "y" {
-                    let (sol_ptr, sol_ty) = self.lower_expr(sol_expr)?;
-                    if matches!(&sol_ty, Ty::Handle(h) if h == "OdeSolution") {
-                        let (col_idx, _) = self.lower_expr(ie)?;
-                        let dst = self.new_local(MirTy::Ptr);
+                if let Some((obj_ptr, Ty::Handle(h))) = self.lower_expr(obj_expr) {
+                    if let Some(sym) = self
+                        .ctx
+                        .checked
+                        .lookup_extern_field(&h, name)
+                        .and_then(|f| f.index_getter_sym.clone())
+                    {
+                        let (idx_val, _) = self.lower_expr(ie)?;
+                        let ret_mty = self.ctx.mir_ty_of(&inferred_ty);
+                        let dst = self.new_local(ret_mty);
                         self.emit(MirInst::RuntimeCall {
                             dst: Some(dst),
-                            symbol: "sci_ode_sol_col".into(),
-                            args: vec![sol_ptr, col_idx],
-                            ret_ty: MirTy::Ptr,
+                            symbol: sym,
+                            args: vec![obj_ptr, idx_val],
+                            ret_ty: ret_mty,
                         });
                         return Some((dst, inferred_ty));
                     }
@@ -1572,21 +2059,23 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         name: &str,
         inferred_ty: Ty,
     ) -> Option<(LocalId, Ty)> {
-        // Physical constants: `consts.G`, `c.G_0`, ...
+        // Package-defined module constants (`consts.G`, `c.G_0`, `mypkg.PI_2`, ...)
         if let ExprKind::Ident(m) = &target.kind {
-            if m == "consts" || m == "c" {
-                let val = match name {
-                    "G" => 6.67430e-11,
-                    "C" => 299_792_458.0,
-                    "G_0" => 9.80665,
-                    "H" => 6.626_070_15e-34,
-                    "K_B" => 1.380_649e-23,
-                    "R_GAS" => 8.314_462_618,
-                    _ => 0.0,
-                };
-                let dst = self.new_local(MirTy::F64);
-                self.emit(MirInst::ConstFloat { dst, val });
-                return Some((dst, inferred_ty));
+            if let Some(canonical) = self
+                .ctx
+                .checked
+                .resolve_module(m)
+                .map(|mi| mi.name.clone())
+            {
+                if let Some((expr, cty)) = self
+                    .ctx
+                    .module_consts
+                    .get(&(canonical, name.to_string()))
+                    .cloned()
+                {
+                    let (val, _) = self.lower_expr(&expr)?;
+                    return Some((val, cty));
+                }
             }
         }
 
@@ -1624,15 +2113,25 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 });
                 Some((dst, inferred_ty))
             }
-            Ty::Handle(h) if h == "OdeSolution" && name == "t" => {
-                let dst = self.new_local(MirTy::Ptr);
-                self.emit(MirInst::RuntimeCall {
-                    dst: Some(dst),
-                    symbol: "sci_ode_sol_t".into(),
-                    args: vec![ptr],
-                    ret_ty: MirTy::Ptr,
-                });
-                Some((dst, inferred_ty))
+            Ty::Handle(h) => {
+                // Generic `@get("sym")` on any `extern type` field (e.g. `sol.t`)
+                if let Some((sym, fty)) = self
+                    .ctx
+                    .checked
+                    .lookup_extern_field(h, name)
+                    .and_then(|f| f.getter_sym.clone().map(|s| (s, f.ty.clone())))
+                {
+                    let ret_mty = self.ctx.mir_ty_of(&fty);
+                    let dst = self.new_local(ret_mty);
+                    self.emit(MirInst::RuntimeCall {
+                        dst: Some(dst),
+                        symbol: sym,
+                        args: vec![ptr],
+                        ret_ty: ret_mty,
+                    });
+                    return Some((dst, fty));
+                }
+                Some((ptr, inferred_ty))
             }
             _ => Some((ptr, inferred_ty)),
         }
@@ -1778,7 +2277,20 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     return Some((dst, inferred_ty));
                 }
                 _ => {
-                    // User-defined function call
+                    // Package-private / extern / imported / user function call
+                    let sig = self
+                        .ctx
+                        .cur_pkg
+                        .as_ref()
+                        .and_then(|p| self.ctx.pkg_private_fns.get(p))
+                        .and_then(|m| m.get(name))
+                        .or_else(|| self.ctx.user_fns.get(name))
+                        .or_else(|| self.ctx.imported_fns.get(name))
+                        .cloned();
+                    if let Some(s) = sig {
+                        return self.emit_sig_call(&s, None, args, Some(inferred_ty));
+                    }
+                    // Fallback: direct call by name
                     let mut arg_locals = Vec::new();
                     for a in args {
                         if let Some((l, _)) = self.lower_expr(&a.value) {
@@ -1801,10 +2313,10 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             }
         }
 
-        // Module & method calls (`ad.deriv`, `ode.solve`, `plot.figure`, `fig.line`, `fig.save`, `v.len()`)
+        // Module & method calls (`ad.deriv`, `<pkg>.<fn>`, `<recv>.<method>`)
         if let ExprKind::Field { target, name, .. } = &callee.kind {
-            // `ad.deriv(f, x)` -> invokes compiler-synthesized `f__jvp(x, 1.0)`!
             if let ExprKind::Ident(m) = &target.kind {
+                // Compiler-intrinsic `ad.deriv(f, x)` -> invokes synthesized `f__jvp(x, 1.0)`
                 if m == "ad" && name == "deriv" && args.len() == 2 {
                     if let ExprKind::Ident(fn_name) = &args[0].value.kind {
                         let jvp_name = self.ctx.request_jvp(fn_name);
@@ -1821,92 +2333,43 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         return Some((dst, inferred_ty));
                     }
                 }
-                if m == "plot" && name == "figure" {
-                    let title = args
-                        .iter()
-                        .find(|a| a.name.as_deref() == Some("title"))
-                        .or_else(|| args.first().filter(|a| a.name.is_none()))
-                        .and_then(|a| match &a.value.kind {
-                            ExprKind::Str(s) => Some(s.clone()),
-                            _ => None,
-                        })
-                        .unwrap_or_default();
-                    let str_id = self.ctx.intern_str(title);
-                    let dst = self.new_local(MirTy::Ptr);
-                    self.emit(MirInst::RuntimeCallWithStr {
-                        dst: Some(dst),
-                        symbol: "sci_plot_new".into(),
-                        prefix_args: Vec::new(),
-                        str_id,
-                        ret_ty: MirTy::Ptr,
-                    });
-
-                    let width_arg = args
-                        .iter()
-                        .find(|a| a.name.as_deref() == Some("width"))
-                        .or_else(|| args.get(1).filter(|a| a.name.is_none()));
-                    let height_arg = args
-                        .iter()
-                        .find(|a| a.name.as_deref() == Some("height"))
-                        .or_else(|| args.get(2).filter(|a| a.name.is_none()));
-                    if width_arg.is_some() || height_arg.is_some() {
-                        let w_local = if let Some(wa) = width_arg {
-                            self.lower_expr(&wa.value)?.0
-                        } else {
-                            let l = self.new_local(MirTy::I64);
-                            self.emit(MirInst::ConstInt { dst: l, val: 800 });
-                            l
-                        };
-                        let h_local = if let Some(ha) = height_arg {
-                            self.lower_expr(&ha.value)?.0
-                        } else {
-                            let l = self.new_local(MirTy::I64);
-                            self.emit(MirInst::ConstInt { dst: l, val: 500 });
-                            l
-                        };
-                        self.emit(MirInst::RuntimeCall {
-                            dst: None,
-                            symbol: "sci_plot_size".into(),
-                            args: vec![dst, w_local, h_local],
-                            ret_ty: MirTy::Void,
-                        });
+                // Generic package module function call (loaded from `.sci` package files)
+                if let Some(canonical) = self
+                    .ctx
+                    .checked
+                    .resolve_module(m)
+                    .map(|mi| mi.name.clone())
+                {
+                    if let Some(sig) = self
+                        .ctx
+                        .pkg_fns
+                        .get(&(canonical, name.clone()))
+                        .cloned()
+                    {
+                        return self.emit_sig_call(&sig, None, args, Some(inferred_ty));
                     }
-                    return Some((dst, inferred_ty));
-                }
-                if m == "ode" && name == "solve" {
-                    return self.lower_ode_solve(args, inferred_ty);
-                }
-                if m == "signal" && name == "fft_mag" && args.len() == 1 {
-                    let (v, _) = self.lower_expr(&args[0].value)?;
-                    let dst = self.new_local(MirTy::Ptr);
-                    self.emit(MirInst::RuntimeCall {
-                        dst: Some(dst),
-                        symbol: "sci_fft_mag".into(),
-                        args: vec![v],
-                        ret_ty: MirTy::Ptr,
-                    });
-                    return Some((dst, inferred_ty));
-                }
-                if m == "stats" && (name == "mean" || name == "std") && args.len() == 1 {
-                    let (v, _) = self.lower_expr(&args[0].value)?;
-                    let sym = if name == "mean" {
-                        "sci_stats_mean"
-                    } else {
-                        "sci_stats_std"
-                    };
-                    let dst = self.new_local(MirTy::F64);
-                    self.emit(MirInst::RuntimeCall {
-                        dst: Some(dst),
-                        symbol: sym.into(),
-                        args: vec![v],
-                        ret_ty: MirTy::F64,
-                    });
-                    return Some((dst, inferred_ty));
                 }
             }
 
             // Receiver method calls
             let (recv, recv_ty) = self.lower_expr(target)?;
+            // 1. Package-defined or user-defined `impl` method calls
+            let recv_type_name: Option<&str> = match &recv_ty {
+                Ty::Handle(h) if !h.starts_with("mod:") => Some(h.as_str()),
+                Ty::Struct(s) | Ty::Enum(s) => Some(s.as_str()),
+                _ => None,
+            };
+            if let Some(tname) = recv_type_name {
+                if let Some(sig) = self
+                    .ctx
+                    .method_fns
+                    .get(&(tname.to_string(), name.clone()))
+                    .cloned()
+                {
+                    return self.emit_sig_call(&sig, Some(recv), args, Some(inferred_ty));
+                }
+            }
+            // 2. Core primitive methods (`Vec.len`, `Str.len`)
             match (&recv_ty, name.as_str()) {
                 (Ty::Vec(_, _), "len") => {
                     let dst = self.new_local(MirTy::I64);
@@ -1928,277 +2391,111 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     });
                     return Some((dst, Ty::Int));
                 }
-                (Ty::Handle(h), "xlabel" | "ylabel" | "save")
-                    if h == "Figure" || h == "Axes" =>
-                {
-                    let s = args
-                        .first()
-                        .and_then(|a| match &a.value.kind {
-                            ExprKind::Str(s) => Some(s.clone()),
-                            _ => None,
-                        })
-                        .unwrap_or_default();
-                    let str_id = self.ctx.intern_str(s);
-                    let sym = match name.as_str() {
-                        "xlabel" => "sci_plot_xlabel",
-                        "ylabel" => "sci_plot_ylabel",
-                        _ => "sci_plot_save",
-                    };
-                    let ret_ty = if name == "save" {
-                        MirTy::I64
-                    } else {
-                        MirTy::Void
-                    };
-                    let dst = if ret_ty == MirTy::Void {
-                        None
-                    } else {
-                        Some(self.new_local(ret_ty))
-                    };
-                    self.emit(MirInst::RuntimeCallWithStr {
-                        dst,
-                        symbol: sym.into(),
-                        prefix_args: vec![recv],
-                        str_id,
-                        ret_ty,
-                    });
-                    return None;
-                }
-                (Ty::Handle(h), "line" | "scatter") if h == "Figure" || h == "Axes" => {
-                    let (x, _) = self.lower_expr(&args[0].value)?;
-                    let (y, _) = self.lower_expr(&args[1].value)?;
-                    let label = args
-                        .iter()
-                        .find(|a| a.name.as_deref() == Some("label"))
-                        .and_then(|a| match &a.value.kind {
-                            ExprKind::Str(s) => Some(s.clone()),
-                            _ => None,
-                        })
-                        .unwrap_or_default();
-                    let str_id = self.ctx.intern_str(label);
-                    let sym = if name == "line" {
-                        "sci_plot_line"
-                    } else {
-                        "sci_plot_scatter"
-                    };
-                    self.emit(MirInst::RuntimeCallWithStr {
-                        dst: None,
-                        symbol: sym.into(),
-                        prefix_args: vec![recv, x, y],
-                        str_id,
-                        ret_ty: MirTy::Void,
-                    });
-                    return None;
-                }
-                (Ty::Handle(h), "show") if h == "Figure" || h == "Axes" => {
-                    let block_local = if let Some(ba) = args
-                        .iter()
-                        .find(|a| a.name.as_deref() == Some("block"))
-                        .or_else(|| args.first())
-                    {
-                        self.lower_expr(&ba.value)?.0
-                    } else {
-                        let b = self.new_local(MirTy::Bool);
-                        self.emit(MirInst::ConstBool { dst: b, val: true });
-                        b
-                    };
-                    let dst = self.new_local(MirTy::I64);
-                    self.emit(MirInst::RuntimeCall {
-                        dst: Some(dst),
-                        symbol: "sci_plot_show".into(),
-                        args: vec![recv, block_local],
-                        ret_ty: MirTy::I64,
-                    });
-                    return None;
-                }
-                (Ty::Handle(h), "size") if h == "Figure" || h == "Axes" => {
-                    let width_arg = args
-                        .iter()
-                        .find(|a| a.name.as_deref() == Some("width"))
-                        .or_else(|| args.first());
-                    let height_arg = args
-                        .iter()
-                        .find(|a| a.name.as_deref() == Some("height"))
-                        .or_else(|| args.get(1));
-                    if let (Some(wa), Some(ha)) = (width_arg, height_arg) {
-                        let (w, _) = self.lower_expr(&wa.value)?;
-                        let (h, _) = self.lower_expr(&ha.value)?;
-                        self.emit(MirInst::RuntimeCall {
-                            dst: None,
-                            symbol: "sci_plot_size".into(),
-                            args: vec![recv, w, h],
-                            ret_ty: MirTy::Void,
-                        });
-                    }
-                    return None;
-                }
-                (Ty::Handle(h), "axes") if h == "Figure" => {
-                    return Some((recv, Ty::Handle("Axes".into())));
-                }
                 _ => {}
             }
         }
         None
     }
 
-    fn lower_ode_solve(&mut self, args: &[CallArg], inferred_ty: Ty) -> Option<(LocalId, Ty)> {
-        // Expect `ode.solve(rhs_fn, y0: y0, t_span: (t0, t1), ...)`
-        let rhs_arg = &args[0].value;
-        let y0_arg = args
-            .iter()
-            .find(|a| a.name.as_deref() == Some("y0"))
-            .map(|a| &a.value)
-            .or_else(|| args.get(1).map(|a| &a.value))?;
-        let tspan_arg = args
-            .iter()
-            .find(|a| a.name.as_deref() == Some("t_span"))
-            .map(|a| &a.value)
-            .or_else(|| args.get(2).map(|a| &a.value))?;
-
-        let (y0_ptr, y0_ty) = self.lower_expr(y0_arg)?;
-        let (t0, t1) = match &tspan_arg.kind {
-            ExprKind::Tuple(elems) if elems.len() == 2 => {
-                let (a, at) = self.lower_expr(&elems[0])?;
-                let (b, bt) = self.lower_expr(&elems[1])?;
-                (self.ensure_f64(a, &at), self.ensure_f64(b, &bt))
+    fn bind_pattern(&mut self, pat: &Pattern, val: LocalId, ty: Ty) {
+        match pat {
+            Pattern::Ident(name, _) => {
+                self.bind_var(name.clone(), val, ty);
             }
-            _ => return None,
-        };
-
-        // Synthesize `extern "C" fn __ode_cb_N(t: f64, y: *mut SciVec, dy: *mut SciVec)`
-        let rhs_fn_name = if let ExprKind::Ident(user_fn) = &rhs_arg.kind {
-            let cb_name = format!("__ode_cb_{}", self.ctx.next_ode_cb);
-            self.ctx.next_ode_cb += 1;
-            let known_len = match &y0_ty {
-                Ty::Vec(_, sciscript_ty::ShapeDim::Const(n)) => Some(*n),
-                _ => None,
-            };
-            let mut cb = FnBuilder::new(self.ctx, &cb_name, MirTy::Void, false, false);
-            let t_loc = cb.new_local(MirTy::F64);
-            let y_loc = cb.new_local(MirTy::Ptr);
-            let dy_loc = cb.new_local(MirTy::Ptr);
-            cb.params = vec![
-                (t_loc, MirTy::F64),
-                (y_loc, MirTy::Ptr),
-                (dy_loc, MirTy::Ptr),
-            ];
-            let res_vec = cb.new_local(MirTy::Ptr);
-            cb.emit(MirInst::Call {
-                dst: Some(res_vec),
-                callee: user_fn.clone(),
-                args: vec![t_loc, y_loc],
-            });
-            if let Some(n_fields) = known_len {
-                for i in 0..n_fields {
-                    let idx = cb.new_local(MirTy::I64);
-                    cb.emit(MirInst::ConstInt {
-                        dst: idx,
+            Pattern::Tuple(pats, _) => {
+                let elem_tys = match ty {
+                    Ty::Tuple(ts) => ts,
+                    _ => vec![Ty::float_dimless(); pats.len()],
+                };
+                for (i, p) in pats.iter().enumerate() {
+                    let ety = elem_tys
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_else(Ty::float_dimless);
+                    let mty = self.ctx.mir_ty_of(&ety);
+                    let get_sym = match mty {
+                        MirTy::F64 => "sci_tuple_get_f64",
+                        MirTy::I64 => "sci_tuple_get_i64",
+                        _ => "sci_tuple_get_ptr",
+                    };
+                    let iloc = self.new_local(MirTy::I64);
+                    self.emit(MirInst::ConstInt {
+                        dst: iloc,
                         val: i as i64,
                     });
-                    let val = cb.new_local(MirTy::F64);
-                    cb.emit(MirInst::RuntimeCall {
-                        dst: Some(val),
-                        symbol: "sci_vec_get".into(),
-                        args: vec![res_vec, idx],
-                        ret_ty: MirTy::F64,
+                    let dst = self.new_local(mty);
+                    self.emit(MirInst::RuntimeCall {
+                        dst: Some(dst),
+                        symbol: get_sym.into(),
+                        args: vec![val, iloc],
+                        ret_ty: mty,
                     });
-                    cb.emit(MirInst::RuntimeCall {
-                        dst: None,
-                        symbol: "sci_vec_set".into(),
-                        args: vec![dy_loc, idx, val],
-                        ret_ty: MirTy::Void,
-                    });
+                    self.bind_pattern(p, dst, ety);
                 }
-            } else {
-                // Dynamic-length Vec state: copy all elements `0..sci_vec_len(res_vec)`
-                let n_loc = cb.new_local(MirTy::I64);
-                cb.emit(MirInst::RuntimeCall {
-                    dst: Some(n_loc),
-                    symbol: "sci_vec_len".into(),
-                    args: vec![res_vec],
-                    ret_ty: MirTy::I64,
-                });
-                let i_var = cb.new_local(MirTy::I64);
-                cb.emit(MirInst::ConstInt { dst: i_var, val: 0 });
-                let head_bb = cb.new_block();
-                let body_bb = cb.new_block();
-                let exit_bb = cb.new_block();
-                cb.terminate(MirTerm::Jump(head_bb));
-
-                cb.switch_to(head_bb);
-                let cond = cb.new_local(MirTy::Bool);
-                cb.emit(MirInst::Binary {
-                    dst: cond,
-                    op: MirBinOp::ILt,
-                    lhs: i_var,
-                    rhs: n_loc,
-                });
-                cb.terminate(MirTerm::Branch {
-                    cond,
-                    then_bb: body_bb,
-                    else_bb: exit_bb,
-                });
-
-                cb.switch_to(body_bb);
-                let val = cb.new_local(MirTy::F64);
-                cb.emit(MirInst::RuntimeCall {
-                    dst: Some(val),
-                    symbol: "sci_vec_get".into(),
-                    args: vec![res_vec, i_var],
-                    ret_ty: MirTy::F64,
-                });
-                cb.emit(MirInst::RuntimeCall {
-                    dst: None,
-                    symbol: "sci_vec_set".into(),
-                    args: vec![dy_loc, i_var, val],
-                    ret_ty: MirTy::Void,
-                });
-                let one = cb.new_local(MirTy::I64);
-                cb.emit(MirInst::ConstInt { dst: one, val: 1 });
-                let next_i = cb.new_local(MirTy::I64);
-                cb.emit(MirInst::Binary {
-                    dst: next_i,
-                    op: MirBinOp::IAdd,
-                    lhs: i_var,
-                    rhs: one,
-                });
-                cb.emit(MirInst::Copy {
-                    dst: i_var,
-                    src: next_i,
-                });
-                cb.terminate(MirTerm::Jump(head_bb));
-
-                cb.switch_to(exit_bb);
             }
-            cb.terminate(MirTerm::Return(None));
-            let cb_fn = cb.finish();
-            self.ctx.ode_callbacks.push(cb_fn);
-            cb_name
+            _ => {}
+        }
+    }
+
+    /// Lower a call to any `LoweredFnSig` (package fn, `extern "C" fn`, `impl` method, or user fn),
+    /// handling named-argument reordering and evaluating default parameter expressions generically.
+    fn emit_sig_call(
+        &mut self,
+        sig: &LoweredFnSig,
+        recv: Option<LocalId>,
+        args: &[CallArg],
+        override_ret: Option<Ty>,
+    ) -> Option<(LocalId, Ty)> {
+        let mut arg_locals = Vec::with_capacity(sig.params.len() + usize::from(recv.is_some()));
+        if let Some(r) = recv {
+            arg_locals.push(r);
+        }
+
+        // Resolve each parameter slot: named arg -> positional arg -> parameter default expression
+        for (idx, param) in sig.params.iter().enumerate() {
+            let expr_opt = args
+                .iter()
+                .find(|a| a.name.as_deref() == Some(param.name.as_str()))
+                .map(|a| &a.value)
+                .or_else(|| args.get(idx).filter(|a| a.name.is_none()).map(|a| &a.value))
+                .or(param.default.as_ref());
+            if let Some(e) = expr_opt {
+                if let Some((mut loc, ty)) = self.lower_expr(e) {
+                    if let Some(expected_ty) = sig.param_tys.get(idx) {
+                        if matches!(expected_ty, Ty::Float(_) | Ty::DimFloat(_)) {
+                            loc = self.ensure_f64(loc, &ty);
+                        }
+                    }
+                    arg_locals.push(loc);
+                }
+            }
+        }
+
+        let ret_ty = override_ret
+            .filter(|t| *t != Ty::Error && !matches!(t, Ty::Float(d) if d.is_dimensionless() && sig.ret_ty != Ty::float_dimless()))
+            .unwrap_or_else(|| sig.ret_ty.clone());
+        let ret_mty = self.ctx.mir_ty_of(&sig.ret_ty);
+        let dst = if ret_mty == MirTy::Void {
+            None
         } else {
-            return None;
+            Some(self.new_local(ret_mty))
         };
 
-        let rtol = self.new_local(MirTy::F64);
-        let atol = self.new_local(MirTy::F64);
-        self.emit(MirInst::ConstFloat {
-            dst: rtol,
-            val: 1e-8,
-        });
-        self.emit(MirInst::ConstFloat {
-            dst: atol,
-            val: 1e-10,
-        });
-
-        let dst = self.new_local(MirTy::Ptr);
-        self.emit(MirInst::OdeSolve {
-            dst,
-            rhs_fn_name,
-            y0: y0_ptr,
-            t0,
-            t1,
-            rtol,
-            atol,
-        });
-        Some((dst, inferred_ty))
+        if let Some(sym) = &sig.extern_symbol {
+            self.emit(MirInst::RuntimeCall {
+                dst,
+                symbol: sym.clone(),
+                args: arg_locals,
+                ret_ty: ret_mty,
+            });
+        } else {
+            self.emit(MirInst::Call {
+                dst,
+                callee: sig.mir_name.clone(),
+                args: arg_locals,
+            });
+        }
+        dst.map(|d| (d, ret_ty))
     }
 
     fn lower_print_arg(&mut self, expr: &Expr) {

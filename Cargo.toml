@@ -9,15 +9,16 @@ members = [
     "crates/sciscript-units",
     "crates/sciscript-ty",
     "crates/sciscript-mir",
-    "crates/sciscript-linalg",
-    "crates/sciscript-ode",
-    "crates/sciscript-signal",
-    "crates/sciscript-plot",
     "crates/sciscript-rt",
     "crates/sciscript-codegen",
     "crates/sciscript-driver",
     "crates/sciscript-lsp",
     "crates/sciscript-cli",
+    "stdlib",
+    "stdlib/linalg",
+    "stdlib/ode",
+    "stdlib/signal",
+    "stdlib/plot",
 ]
 
 [workspace.package]
@@ -25,7 +26,7 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
-# Internal crates
+# Compiler & core runtime crates
 sciscript-span = { path = "crates/sciscript-span" }
 sciscript-diag = { path = "crates/sciscript-diag" }
 sciscript-lexer = { path = "crates/sciscript-lexer" }
@@ -34,14 +35,17 @@ sciscript-parser = { path = "crates/sciscript-parser" }
 sciscript-units = { path = "crates/sciscript-units" }
 sciscript-ty = { path = "crates/sciscript-ty" }
 sciscript-mir = { path = "crates/sciscript-mir" }
-sciscript-linalg = { path = "crates/sciscript-linalg" }
-sciscript-ode = { path = "crates/sciscript-ode" }
-sciscript-signal = { path = "crates/sciscript-signal" }
-sciscript-plot = { path = "crates/sciscript-plot" }
 sciscript-rt = { path = "crates/sciscript-rt" }
 sciscript-codegen = { path = "crates/sciscript-codegen" }
 sciscript-driver = { path = "crates/sciscript-driver" }
 sciscript-lsp = { path = "crates/sciscript-lsp" }
+
+# Standard library packages (`stdlib/`)
+sciscript-stdlib = { path = "stdlib" }
+sciscript-linalg = { path = "stdlib/linalg" }
+sciscript-ode = { path = "stdlib/ode" }
+sciscript-signal = { path = "stdlib/signal" }
+sciscript-plot = { path = "stdlib/plot" }
 
 # External crates
 indexmap = "2"

@@ -1,24 +1,25 @@
-//! Canonical registry of all SciScript builtins, stdlib modules, functions, constants, and type members.
+//! Registry of core compiler-intrinsic builtins and dynamic query helpers over
+//! package-defined modules, types, methods, fields, and constants in `CheckedProgram`.
 //!
-//! This module is the **single source of truth** shared by both the compiler (`sciscript-ty`)
-//! and the Language Server (`sciscript-lsp`) so hover documentation, signature help,
-//! completions, and static type checking stay completely in sync.
+//! Notice: standard-library packages (`std.plot`, `std.ode`, `std.signal`, `std.stats`,
+//! `std.linalg`, `std.rng`, `std.consts`, `std.parallel`, and any user packages) are
+//! **NOT** defined here — they live in `.sci` package files and are queried dynamically
+//! from `CheckedProgram`.
 
 use crate::{CheckedProgram, Ty};
 
-/// Canonical signature and documentation for a builtin or stdlib function.
+/// Signature and documentation for a core compiler-intrinsic function.
 #[derive(Copy, Clone, Debug)]
 pub struct BuiltinSig {
     pub name: &'static str,
     pub params: &'static [&'static str],
     pub ret: &'static str,
     pub doc: &'static str,
-    /// True for global builtins (`sin`, `dot`, `print`, ...); false for module-qualified (`ode.solve`, ...).
+    /// True for global builtins (`sin`, `dot`, `print`, ...); false for intrinsic modules (`ad.deriv`).
     pub is_global: bool,
 }
 
 impl BuiltinSig {
-    /// Format as a canonical SciScript function signature (`fn name(p1, p2) -> ret`).
     pub fn format_signature(&self) -> String {
         if self.ret == "()" {
             format!("fn {}({})", self.name, self.params.join(", "))
@@ -28,7 +29,15 @@ impl BuiltinSig {
     }
 }
 
-/// Canonical metadata for a SciScript standard-library module (`use std.<name>`).
+/// Owned signature info returned by dynamic lookup (covers both core intrinsics and `.sci` packages).
+#[derive(Clone, Debug)]
+pub struct ResolvedSig {
+    pub label: String,
+    pub params: Vec<String>,
+    pub doc: String,
+}
+
+/// Metadata for a core compiler-intrinsic module (`std.ad`).
 #[derive(Copy, Clone, Debug)]
 pub struct ModuleInfo {
     pub name: &'static str,
@@ -36,7 +45,7 @@ pub struct ModuleInfo {
     pub doc: &'static str,
 }
 
-/// Canonical metadata for a built-in constant (`PI`, `TAU`, `E`, `consts.G`, ...).
+/// Metadata for a built-in global constant (`PI`, `TAU`, `E`).
 #[derive(Copy, Clone, Debug)]
 pub struct BuiltinConst {
     pub name: &'static str,
@@ -44,7 +53,7 @@ pub struct BuiltinConst {
     pub doc: &'static str,
 }
 
-/// Canonical definition for a method or field on a built-in type or stdlib handle.
+/// Definition for a method or field on a primitive built-in type (`Vec`, `Mat`, `Str`, `Bytes`, `Complex`).
 #[derive(Copy, Clone, Debug)]
 pub struct TypeMemberDef {
     pub type_name: &'static str,
@@ -56,7 +65,6 @@ pub struct TypeMemberDef {
 }
 
 impl TypeMemberDef {
-    /// Short method/field signature for completion `detail`.
     pub fn format_detail(&self) -> String {
         match self.kind {
             MemberKind::Method | MemberKind::Function => {
@@ -71,7 +79,6 @@ impl TypeMemberDef {
         }
     }
 
-    /// Full qualified signature for hover and signature help.
     pub fn format_signature(&self) -> String {
         match self.kind {
             MemberKind::Method | MemberKind::Function => {
@@ -114,43 +121,12 @@ pub enum MemberKind {
     Module,
 }
 
-pub const STD_MODULES: &[ModuleInfo] = &[
-    ModuleInfo {
-        name: "ad",
-        path: "std.ad",
-        doc: "Compiler-native forward-mode automatic differentiation (`ad.deriv`, `ad.grad`) preserving SI physical units.",
-    },
-    ModuleInfo {
-        name: "consts",
-        path: "std.consts",
-        doc: "Physical and fundamental constants with SI units (`G`, `C`, `G_0`, `H`, `HBAR`, `K_B`, `R_GAS`, `E_CHARGE`).",
-    },
-    ModuleInfo {
-        name: "ode",
-        path: "std.ode",
-        doc: "Ordinary differential equation solvers (`ode.solve`) using adaptive Dormand-Prince RK45 integration.",
-    },
-    ModuleInfo {
-        name: "parallel",
-        path: "std.parallel",
-        doc: "Data-parallel vector operations (`parallel.map`).",
-    },
-    ModuleInfo {
-        name: "plot",
-        path: "std.plot",
-        doc: "2D scientific plotting powered by `ruviz` (`plot.figure`), supporting `.svg`, `.png`, `.pdf`, and `.html` export.",
-    },
-    ModuleInfo {
-        name: "signal",
-        path: "std.signal",
-        doc: "Signal processing primitives (`signal.fft_mag`).",
-    },
-    ModuleInfo {
-        name: "stats",
-        path: "std.stats",
-        doc: "Descriptive statistics preserving SI physical units (`stats.mean`, `stats.std`).",
-    },
-];
+/// Compiler-intrinsic modules only (everything else comes from `.sci` package files).
+pub const CORE_MODULES: &[ModuleInfo] = &[ModuleInfo {
+    name: "ad",
+    path: "std.ad",
+    doc: "Compiler-native forward-mode automatic differentiation (`ad.deriv`, `ad.grad`) preserving SI physical units.",
+}];
 
 pub const BUILTIN_CONSTS: &[BuiltinConst] = &[
     BuiltinConst {
@@ -167,49 +143,6 @@ pub const BUILTIN_CONSTS: &[BuiltinConst] = &[
         name: "E",
         ty: "float",
         doc: "Euler's number e ≈ 2.718281828459045.",
-    },
-];
-
-pub const PHYSICAL_CONSTS: &[BuiltinConst] = &[
-    BuiltinConst {
-        name: "G",
-        ty: "float[m^3/(kg*s^2)]",
-        doc: "Newtonian constant of gravitation (6.67430e-11 m³/(kg·s²)).",
-    },
-    BuiltinConst {
-        name: "C",
-        ty: "float[m/s]",
-        doc: "Speed of light in vacuum (299,792,458 m/s).",
-    },
-    BuiltinConst {
-        name: "G_0",
-        ty: "float[m/s^2]",
-        doc: "Standard acceleration of gravity (9.80665 m/s²).",
-    },
-    BuiltinConst {
-        name: "H",
-        ty: "float[J*s]",
-        doc: "Planck constant (6.62607015e-34 J·s).",
-    },
-    BuiltinConst {
-        name: "HBAR",
-        ty: "float[J*s]",
-        doc: "Reduced Planck constant ħ = h / (2π) (1.054571817e-34 J·s).",
-    },
-    BuiltinConst {
-        name: "K_B",
-        ty: "float[J/K]",
-        doc: "Boltzmann constant (1.380649e-23 J/K).",
-    },
-    BuiltinConst {
-        name: "R_GAS",
-        ty: "float[J/(mol*K)]",
-        doc: "Molar gas constant (8.314462618 J/(mol·K)).",
-    },
-    BuiltinConst {
-        name: "E_CHARGE",
-        ty: "float[A*s]",
-        doc: "Elementary charge (1.602176634e-19 C).",
     },
 ];
 
@@ -370,7 +303,7 @@ pub const BUILTINS: &[BuiltinSig] = &[
         doc: "Returns the maximum element of vector or matrix `v`.",
         is_global: true,
     },
-    // Vector & linear algebra builtins
+    // Vector & linear algebra intrinsics
     BuiltinSig {
         name: "dot",
         params: &["a: Vec<float[D1], N>", "b: Vec<float[D2], N>"],
@@ -420,7 +353,7 @@ pub const BUILTINS: &[BuiltinSig] = &[
         doc: "Allocates a one-initialized vector of length `n`.",
         is_global: true,
     },
-    // Standard library module functions
+    // Compiler-intrinsic forward-mode AD
     BuiltinSig {
         name: "ad.deriv",
         params: &["f: fn(float[X]) -> float[Y]", "x: float[X]"],
@@ -435,227 +368,10 @@ pub const BUILTINS: &[BuiltinSig] = &[
         doc: "Vectorized forward-mode gradient of a scalar function with respect to `x`.",
         is_global: false,
     },
-    BuiltinSig {
-        name: "ode.solve",
-        params: &[
-            "rhs: fn(float[s], Vec<float, N>) -> Vec<float, N>",
-            "y0: Vec<float, N>",
-            "t_span: (float[s], float[s])",
-        ],
-        ret: "OdeSolution",
-        doc: "Adaptive Dormand-Prince RK45 ODE integrator returning `OdeSolution` (`sol.t`, `sol.y[i]`).",
-        is_global: false,
-    },
-    BuiltinSig {
-        name: "plot.figure",
-        params: &["title?: str", "width?: int", "height?: int"],
-        ret: "Figure",
-        doc: "Creates a 2D scientific figure powered by `ruviz` (exportable to `.svg`, `.png`, `.pdf`, or `.html`).",
-        is_global: false,
-    },
-    BuiltinSig {
-        name: "signal.fft_mag",
-        params: &["x: Vec<float, ?>"],
-        ret: "Vec<float, ?>",
-        doc: "Computes the FFT magnitude spectrum of real signal `x`.",
-        is_global: false,
-    },
-    BuiltinSig {
-        name: "stats.mean",
-        params: &["x: Vec<float[D], ?>"],
-        ret: "float[D]",
-        doc: "Computes the arithmetic mean of `x`, preserving physical units.",
-        is_global: false,
-    },
-    BuiltinSig {
-        name: "stats.std",
-        params: &["x: Vec<float[D], ?>"],
-        ret: "float[D]",
-        doc: "Computes the standard deviation of `x`, preserving physical units.",
-        is_global: false,
-    },
-    BuiltinSig {
-        name: "parallel.map",
-        params: &["v: Vec<T, ?>", "f: fn(T) -> U"],
-        ret: "Vec<U, ?>",
-        doc: "Applies `f` to every element of `v` in parallel.",
-        is_global: false,
-    },
 ];
 
+/// Members of primitive language types only (package types come from `CheckedProgram`).
 pub const TYPE_MEMBERS: &[TypeMemberDef] = &[
-    // OdeSolution
-    TypeMemberDef {
-        type_name: "OdeSolution",
-        name: "t",
-        params: &[],
-        ret: "Vec<float[s], ?>",
-        doc: "Adaptive time grid sampled by the ODE solver.",
-        kind: MemberKind::Field,
-    },
-    TypeMemberDef {
-        type_name: "OdeSolution",
-        name: "y",
-        params: &[],
-        ret: "Vec<Vec<float, ?>, ?>",
-        doc: "State component trajectories; index `sol.y[i]` for state component `i`.",
-        kind: MemberKind::Field,
-    },
-    // Figure
-    TypeMemberDef {
-        type_name: "Figure",
-        name: "line",
-        params: &["x: Vec<float, ?>", "y: Vec<float, ?>", "label?: str"],
-        ret: "()",
-        doc: "Adds a 2D line series to the figure.",
-        kind: MemberKind::Method,
-    },
-    TypeMemberDef {
-        type_name: "Figure",
-        name: "scatter",
-        params: &["x: Vec<float, ?>", "y: Vec<float, ?>", "label?: str"],
-        ret: "()",
-        doc: "Adds a 2D scatter plot series to the figure.",
-        kind: MemberKind::Method,
-    },
-    TypeMemberDef {
-        type_name: "Figure",
-        name: "xlabel",
-        params: &["label: str"],
-        ret: "()",
-        doc: "Sets the x-axis label text.",
-        kind: MemberKind::Method,
-    },
-    TypeMemberDef {
-        type_name: "Figure",
-        name: "ylabel",
-        params: &["label: str"],
-        ret: "()",
-        doc: "Sets the y-axis label text.",
-        kind: MemberKind::Method,
-    },
-    TypeMemberDef {
-        type_name: "Figure",
-        name: "title",
-        params: &["title: str"],
-        ret: "()",
-        doc: "Sets the figure title.",
-        kind: MemberKind::Method,
-    },
-    TypeMemberDef {
-        type_name: "Figure",
-        name: "legend",
-        params: &[],
-        ret: "()",
-        doc: "Displays the plot legend for labeled series.",
-        kind: MemberKind::Method,
-    },
-    TypeMemberDef {
-        type_name: "Figure",
-        name: "size",
-        params: &["width: int", "height: int"],
-        ret: "()",
-        doc: "Sets the output image dimensions in pixels (`width`, `height`, minimum 64×64).",
-        kind: MemberKind::Method,
-    },
-    TypeMemberDef {
-        type_name: "Figure",
-        name: "show",
-        params: &["block?: bool"],
-        ret: "()",
-        doc: "Opens an interactive plot window (zoom, pan, box-zoom, Esc reset, Cmd/Ctrl+S save PNG) using `sciscript`. Defaults to blocking (`block: true`); pass `false` to return immediately. Open windows are waited on when the script ends and close if the parent process is killed.",
-        kind: MemberKind::Method,
-    },
-    TypeMemberDef {
-        type_name: "Figure",
-        name: "save",
-        params: &["path: str"],
-        ret: "()",
-        doc: "Renders and saves the figure to disk. Output format is chosen by extension: `.svg`, `.png`, `.pdf`, or `.html`.",
-        kind: MemberKind::Method,
-    },
-    TypeMemberDef {
-        type_name: "Figure",
-        name: "axes",
-        params: &[],
-        ret: "Axes",
-        doc: "Returns the plotting axes handle for this figure.",
-        kind: MemberKind::Method,
-    },
-    // Axes
-    TypeMemberDef {
-        type_name: "Axes",
-        name: "line",
-        params: &["x: Vec<float, ?>", "y: Vec<float, ?>", "label?: str"],
-        ret: "()",
-        doc: "Adds a 2D line series to the axes.",
-        kind: MemberKind::Method,
-    },
-    TypeMemberDef {
-        type_name: "Axes",
-        name: "scatter",
-        params: &["x: Vec<float, ?>", "y: Vec<float, ?>", "label?: str"],
-        ret: "()",
-        doc: "Adds a 2D scatter plot series to the axes.",
-        kind: MemberKind::Method,
-    },
-    TypeMemberDef {
-        type_name: "Axes",
-        name: "xlabel",
-        params: &["label: str"],
-        ret: "()",
-        doc: "Sets the x-axis label text.",
-        kind: MemberKind::Method,
-    },
-    TypeMemberDef {
-        type_name: "Axes",
-        name: "ylabel",
-        params: &["label: str"],
-        ret: "()",
-        doc: "Sets the y-axis label text.",
-        kind: MemberKind::Method,
-    },
-    TypeMemberDef {
-        type_name: "Axes",
-        name: "title",
-        params: &["title: str"],
-        ret: "()",
-        doc: "Sets the axes title.",
-        kind: MemberKind::Method,
-    },
-    TypeMemberDef {
-        type_name: "Axes",
-        name: "legend",
-        params: &[],
-        ret: "()",
-        doc: "Displays the plot legend for labeled series.",
-        kind: MemberKind::Method,
-    },
-    TypeMemberDef {
-        type_name: "Axes",
-        name: "size",
-        params: &["width: int", "height: int"],
-        ret: "()",
-        doc: "Sets the output image dimensions in pixels (`width`, `height`, minimum 64×64).",
-        kind: MemberKind::Method,
-    },
-    TypeMemberDef {
-        type_name: "Axes",
-        name: "show",
-        params: &["block?: bool"],
-        ret: "()",
-        doc: "Opens an interactive plot window (zoom, pan, box-zoom, Esc reset, Cmd/Ctrl+S save PNG) using `sciscript`. Defaults to blocking (`block: true`); pass `false` to return immediately. Open windows are waited on when the script ends and close if the parent process is killed.",
-        kind: MemberKind::Method,
-    },
-    TypeMemberDef {
-        type_name: "Axes",
-        name: "save",
-        params: &["path: str"],
-        ret: "()",
-        doc: "Renders and saves the figure to disk. Output format is chosen by extension: `.svg`, `.png`, `.pdf`, or `.html`.",
-        kind: MemberKind::Method,
-    },
-    // Built-in containers & math types
     TypeMemberDef {
         type_name: "Vec",
         name: "len",
@@ -726,21 +442,8 @@ pub fn lookup_builtin(name: &str) -> Option<&'static BuiltinSig> {
     BUILTINS.iter().find(|b| b.name == name)
 }
 
-pub fn lookup_module(name: &str) -> Option<&'static ModuleInfo> {
-    let canonical = if name == "c" { "consts" } else { name };
-    STD_MODULES.iter().find(|m| m.name == canonical)
-}
-
 pub fn lookup_const(name: &str) -> Option<&'static BuiltinConst> {
     BUILTIN_CONSTS.iter().find(|c| c.name == name)
-}
-
-pub fn lookup_physical_const(name: &str) -> Option<&'static BuiltinConst> {
-    PHYSICAL_CONSTS.iter().find(|c| c.name == name)
-}
-
-pub fn std_modules() -> &'static [ModuleInfo] {
-    STD_MODULES
 }
 
 pub fn global_builtins() -> impl Iterator<Item = &'static BuiltinSig> {
@@ -750,6 +453,7 @@ pub fn global_builtins() -> impl Iterator<Item = &'static BuiltinSig> {
 pub fn builtin_type_key(ty: &Ty) -> Option<&str> {
     match ty {
         Ty::Handle(h) if !h.starts_with("mod:") => Some(h.as_str()),
+        Ty::Struct(s) | Ty::Enum(s) => Some(s.as_str()),
         Ty::Vec(_, _) => Some("Vec"),
         Ty::Str => Some("Str"),
         Ty::Bytes => Some("Bytes"),
@@ -765,24 +469,104 @@ pub fn lookup_type_member_by_name(type_name: &str, member: &str) -> Option<&'sta
         .find(|m| m.type_name == type_name && m.name == member)
 }
 
-pub fn lookup_type_member(ty: &Ty, member: &str) -> Option<&'static TypeMemberDef> {
+/// Resolve a callable signature from either core intrinsics or loaded `.sci` packages.
+pub fn resolve_callable_sig(name: &str, checked: &CheckedProgram) -> Option<ResolvedSig> {
+    if let Some(sig) = lookup_builtin(name) {
+        return Some(ResolvedSig {
+            label: sig.format_signature(),
+            params: sig.params.iter().map(|s| s.to_string()).collect(),
+            doc: sig.doc.to_string(),
+        });
+    }
+    if let Some((mod_name, fn_name)) = name.split_once('.') {
+        if let Some(m) = checked.resolve_module(mod_name) {
+            if let Some(c) = m.functions.get(fn_name) {
+                let qualified = format!("{}.{}", m.name, fn_name);
+                return Some(ResolvedSig {
+                    label: c.format_signature(&qualified),
+                    params: c.format_params(),
+                    doc: c.doc.clone().unwrap_or_default(),
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Resolve a method signature on a type from either loaded `.sci` packages/user `impl`s or primitive intrinsics.
+pub fn resolve_method_sig(ty: &Ty, method: &str, checked: &CheckedProgram) -> Option<ResolvedSig> {
     let key = builtin_type_key(ty)?;
-    lookup_type_member_by_name(key, member)
+    if let Some(c) = checked.lookup_method(key, method) {
+        let qualified = format!("{key}.{method}");
+        return Some(ResolvedSig {
+            label: c.format_signature(&qualified),
+            params: c.format_params(),
+            doc: c.doc.clone().unwrap_or_default(),
+        });
+    }
+    let def = lookup_type_member_by_name(key, method)?;
+    Some(ResolvedSig {
+        label: def.format_signature(),
+        params: def.params.iter().map(|s| s.to_string()).collect(),
+        doc: def.doc.to_string(),
+    })
+}
+
+/// Check whether `name` is a known module (either a core intrinsic module or a loaded `.sci` package).
+pub fn is_known_module(name: &str, checked: &CheckedProgram) -> bool {
+    CORE_MODULES.iter().any(|m| m.name == name) || checked.resolve_module(name).is_some()
+}
+
+/// All modules available in the program (core intrinsic modules + all loaded `.sci` packages).
+pub fn all_modules(checked: &CheckedProgram) -> Vec<MemberInfo> {
+    let mut out: Vec<MemberInfo> = CORE_MODULES
+        .iter()
+        .map(|m| MemberInfo {
+            name: m.name.to_string(),
+            detail: format!("module {}", m.path),
+            doc: Some(m.doc.to_string()),
+            kind: MemberKind::Module,
+        })
+        .collect();
+    for m in checked.modules.values() {
+        out.push(MemberInfo {
+            name: m.name.clone(),
+            detail: format!("module {}", m.full_path()),
+            doc: m.doc.clone(),
+            kind: MemberKind::Module,
+        });
+    }
+    out
 }
 
 /// Format markdown hover documentation for any recorded `builtin_refs` key:
-/// - Global/module functions (`sin`, `ode.solve`, `plot.figure`, ...)
-/// - Type methods & fields (`Figure.save`, `Figure.line`, `OdeSolution.t`, `Vec.len`, ...)
-/// - Built-in & physical constants (`PI`, `consts.G`, ...)
-/// - Stdlib modules (`mod:plot`, `mod:ode`, ...)
-pub fn format_builtin_hover(key: &str) -> String {
+/// - Global/module functions (`sin`, `ad.deriv`, `ode.solve`, `plot.figure`, ...)
+/// - Type methods & fields (`Figure.save`, `OdeSolution.t`, `Vec.len`, ...)
+/// - Built-in & package constants (`PI`, `consts.G`, ...)
+/// - Modules (`mod:plot`, `mod:ode`, `mod:ad`, ...)
+pub fn format_hover(key: &str, checked: &CheckedProgram) -> String {
     if let Some(sig) = lookup_builtin(key) {
         return format!("```sciscript\n{}\n```\n\n{}", sig.format_signature(), sig.doc);
     }
     if let Some(mod_name) = key.strip_prefix("mod:") {
-        if let Some(m) = lookup_module(mod_name) {
-            let members = module_members(m.name);
+        if let Some(m) = CORE_MODULES.iter().find(|m| m.name == mod_name) {
+            let members = module_members(m.name, checked);
             let mut out = format!("```sciscript\nmodule {}\n```\n\n{}", m.path, m.doc);
+            if !members.is_empty() {
+                let list: Vec<String> = members.iter().map(|x| format!("`{}`", x.name)).collect();
+                out.push_str("\n\nMembers: ");
+                out.push_str(&list.join(", "));
+            }
+            return out;
+        }
+        if let Some(m) = checked.resolve_module(mod_name) {
+            let members = module_members(&m.name, checked);
+            let doc = m.doc.as_deref().unwrap_or("");
+            let mut out = if doc.is_empty() {
+                format!("```sciscript\nmodule {}\n```", m.full_path())
+            } else {
+                format!("```sciscript\nmodule {}\n```\n\n{doc}", m.full_path())
+            };
             if !members.is_empty() {
                 let list: Vec<String> = members.iter().map(|x| format!("`{}`", x.name)).collect();
                 out.push_str("\n\nMembers: ");
@@ -795,19 +579,42 @@ pub fn format_builtin_hover(key: &str) -> String {
     if let Some(c) = lookup_const(key) {
         return format!("```sciscript\nconst {}: {}\n```\n\n{}", c.name, c.ty, c.doc);
     }
-    if let Some(cname) = key
-        .strip_prefix("consts.")
-        .or_else(|| key.strip_prefix("c."))
-    {
-        if let Some(c) = lookup_physical_const(cname) {
-            return format!(
-                "```sciscript\nconst consts.{}: {}\n```\n\n{}",
-                c.name, c.ty, c.doc
-            );
+    if let Some((prefix, member)) = key.split_once('.') {
+        // 1. Loaded package module function or constant (`plot.figure`, `consts.G`, ...)
+        if let Some(m) = checked.resolve_module(prefix) {
+            if let Some(f) = m.functions.get(member) {
+                let sig = f.format_signature(&format!("{}.{}", m.name, member));
+                return match &f.doc {
+                    Some(d) if !d.is_empty() => format!("```sciscript\n{sig}\n```\n\n{d}"),
+                    _ => format!("```sciscript\n{sig}\n```"),
+                };
+            }
+            if let Some(c) = m.consts.get(member) {
+                let head = format!("const {}.{}: {}", m.name, c.name, c.ty);
+                return match &c.doc {
+                    Some(d) if !d.is_empty() => format!("```sciscript\n{head}\n```\n\n{d}"),
+                    _ => format!("```sciscript\n{head}\n```"),
+                };
+            }
         }
-    }
-    if let Some((type_name, member)) = key.split_once('.') {
-        if let Some(def) = lookup_type_member_by_name(type_name, member) {
+        // 2. Package / user `impl` method (`Figure.save`, `Axes.show`, ...)
+        if let Some(c) = checked.lookup_method(prefix, member) {
+            let sig = c.format_signature(&format!("{prefix}.{member}"));
+            return match &c.doc {
+                Some(d) if !d.is_empty() => format!("```sciscript\n{sig}\n```\n\n{d}"),
+                _ => format!("```sciscript\n{sig}\n```"),
+            };
+        }
+        // 3. `extern type` field (`OdeSolution.t`, `OdeSolution.y`, ...)
+        if let Some(f) = checked.lookup_extern_field(prefix, member) {
+            let head = format!("(field) {prefix}.{}: {}", f.name, f.ty);
+            return match &f.doc {
+                Some(d) if !d.is_empty() => format!("```sciscript\n{head}\n```\n\n{d}"),
+                _ => format!("```sciscript\n{head}\n```"),
+            };
+        }
+        // 4. Primitive intrinsic type member (`Vec.len`, `Mat.T`, ...)
+        if let Some(def) = lookup_type_member_by_name(prefix, member) {
             return format!(
                 "```sciscript\n{}\n```\n\n{}",
                 def.format_signature(),
@@ -818,9 +625,9 @@ pub fn format_builtin_hover(key: &str) -> String {
     format!("```sciscript\nfn {key}(...)\n```")
 }
 
-pub fn module_members(module_name: &str) -> Vec<MemberInfo> {
+pub fn module_members(module_name: &str, checked: &CheckedProgram) -> Vec<MemberInfo> {
     if module_name == "std" {
-        return STD_MODULES
+        let mut out: Vec<MemberInfo> = CORE_MODULES
             .iter()
             .map(|m| MemberInfo {
                 name: m.name.to_string(),
@@ -829,18 +636,38 @@ pub fn module_members(module_name: &str) -> Vec<MemberInfo> {
                 kind: MemberKind::Module,
             })
             .collect();
+        for m in checked.modules.values() {
+            if m.path.first().map(String::as_str) == Some("std") {
+                out.push(MemberInfo {
+                    name: m.name.clone(),
+                    detail: format!("module {}", m.full_path()),
+                    doc: m.doc.clone(),
+                    kind: MemberKind::Module,
+                });
+            }
+        }
+        return out;
     }
 
-    if module_name == "consts" || module_name == "c" {
-        return PHYSICAL_CONSTS
-            .iter()
-            .map(|c| MemberInfo {
-                name: c.name.to_string(),
+    if let Some(m) = checked.resolve_module(module_name) {
+        let mut out = Vec::new();
+        for (fname, f) in &m.functions {
+            out.push(MemberInfo {
+                name: fname.clone(),
+                detail: f.format_signature(&format!("{}.{}", m.name, fname)),
+                doc: f.doc.clone(),
+                kind: MemberKind::Function,
+            });
+        }
+        for (cname, c) in &m.consts {
+            out.push(MemberInfo {
+                name: cname.clone(),
                 detail: c.ty.to_string(),
-                doc: Some(c.doc.to_string()),
+                doc: c.doc.clone(),
                 kind: MemberKind::Constant,
-            })
-            .collect();
+            });
+        }
+        return out;
     }
 
     let prefix = format!("{module_name}.");
@@ -862,28 +689,60 @@ pub fn module_members(module_name: &str) -> Vec<MemberInfo> {
 pub fn type_members(ty: &Ty, checked: &CheckedProgram) -> Vec<MemberInfo> {
     match ty {
         Ty::Struct(sname) => {
-            let Some(info) = checked.structs.get(sname) else {
-                return Vec::new();
-            };
-            info.fields
-                .iter()
-                .map(|(fname, fty)| {
+            let mut out = Vec::new();
+            if let Some(info) = checked.structs.get(sname) {
+                for (fname, fty) in &info.fields {
                     let doc = info
                         .field_symbols
                         .get(fname)
                         .and_then(|&sid| checked.symbol(sid).doc.clone());
-                    MemberInfo {
+                    out.push(MemberInfo {
                         name: fname.clone(),
                         detail: fty.to_string(),
                         doc,
                         kind: MemberKind::Field,
-                    }
-                })
-                .collect()
+                    });
+                }
+            }
+            if let Some(methods) = checked.methods.get(sname) {
+                for (mname, m) in methods {
+                    out.push(MemberInfo {
+                        name: mname.clone(),
+                        detail: m.format_detail(),
+                        doc: m.doc.clone(),
+                        kind: MemberKind::Method,
+                    });
+                }
+            }
+            out
         }
         Ty::Handle(h) if h.starts_with("mod:") => {
             let mod_name = h.strip_prefix("mod:").unwrap_or("");
-            module_members(mod_name)
+            module_members(mod_name, checked)
+        }
+        Ty::Handle(h) => {
+            let mut out = Vec::new();
+            if let Some(et) = checked.extern_types.get(h) {
+                for (fname, f) in &et.fields {
+                    out.push(MemberInfo {
+                        name: fname.clone(),
+                        detail: f.ty.to_string(),
+                        doc: f.doc.clone(),
+                        kind: MemberKind::Field,
+                    });
+                }
+            }
+            if let Some(methods) = checked.methods.get(h) {
+                for (mname, m) in methods {
+                    out.push(MemberInfo {
+                        name: mname.clone(),
+                        detail: m.format_detail(),
+                        doc: m.doc.clone(),
+                        kind: MemberKind::Method,
+                    });
+                }
+            }
+            out
         }
         Ty::Complex(d) => {
             let fty = Ty::Float(*d).to_string();

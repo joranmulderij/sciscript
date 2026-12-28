@@ -27,7 +27,7 @@ impl CompiledJit {
         let ptr = self.module.get_finalized_function(id);
         let f: extern "C" fn() = unsafe { std::mem::transmute(ptr) };
         f();
-        sciscript_rt::sci_plot_wait_all();
+        sciscript_rt::sci_rt_run_exit_hooks();
         Ok(())
     }
 
@@ -81,6 +81,15 @@ impl CompiledJit {
 
 /// Compile a `MirModule` to executable in-memory native machine code via Cranelift JIT.
 pub fn compile_jit(mir: &MirModule) -> Result<CompiledJit, String> {
+    compile_jit_with_symbols(mir, &[])
+}
+
+/// Compile a `MirModule` to executable in-memory native machine code via Cranelift JIT,
+/// registering `extra_symbols` (e.g., from `sciscript-stdlib` or custom packages) alongside core runtime symbols.
+pub fn compile_jit_with_symbols(
+    mir: &MirModule,
+    extra_symbols: &[(&'static str, *const u8)],
+) -> Result<CompiledJit, String> {
     let mut flag_builder = settings::builder();
     flag_builder
         .set("opt_level", "speed")
@@ -92,6 +101,9 @@ pub fn compile_jit(mir: &MirModule) -> Result<CompiledJit, String> {
 
     let mut jit_builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     for (sym, ptr) in sciscript_rt::jit_symbols() {
+        jit_builder.symbol(sym, ptr);
+    }
+    for &(sym, ptr) in extra_symbols {
         jit_builder.symbol(sym, ptr);
     }
 
@@ -273,23 +285,7 @@ fn emit_module<M: Module>(
                             ptr_ty,
                         )?;
                     }
-                    MirInst::OdeSolve { .. } => {
-                        declare_rt_sym(
-                            module,
-                            &mut rt_cache,
-                            "sci_ode_solve_rk45",
-                            &[
-                                MirTy::Ptr,
-                                MirTy::Ptr,
-                                MirTy::F64,
-                                MirTy::F64,
-                                MirTy::F64,
-                                MirTy::F64,
-                            ],
-                            MirTy::Ptr,
-                            ptr_ty,
-                        )?;
-                    }
+                    MirInst::FnAddr { .. } => {}
                     MirInst::Unary { op, .. } => {
                         if let Some(sym) = unary_rt_symbol(*op) {
                             declare_rt_sym(
@@ -423,12 +419,12 @@ fn emit_module<M: Module>(
             .map_err(|e| format!("codegen error in `{}`: {e:?}", f.name))?;
     }
 
-    // 4. For AOT executable, emit C `main() -> i32` calling `sci_user_main()` then `sci_plot_wait_all()`
+    // 4. For AOT executable, emit C `main() -> i32` calling `sci_user_main()` then `sci_rt_run_exit_hooks()`
     if emit_c_main_wrapper {
         if let Some(&user_main_id) = func_ids.get("main") {
-            let wait_sig = module.make_signature();
-            let wait_id = module
-                .declare_function("sci_plot_wait_all", Linkage::Import, &wait_sig)
+            let exit_sig = module.make_signature();
+            let exit_id = module
+                .declare_function("sci_rt_run_exit_hooks", Linkage::Import, &exit_sig)
                 .map_err(|e| e.to_string())?;
 
             ctx.clear();
@@ -444,8 +440,8 @@ fn emit_module<M: Module>(
             builder.switch_to_block(entry);
             let fref = module.declare_func_in_func(user_main_id, builder.func);
             builder.ins().call(fref, &[]);
-            let wait_ref = module.declare_func_in_func(wait_id, builder.func);
-            builder.ins().call(wait_ref, &[]);
+            let exit_ref = module.declare_func_in_func(exit_id, builder.func);
+            builder.ins().call(exit_ref, &[]);
             let zero = builder.ins().iconst(types::I32, 0);
             builder.ins().return_(&[zero]);
             builder.seal_all_blocks();
@@ -654,31 +650,12 @@ fn emit_inst<M: Module>(
                 }
             }
         }
-        MirInst::OdeSolve {
-            dst,
-            rhs_fn_name,
-            y0,
-            t0,
-            t1,
-            rtol,
-            atol,
-        } => {
-            let cb_fid = func_ids[rhs_fn_name];
-            let cb_ref = module.declare_func_in_func(cb_fid, builder.func);
-            let cb_addr = builder.ins().func_addr(ptr_ty, cb_ref);
-            let args = [
-                cb_addr,
-                use_v(builder, *y0),
-                use_v(builder, *t0),
-                use_v(builder, *t1),
-                use_v(builder, *rtol),
-                use_v(builder, *atol),
-            ];
-            let ode_fid = rt_cache["sci_ode_solve_rk45"];
-            let ode_ref = module.declare_func_in_func(ode_fid, builder.func);
-            let call = builder.ins().call(ode_ref, &args);
-            let res = builder.inst_results(call)[0];
-            def_v(builder, *dst, res);
+        MirInst::FnAddr { dst, name } => {
+            if let Some(&fid) = func_ids.get(name) {
+                let fref = module.declare_func_in_func(fid, builder.func);
+                let addr = builder.ins().func_addr(ptr_ty, fref);
+                def_v(builder, *dst, addr);
+            }
         }
     }
 }

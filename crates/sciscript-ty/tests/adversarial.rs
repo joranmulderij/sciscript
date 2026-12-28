@@ -1,14 +1,39 @@
 //! Adversarial test suite designed to stress-test and break `sciscript-ty`.
 
+use sciscript_ast::PackageSource;
 use sciscript_parser::parse;
-use sciscript_span::SourceMap;
-use sciscript_ty::{check, CheckedProgram, SymbolKind, Ty};
+use sciscript_span::{FileId, SourceMap};
+use sciscript_ty::{check_with_packages, CheckedProgram, SymbolKind, Ty};
+
+fn test_stdlib_packages() -> Vec<PackageSource> {
+    let defs: &[(&[&str], &str)] = &[
+        (&["std", "ode"], include_str!("../../../stdlib/ode/ode.sci")),
+        (&["std", "plot"], include_str!("../../../stdlib/plot/plot.sci")),
+        (&["std", "signal"], include_str!("../../../stdlib/signal/signal.sci")),
+        (&["std", "stats"], include_str!("../../../stdlib/signal/stats.sci")),
+        (&["std", "consts"], include_str!("../../../stdlib/consts/consts.sci")),
+    ];
+    defs.iter()
+        .enumerate()
+        .map(|(idx, (path, src))| {
+            let (program, diags) = parse(FileId(100 + idx as u32), src);
+            assert!(!diags.has_errors(), "failed to parse {:?}: {:?}", path, diags);
+            PackageSource {
+                path: path.iter().map(|s| (*s).to_string()).collect(),
+                name: path.last().unwrap().to_string(),
+                doc: None,
+                program,
+            }
+        })
+        .collect()
+}
 
 fn run_check(src: &str) -> (CheckedProgram, Vec<String>, bool) {
     let mut sm = SourceMap::new();
     let fid = sm.add_file("test.sci", src);
     let (prog, mut diags) = parse(fid, src);
-    let (checked, ty_diags) = check(&prog);
+    let pkgs = test_stdlib_packages();
+    let (checked, ty_diags) = check_with_packages(&prog, &pkgs);
     diags.extend(ty_diags);
     let has_errors = diags.has_errors();
     let msgs: Vec<String> = diags
@@ -759,13 +784,13 @@ fn main() { let sol = ode.solve(rhs, y0: [1.0, 0.0], t_span: (0.0 [m], 5.0 [m]))
 "#,
         "(float[s], float[s])",
     );
-    // Non-Vec y0
+    // Non-Vec y0 (generic const `N` inferred as `2` from `rhs`)
     assert_errors(
         r#"
 use std.ode
 fn rhs(t: float[s], y: Vec<float, 2>) -> Vec<float, 2> { y }
 fn main() { let sol = ode.solve(rhs, y0: 42.0, t_span: (0.0 [s], 5.0 [s])) }
 "#,
-        "Vec<float, N>",
+        "Vec<float, 2>",
     );
 }
