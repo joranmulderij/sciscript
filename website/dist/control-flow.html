@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Functions, Control Flow &amp; Modules — SciScript Docs</title>
+  <meta name="description" content="Functions, named and default arguments, pipes (|&gt;), if/while/for loops, match pattern matching, set-builder comprehensions, and auto-discovered use imports." />
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
+  <script>
+    (function () {
+      var saved = localStorage.getItem("sciscript-theme");
+      var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+    })();
+  </script>
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body class="page-docs">
+  <header class="site-header">
+    <div class="header-left">
+      <button class="menu-btn" id="menu-toggle" type="button" aria-label="Toggle navigation">&#9776;</button>
+      <a class="brand" href="index.html">
+        <img src="assets/icon.svg" alt="" width="28" height="28" class="brand-icon brand-icon-dark" />
+        <img src="assets/icon-light.svg" alt="" width="28" height="28" class="brand-icon brand-icon-light" />
+        <span class="brand-wordmark">Sci<span class="brand-accent">Script</span></span>
+        <span class="version-pill">v0.1</span>
+      </a>
+      <nav class="top-nav" aria-label="Primary">
+        <a class="top-nav-link" href="index.html">Home</a><a class="top-nav-link" href="tour.html">Tour</a><a class="top-nav-link" href="syntax.html">Reference</a><a class="top-nav-link" href="stdlib.html">Stdlib</a><a class="top-nav-link" href="examples.html">Examples</a><a class="top-nav-link" href="architecture.html">Architecture</a>
+      </nav>
+    </div>
+    <div class="header-right">
+      <button class="search-trigger" id="search-open" type="button" aria-label="Search documentation">
+        <span class="label">Search docs...</span>
+        <span class="kbd">&#8984;K</span>
+      </button>
+      <button class="theme-btn" id="theme-toggle" type="button" aria-label="Toggle color theme">Theme</button>
+    </div>
+  </header>
+
+  <div class="layout">
+  <nav class="sidebar" id="sidebar" aria-label="Documentation navigation">
+    <div class="nav-group"><div class="nav-group-title">Getting Started</div><a class="nav-link" href="tour.html">Language Tour</a></div><div class="nav-group"><div class="nav-group-title">Language Reference</div><a class="nav-link" href="syntax.html">Syntax &amp; Grammar</a><a class="nav-link" href="types.html">Types, Mutability &amp; Memory</a><a class="nav-link" href="units.html">Physical Units &amp; Dimensions</a><a class="nav-link" href="tensors.html">Vectors, Matrices &amp; Broadcasting</a><a class="nav-link active" href="control-flow.html">Functions, Control Flow &amp; Modules</a></div><div class="nav-group"><div class="nav-group-title">Scientific Computing</div><a class="nav-link" href="autodiff.html">Autodiff &amp; ODE Solvers</a><a class="nav-link" href="stdlib.html">Builtins &amp; Standard Library</a><a class="nav-link" href="packages-ffi.html">Packages &amp; Native Rust FFI</a></div><div class="nav-group"><div class="nav-group-title">Examples, Tooling &amp; Internals</div><a class="nav-link" href="examples.html">Examples Gallery</a><a class="nav-link" href="tooling.html">CLI, REPL, LSP &amp; VS Code</a><a class="nav-link" href="architecture.html">Compiler Architecture</a></div>
+  </nav>
+
+  <div class="main-wrap">
+    <main class="content">
+      <div class="page-eyebrow">Language Reference</div>
+      <h1>Functions, Control Flow &amp; Modules</h1>
+      <p class="lead">Clean expression-oriented control flow, ergonomic function calls with named/default parameters, and zero-config local module discovery.</p>
+      <h2 id="functions-call-conventions">Functions &amp; Call Conventions<a class="heading-anchor" href="#functions-call-conventions" aria-label="Link to section">#</a></h2>
+<p>Functions can use either a curly-brace block or the single-expression <code>= expr</code> shorthand. Parameters may specify default values and be passed positionally or by name (<code>param: value</code>):</p>
+<div class="code-block"><div class="code-header"><span>sciscript</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">fn</span> <span class="tok-fn">square</span>(x: <span class="tok-ty">float</span>) <span class="tok-op">-&gt;</span> <span class="tok-ty">float</span> = x * x
+
+<span class="tok-kw">fn</span> <span class="tok-fn">stagnation_temp</span>(t: <span class="tok-ty">float</span><span class="tok-unit">[K]</span>, mach: <span class="tok-ty">float</span>, gamma: <span class="tok-ty">float</span> = <span class="tok-num">1.4</span>) <span class="tok-op">-&gt;</span> <span class="tok-ty">float</span><span class="tok-unit">[K]</span> {
+    t * (<span class="tok-num">1.0</span> + <span class="tok-num">0.5</span> * (gamma - <span class="tok-num">1.0</span>) * mach^<span class="tok-num">2</span>)
+}
+
+<span class="tok-kw">fn</span> <span class="tok-fn">main</span>() {
+    <span class="tok-kw">let</span> t0_air = <span class="tok-fn">stagnation_temp</span>(<span class="tok-num">288.15</span> <span class="tok-unit">[K]</span>, <span class="tok-num">2.0</span>)
+    <span class="tok-kw">let</span> t0_he  = <span class="tok-fn">stagnation_temp</span>(<span class="tok-num">288.15</span> <span class="tok-unit">[K]</span>, mach: <span class="tok-num">2.0</span>, gamma: <span class="tok-num">1.66</span>)
+    <span class="tok-fn">print</span>(<span class="tok-str">&quot;Air: ${t0_air:.2f} K, He: ${t0_he:.2f} K&quot;</span>)
+}</code></pre></div>
+<h3 id="mutable-parameters-function-pointers">Mutable Parameters &amp; Function Pointers<a class="heading-anchor" href="#mutable-parameters-function-pointers" aria-label="Link to section">#</a></h3>
+<ul><li>Mark parameters <code>mut</code> to mutate a caller&#39;s <code>var</code> container in place:</li></ul>
+<div class="code-block"><div class="code-header"><span>sciscript</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">fn</span> <span class="tok-fn">reset_first</span>(<span class="tok-kw">mut</span> v: <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">float</span>, ?&gt;) {
+    v[<span class="tok-num">0</span>] = <span class="tok-num">0.0</span>
+}</code></pre></div>
+<ul><li>Named top-level functions can be passed as first-class C-ABI function pointers to APIs like <code>ode.solve(osc_rhs, ...)</code> or <code>ad.deriv(f, x)</code>.</li></ul>
+<h2 id="pipe-operator">Pipe Operator (<code>|&gt;</code>)<a class="heading-anchor" href="#pipe-operator" aria-label="Link to section">#</a></h2>
+<p>The left-associative pipe operator feeds the left value as the <strong>first argument</strong> of the right-hand call:</p>
+<div class="code-block"><div class="code-header"><span>sciscript</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">let</span> result = <span class="tok-num">4.0</span>
+    <span class="tok-op">|&gt;</span> sqrt
+    <span class="tok-op">|&gt;</span> <span class="tok-fn">scale</span>(factor: <span class="tok-num">3.0</span>)   <span class="tok-com">// equivalent to scale(sqrt(4.0), factor: 3.0)</span></code></pre></div>
+<p>Notice from the <a href="syntax.html#operator-precedence-associativity">precedence table</a> that <code>|&gt;</code> binds looser than arithmetic and ranges, and tighter than comparisons and logical operators.</p>
+<h2 id="control-flow">Control Flow<a class="heading-anchor" href="#control-flow" aria-label="Link to section">#</a></h2>
+<h3 id="if-else-if-else-expressions"><code>if</code> / <code>else if</code> / <code>else</code> Expressions<a class="heading-anchor" href="#if-else-if-else-expressions" aria-label="Link to section">#</a></h3>
+<p><code>if</code> is an expression; branches with matching types produce a value (widening <code>Const</code> and <code>Dynamic</code> container shapes to <code>Dynamic</code> if needed):</p>
+<div class="code-block"><div class="code-header"><span>sciscript</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">let</span> label = <span class="tok-kw">if</span> temp <span class="tok-kw">in</span> <span class="tok-unit">[degC]</span> &gt; <span class="tok-num">100.0</span> {
+    <span class="tok-str">&quot;steam&quot;</span>
+} <span class="tok-kw">else</span> <span class="tok-kw">if</span> temp <span class="tok-kw">in</span> <span class="tok-unit">[degC]</span> &gt; <span class="tok-num">0.0</span> {
+    <span class="tok-str">&quot;liquid&quot;</span>
+} <span class="tok-kw">else</span> {
+    <span class="tok-str">&quot;ice&quot;</span>
+}</code></pre></div>
+<h3 id="while-and-for-loops"><code>while</code> and <code>for</code> Loops<a class="heading-anchor" href="#while-and-for-loops" aria-label="Link to section">#</a></h3>
+<p><code>while</code> loops run while a <code>bool</code> condition holds. <code>for</code> loops iterate over integer ranges (<code>a..b</code> exclusive, <code>a..=b</code> inclusive) and support <code>break</code> and <code>continue</code>:</p>
+<div class="code-block"><div class="code-header"><span>sciscript</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">var</span> acc = <span class="tok-num">0.0</span>
+<span class="tok-kw">for</span> i <span class="tok-kw">in</span> <span class="tok-num">1</span>..=<span class="tok-num">10</span> {
+    <span class="tok-kw">if</span> i % <span class="tok-num">2</span> == <span class="tok-num">0</span> {
+        <span class="tok-kw">continue</span>
+    }
+    acc += <span class="tok-num">1.0</span> / (i <span class="tok-kw">as</span> <span class="tok-ty">float</span>)
+}</code></pre></div>
+<div class="callout warn"><div class="callout-title">Current `for` iterator scope</div><p>In <code>v0.1</code>, <code>for</code> loops lower integer ranges (<code>a..b</code>, <code>a..=b</code>). To traverse a vector <code>v</code>, iterate over indices <code>for i in 0..v.len() { ... v[i] ... }</code>.</p>
+</div>
+<h3 id="assertions">Assertions<a class="heading-anchor" href="#assertions" aria-label="Link to section">#</a></h3>
+<p>Use <code>assert</code> with an optional failure message for invariants and <code>@test</code> functions:</p>
+<div class="code-block"><div class="code-header"><span>sciscript</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">assert</span> <span class="tok-fn">abs</span>(<span class="tok-fn">norm</span>(u) - <span class="tok-num">1.0</span>) &lt; <span class="tok-num">1e-9</span>, <span class="tok-str">&quot;vector must be normalized&quot;</span></code></pre></div>
+<h2 id="pattern-matching-match">Pattern Matching (<code>match</code>)<a class="heading-anchor" href="#pattern-matching-match" aria-label="Link to section">#</a></h2>
+<p><code>match</code> is an expression supporting wildcard (<code>_</code>), identifier bindings, integer/bool/string literals, tuple destructuring, and <code>if</code> arm guards:</p>
+<div class="code-block"><div class="code-header"><span>sciscript</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">fn</span> <span class="tok-fn">quadrant</span>(x: <span class="tok-ty">int</span>, y: <span class="tok-ty">int</span>) <span class="tok-op">-&gt;</span> <span class="tok-ty">str</span> {
+    <span class="tok-kw">match</span> (x, y) {
+        (<span class="tok-num">0</span>, <span class="tok-num">0</span>) <span class="tok-op">=&gt;</span> <span class="tok-str">&quot;origin&quot;</span>
+        (a, b) <span class="tok-kw">if</span> a &gt; <span class="tok-num">0</span> &amp;&amp; b &gt; <span class="tok-num">0</span> <span class="tok-op">=&gt;</span> <span class="tok-str">&quot;Q1&quot;</span>
+        (a, b) <span class="tok-kw">if</span> a &lt; <span class="tok-num">0</span> &amp;&amp; b &gt; <span class="tok-num">0</span> <span class="tok-op">=&gt;</span> <span class="tok-str">&quot;Q2&quot;</span>
+        _ <span class="tok-op">=&gt;</span> <span class="tok-str">&quot;other&quot;</span>
+    }
+}</code></pre></div>
+<h2 id="comprehensions-set-builder-syntax">Comprehensions (Set-Builder Syntax)<a class="heading-anchor" href="#comprehensions-set-builder-syntax" aria-label="Link to section">#</a></h2>
+<p>Build vectors concisely with single-generator range comprehensions and optional filter predicates:</p>
+<div class="code-block"><div class="code-header"><span>sciscript</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">let</span> squares = [(i * i) <span class="tok-kw">as</span> <span class="tok-ty">float</span> | i <span class="tok-kw">in</span> <span class="tok-num">0</span>..<span class="tok-num">10</span>]
+<span class="tok-kw">let</span> evens   = [i <span class="tok-kw">as</span> <span class="tok-ty">float</span> | i <span class="tok-kw">in</span> <span class="tok-num">0</span>..<span class="tok-num">20</span>, i % <span class="tok-num">2</span> == <span class="tok-num">0</span>]</code></pre></div>
+<h2 id="modules-visibility-imports-use-pub">Modules, Visibility &amp; Imports (<code>use</code> / <code>pub</code>)<a class="heading-anchor" href="#modules-visibility-imports-use-pub" aria-label="Link to section">#</a></h2>
+<p>Every module — including <code>std.*</code> packages (except compiler-intrinsic <code>ad</code>) — is imported explicitly with <code>use</code>. Declarations default to module-private and are exported with <code>pub</code>.</p>
+<div class="code-block"><div class="code-header"><span>sciscript</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">use</span> std.ode
+<span class="tok-kw">use</span> std.plot <span class="tok-kw">as</span> plt
+<span class="tok-kw">use</span> std.consts.G_0
+<span class="tok-kw">use</span> std.consts.{G, C}
+<span class="tok-kw">use</span> thermo.{<span class="tok-kw">self</span>, STD_PRESSURE, STD_TEMP}</code></pre></div>
+<h3 id="automatic-local-module-discovery">Automatic Local Module Discovery<a class="heading-anchor" href="#automatic-local-module-discovery" aria-label="Link to section">#</a></h3>
+<p>When you write <code>use foo.bar</code> (any non-<code>std</code> path), the compiler automatically searches relative to the entry file (and LSP workspace root) in order:</p>
+<ol><li><code>&lt;dir&gt;/foo/bar.sci</code></li><li><code>&lt;dir&gt;/foo/bar/bar.sci</code></li><li><code>&lt;dir&gt;/foo/bar/mod.sci</code></li></ol>
+<p>You can also map custom package paths explicitly via <code>--pkg name=path.sci</code>. See <a href="packages-ffi.html">Packages &amp; Native Rust FFI</a> for multi-file and Rust-backed packages.</p>
+
+      <div class="page-nav"><div><a href="tensors.html"><div class="dir">&larr; Previous</div><div class="title">Vectors, Matrices &amp; Broadcasting</div></a></div><div class="next"><a href="autodiff.html"><div class="dir">Next &rarr;</div><div class="title">Autodiff &amp; ODE Solvers</div></a></div></div>
+      <footer class="doc-footer">SciScript v0.1 — Built from Markdown &amp; TOML by sciscript-sitegen (Rust + sciscript-lexer).</footer>
+    </main>
+  </div>
+
+  <aside class="toc" id="toc" aria-label="On this page">
+    <div class="toc-title">On this page</div><a href="#functions-call-conventions">Functions &amp; Call Conventions</a><a href="#mutable-parameters-function-pointers" class="toc-h3">Mutable Parameters &amp; Function Pointers</a><a href="#pipe-operator">Pipe Operator (|&gt;)</a><a href="#control-flow">Control Flow</a><a href="#if-else-if-else-expressions" class="toc-h3">if / else if / else Expressions</a><a href="#while-and-for-loops" class="toc-h3">while and for Loops</a><a href="#assertions" class="toc-h3">Assertions</a><a href="#pattern-matching-match">Pattern Matching (match)</a><a href="#comprehensions-set-builder-syntax">Comprehensions (Set-Builder Syntax)</a><a href="#modules-visibility-imports-use-pub">Modules, Visibility &amp; Imports (use / pub)</a><a href="#automatic-local-module-discovery" class="toc-h3">Automatic Local Module Discovery</a>
+  </aside>
+</div>
+
+
+  <div class="search-backdrop" id="search-backdrop" aria-hidden="true">
+    <div class="search-modal" role="dialog" aria-modal="true" aria-label="Search documentation">
+      <div class="search-input-wrap">
+        <input class="search-input" id="search-input" type="text" placeholder="Search units, tensors, autodiff, ODEs, stdlib, CLI..." autocomplete="off" />
+        <span class="kbd">ESC</span>
+      </div>
+      <div class="search-results" id="search-results"></div>
+    </div>
+  </div>
+
+  <script src="assets/search-index.js"></script>
+  <script src="assets/site.js"></script>
+</body>
+</html>

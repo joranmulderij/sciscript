@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Physical Units &amp; Dimensions — SciScript Docs</title>
+  <meta name="description" content="First-class compile-time dimensional analysis using an 8-axis rational exponent algebra, SI prefixes, affine temperature scales, and custom dim/unit declarations." />
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
+  <script>
+    (function () {
+      var saved = localStorage.getItem("sciscript-theme");
+      var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+    })();
+  </script>
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body class="page-docs">
+  <header class="site-header">
+    <div class="header-left">
+      <button class="menu-btn" id="menu-toggle" type="button" aria-label="Toggle navigation">&#9776;</button>
+      <a class="brand" href="index.html">
+        <img src="assets/icon.svg" alt="" width="28" height="28" class="brand-icon brand-icon-dark" />
+        <img src="assets/icon-light.svg" alt="" width="28" height="28" class="brand-icon brand-icon-light" />
+        <span class="brand-wordmark">Sci<span class="brand-accent">Script</span></span>
+        <span class="version-pill">v0.1</span>
+      </a>
+      <nav class="top-nav" aria-label="Primary">
+        <a class="top-nav-link" href="index.html">Home</a><a class="top-nav-link" href="tour.html">Tour</a><a class="top-nav-link" href="syntax.html">Reference</a><a class="top-nav-link" href="stdlib.html">Stdlib</a><a class="top-nav-link" href="examples.html">Examples</a><a class="top-nav-link" href="architecture.html">Architecture</a>
+      </nav>
+    </div>
+    <div class="header-right">
+      <button class="search-trigger" id="search-open" type="button" aria-label="Search documentation">
+        <span class="label">Search docs...</span>
+        <span class="kbd">&#8984;K</span>
+      </button>
+      <button class="theme-btn" id="theme-toggle" type="button" aria-label="Toggle color theme">Theme</button>
+    </div>
+  </header>
+
+  <div class="layout">
+  <nav class="sidebar" id="sidebar" aria-label="Documentation navigation">
+    <div class="nav-group"><div class="nav-group-title">Getting Started</div><a class="nav-link" href="tour.html">Language Tour</a></div><div class="nav-group"><div class="nav-group-title">Language Reference</div><a class="nav-link" href="syntax.html">Syntax &amp; Grammar</a><a class="nav-link" href="types.html">Types, Mutability &amp; Memory</a><a class="nav-link active" href="units.html">Physical Units &amp; Dimensions</a><a class="nav-link" href="tensors.html">Vectors, Matrices &amp; Broadcasting</a><a class="nav-link" href="control-flow.html">Functions, Control Flow &amp; Modules</a></div><div class="nav-group"><div class="nav-group-title">Scientific Computing</div><a class="nav-link" href="autodiff.html">Autodiff &amp; ODE Solvers</a><a class="nav-link" href="stdlib.html">Builtins &amp; Standard Library</a><a class="nav-link" href="packages-ffi.html">Packages &amp; Native Rust FFI</a></div><div class="nav-group"><div class="nav-group-title">Examples, Tooling &amp; Internals</div><a class="nav-link" href="examples.html">Examples Gallery</a><a class="nav-link" href="tooling.html">CLI, REPL, LSP &amp; VS Code</a><a class="nav-link" href="architecture.html">Compiler Architecture</a></div>
+  </nav>
+
+  <div class="main-wrap">
+    <main class="content">
+      <div class="page-eyebrow">Language Reference</div>
+      <h1>Physical Units &amp; Dimensions</h1>
+      <p class="lead">Every physical quantity is checked across arithmetic, matrices, linear solves, and derivatives at compile time — and erased completely to raw IEEE-754 doubles.</p>
+      <h2 id="8-axis-rational-dimension-algebra">8-Axis Rational Dimension Algebra<a class="heading-anchor" href="#8-axis-rational-dimension-algebra" aria-label="Link to section">#</a></h2>
+<p>Internally, <code>sciscript-units</code> represents every physical dimension as an 8-element reduced rational exponent vector:</p>
+<div class="code-block"><div class="code-header"><span>text</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">[ Length (m), Mass (kg), Time (s), Current (A), Temp (K), Amount (mol), Luminosity (cd), Angle (rad) ]</code></pre></div>
+<p>Because exponents are exact fractions (<code>Ratio { num, den }</code>), operations like <code>sqrt(float[m^2/s^2]) -&gt; float[m/s]</code> and spectral densities such as <code>float[V * Hz^(-1/2)]</code> work natively without rounding drift.</p>
+<h2 id="syntax-annotating-attaching-converting">Syntax: Annotating, Attaching &amp; Converting<a class="heading-anchor" href="#syntax-annotating-attaching-converting" aria-label="Link to section">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Form</th><th>Example</th><th>Meaning</th></tr></thead><tbody><tr><td>Type annotation</td><td><code>v: float[m/s]</code>, <code>Vec&lt;float[N], 3&gt;</code></td><td>Declares required physical dimension (no space before <code>[</code>)</td></tr><tr><td>Value attachment</td><td><code>9.81 [m/s^2]</code>, <code>6371.0 [km]</code></td><td>Scales value into canonical SI (<code>6.371e6</code> m); <strong>requires whitespace before <code>[</code></strong></td></tr><tr><td>Matrix / Vector attachment</td><td><code>[1.0, 2.0; 3.0, 4.0] [N/m]</code></td><td>Attaches unit to every element of a container literal</td></tr><tr><td>Conversion / stripping</td><td><code>u in [mm]</code>, <code>t in [degC]</code></td><td>Verifies dimension matches, converts from SI, returns <strong>dimensionless</strong> <code>float</code> (or container)</td></tr></tbody></table></div>
+<div class="code-block"><div class="code-header"><span>sciscript</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">let</span> distance = <span class="tok-num">1.5</span> <span class="tok-unit">[km]</span>           <span class="tok-com">// stored in canonical SI: 1500.0 (float[m])</span>
+<span class="tok-kw">let</span> elapsed  = <span class="tok-num">2.0</span> <span class="tok-unit">[min]</span>          <span class="tok-com">// stored in canonical SI: 120.0  (float[s])</span>
+<span class="tok-kw">let</span> speed    = distance / elapsed <span class="tok-com">// inferred: float[m/s]</span>
+
+<span class="tok-fn">print</span>(<span class="tok-str">&quot;Speed: ${speed in [km/h]:.1f} km/h&quot;</span>)</code></pre></div>
+<div class="callout warn"><div class="callout-title">Always use `in [...]` for conversion</div><p>SciScript converts and strips units via the <code>expr in [unit]</code> operator (there is no <code>.to(...)</code> method). If the target unit has a different dimension, the compiler rejects it with <code>E0201</code>.</p>
+</div>
+<h2 id="dimensional-rules-across-operations">Dimensional Rules Across Operations<a class="heading-anchor" href="#dimensional-rules-across-operations" aria-label="Link to section">#</a></h2>
+<ul><li><strong><code>+</code>, <code>-</code>, comparisons (<code>&lt;</code>, <code>&lt;=</code>, <code>==</code>, ...):</strong> Operands must have identical dimensions.</li><li><strong><code>*</code>, <code>/</code>:</strong> Exponents add or subtract (<code>[N] / [m^2] -&gt; [Pa]</code>, <code>[Hz] * [s] -&gt; 1</code>).</li><li><strong><code>^k</code>:</strong> Constant integer exponents scale the dimension vector (<code>float[m]^3 -&gt; float[m^3]</code>). Raising a dimensional quantity to a non-constant exponent is a compile error (<code>E0201</code>).</li><li><strong><code>sqrt(x)</code>:</strong> Halves every dimension exponent (<code>float[m^2/s^2] -&gt; float[m/s]</code>).</li><li><strong>Transcendentals (<code>sin</code>, <code>cos</code>, <code>tan</code>, <code>exp</code>, <code>ln</code>, <code>log10</code>, ...):</strong> Require dimensionless <code>float</code>.</li><li><strong>Linear solve (<code>A \ b</code>):</strong> Yields <code>dim(b) / dim(A)</code> (e.g., <code>Mat&lt;float[N/m], 3, 3&gt; \ Vec&lt;float[N], 3&gt; -&gt; Vec&lt;float[m], 3&gt;</code>).</li><li><strong>Autodiff (<code>ad.deriv(f, x)</code>):</strong> Yields <code>dim(y) / dim(x)</code> (e.g., differentiating <code>float[m]</code> with respect to <code>float[s]</code> produces <code>float[m/s]</code>).</li></ul>
+<h2 id="built-in-units-prefixes-dimension-aliases">Built-In Units, Prefixes &amp; Dimension Aliases<a class="heading-anchor" href="#built-in-units-prefixes-dimension-aliases" aria-label="Link to section">#</a></h2>
+<h3 id="prefixable-si-units-24">Prefixable SI Units (24)<a class="heading-anchor" href="#prefixable-si-units-24" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Category</th><th>Units</th></tr></thead><tbody><tr><td>Base SI</td><td><code>m</code>, <code>g</code> (<code>kg = 1.0</code>), <code>s</code>, <code>A</code>, <code>K</code>, <code>mol</code>, <code>cd</code>, <code>rad</code></td></tr><tr><td>Mechanical &amp; Energy</td><td><code>N</code>, <code>Pa</code>, <code>J</code>, <code>W</code>, <code>Hz</code>, <code>L</code> (<code>1e-3 m^3</code>), <code>bar</code> (<code>1e5 Pa</code>), <code>eV</code></td></tr><tr><td>Electromagnetic</td><td><code>C</code>, <code>V</code>, <code>Ω</code>, <code>ohm</code>, <code>F</code>, <code>H</code>, <code>T</code>, <code>Wb</code></td></tr></tbody></table></div>
+<h3 id="si-prefixes-14">SI Prefixes (14)<a class="heading-anchor" href="#si-prefixes-14" aria-label="Link to section">#</a></h3>
+<p><code>f</code> (10⁻¹⁵), <code>p</code> (10⁻¹²), <code>n</code> (10⁻⁹), <code>u</code> / <code>µ</code> (10⁻⁶), <code>m</code> (10⁻³), <code>c</code> (10⁻²), <code>d</code> (10⁻¹), <code>h</code> (10²), <code>k</code> (10³), <code>M</code> (10⁶), <code>G</code> (10⁹), <code>T</code> (10¹²), <code>P</code> (10¹⁵).</p>
+<h3 id="convenience-affine-units">Convenience &amp; Affine Units<a class="heading-anchor" href="#convenience-affine-units" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Kind</th><th>Units</th></tr></thead><tbody><tr><td>Dimensionless</td><td><code>1</code></td></tr><tr><td>Time &amp; Angle</td><td><code>min</code>, <code>h</code>, <code>day</code>, <code>deg</code>, <code>rpm</code></td></tr><tr><td>Pressure &amp; Imperial</td><td><code>atm</code>, <code>inch</code>, <code>ft</code>, <code>lbf</code>, <code>psi</code></td></tr><tr><td>Affine Temperature</td><td><code>degC</code> (+273.15 K), <code>degF</code> (× 5/9 + 255.3722… K)</td></tr></tbody></table></div>
+<div class="callout"><div class="callout-title">Affine temperature safety</div><p><code>20.0 [degC]</code> converts to <code>293.15 [K]</code>, and <code>t in [degC]</code> subtracts <code>273.15</code>. Multiplying, dividing, or exponentiating an affine unit (like <code>[degC/s]</code> or <code>[degC^2]</code>) is rejected at compile time to prevent temperature-offset bugs — use <code>[K]</code> for temperature intervals and ratios.</p>
+</div>
+<h3 id="built-in-dimension-aliases-12">Built-In Dimension Aliases (12)<a class="heading-anchor" href="#built-in-dimension-aliases-12" aria-label="Link to section">#</a></h3>
+<p><code>Length</code>, <code>Mass</code>, <code>Time</code>, <code>Temperature</code>, <code>Area</code>, <code>Volume</code>, <code>Velocity</code>, <code>Acceleration</code>, <code>Force</code>, <code>Pressure</code>, <code>Energy</code>, <code>Power</code>.</p>
+<div class="code-block"><div class="code-header"><span>sciscript</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">fn</span> <span class="tok-fn">kinetic_energy</span>(m: <span class="tok-ty">float</span><span class="tok-unit">[Mass]</span>, v: <span class="tok-ty">float</span><span class="tok-unit">[Velocity]</span>) <span class="tok-op">-&gt;</span> <span class="tok-ty">float</span><span class="tok-unit">[Energy]</span> {
+    <span class="tok-num">0.5</span> * m * v^<span class="tok-num">2</span>
+}</code></pre></div>
+<h2 id="custom-dim-and-unit-declarations">Custom <code>dim</code> and <code>unit</code> Declarations<a class="heading-anchor" href="#custom-dim-and-unit-declarations" aria-label="Link to section">#</a></h2>
+<p>Define domain-specific dimension names and conversion factors at module scope:</p>
+<div class="code-block"><div class="code-header"><span>sciscript</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">dim</span> <span class="tok-ty">Stiffness</span> = N/m
+<span class="tok-kw">unit</span> <span class="tok-unit">knot</span> = <span class="tok-num">0.514444</span> <span class="tok-unit">[m/s]</span>
+<span class="tok-kw">unit</span> <span class="tok-unit">nmi</span>  = <span class="tok-num">1852.0</span> <span class="tok-unit">[m]</span>
+
+<span class="tok-kw">fn</span> <span class="tok-fn">flight_time</span>(dist: <span class="tok-ty">float</span><span class="tok-unit">[m]</span>, speed: <span class="tok-ty">float</span><span class="tok-unit">[m/s]</span>) <span class="tok-op">-&gt;</span> <span class="tok-ty">float</span><span class="tok-unit">[s]</span> {
+    dist / speed
+}
+
+<span class="tok-kw">fn</span> <span class="tok-fn">main</span>() {
+    <span class="tok-kw">let</span> t = <span class="tok-fn">flight_time</span>(<span class="tok-num">250.0</span> <span class="tok-unit">[nmi]</span>, <span class="tok-num">450.0</span> <span class="tok-unit">[knot]</span>)
+    <span class="tok-fn">print</span>(<span class="tok-str">&quot;Flight time: ${t in [min]:.1f} min&quot;</span>)
+}</code></pre></div>
+<h2 id="dimension-polymorphic-functions-dim-d">Dimension-Polymorphic Functions (<code>&lt;dim D&gt;</code>)<a class="heading-anchor" href="#dimension-polymorphic-functions-dim-d" aria-label="Link to section">#</a></h2>
+<p>Functions and <code>extern &quot;C&quot; fn</code> bindings can declare <code>&lt;dim D&gt;</code> parameters so a single compiled implementation preserves whatever physical unit the caller supplies — for example <code>std.stats.mean&lt;dim D&gt;</code> and <code>std.stats.std&lt;dim D&gt;</code>:</p>
+<div class="code-block"><div class="code-header"><span>sciscript</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">use</span> std.stats
+
+<span class="tok-kw">fn</span> <span class="tok-fn">main</span>() {
+    <span class="tok-kw">let</span> speeds    = [<span class="tok-num">10.0</span>, <span class="tok-num">12.0</span>, <span class="tok-num">14.0</span>] <span class="tok-unit">[m/s]</span>
+    <span class="tok-kw">let</span> pressures = [<span class="tok-num">100.0</span>, <span class="tok-num">102.0</span>, <span class="tok-num">104.0</span>] <span class="tok-unit">[kPa]</span>
+
+    <span class="tok-kw">let</span> avg_v = stats.<span class="tok-fn">mean</span>(speeds)        <span class="tok-com">// inferred: float[m/s]</span>
+    <span class="tok-kw">let</span> avg_p = stats.<span class="tok-fn">mean</span>(pressures)     <span class="tok-com">// inferred: float[Pa]</span>
+    <span class="tok-fn">print</span>(<span class="tok-str">&quot;v = ${avg_v:.1f} m/s, p = ${avg_p in [kPa]:.1f} kPa&quot;</span>)
+}</code></pre></div>
+
+      <div class="page-nav"><div><a href="types.html"><div class="dir">&larr; Previous</div><div class="title">Types, Mutability &amp; Memory</div></a></div><div class="next"><a href="tensors.html"><div class="dir">Next &rarr;</div><div class="title">Vectors, Matrices &amp; Broadcasting</div></a></div></div>
+      <footer class="doc-footer">SciScript v0.1 — Built from Markdown &amp; TOML by sciscript-sitegen (Rust + sciscript-lexer).</footer>
+    </main>
+  </div>
+
+  <aside class="toc" id="toc" aria-label="On this page">
+    <div class="toc-title">On this page</div><a href="#8-axis-rational-dimension-algebra">8-Axis Rational Dimension Algebra</a><a href="#syntax-annotating-attaching-converting">Syntax: Annotating, Attaching &amp; Converting</a><a href="#dimensional-rules-across-operations">Dimensional Rules Across Operations</a><a href="#built-in-units-prefixes-dimension-aliases">Built-In Units, Prefixes &amp; Dimension Aliases</a><a href="#prefixable-si-units-24" class="toc-h3">Prefixable SI Units (24)</a><a href="#si-prefixes-14" class="toc-h3">SI Prefixes (14)</a><a href="#convenience-affine-units" class="toc-h3">Convenience &amp; Affine Units</a><a href="#built-in-dimension-aliases-12" class="toc-h3">Built-In Dimension Aliases (12)</a><a href="#custom-dim-and-unit-declarations">Custom dim and unit Declarations</a><a href="#dimension-polymorphic-functions-dim-d">Dimension-Polymorphic Functions (&lt;dim D&gt;)</a>
+  </aside>
+</div>
+
+
+  <div class="search-backdrop" id="search-backdrop" aria-hidden="true">
+    <div class="search-modal" role="dialog" aria-modal="true" aria-label="Search documentation">
+      <div class="search-input-wrap">
+        <input class="search-input" id="search-input" type="text" placeholder="Search units, tensors, autodiff, ODEs, stdlib, CLI..." autocomplete="off" />
+        <span class="kbd">ESC</span>
+      </div>
+      <div class="search-results" id="search-results"></div>
+    </div>
+  </div>
+
+  <script src="assets/search-index.js"></script>
+  <script src="assets/site.js"></script>
+</body>
+</html>

@@ -4,8 +4,8 @@ fn main() {
     // let b = 2 [m]
     function(a)
     print(a)
-    let a = ['a', 'a']
-    let b = ['b', 'b']
+    let a = 2 [N]
+    let b = 2 [N]
     print(a + b)
 }
 

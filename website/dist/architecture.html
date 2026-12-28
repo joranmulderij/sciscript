@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Compiler Architecture — SciScript Docs</title>
+  <meta name="description" content="Concise overview of SciScript&#39;s Rust compiler pipeline and the high-level methods used across lexing, parsing, dimensional analysis, MIR autodiff, RC insertion, and Cranelift codegen." />
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
+  <script>
+    (function () {
+      var saved = localStorage.getItem("sciscript-theme");
+      var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+    })();
+  </script>
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body class="page-docs">
+  <header class="site-header">
+    <div class="header-left">
+      <button class="menu-btn" id="menu-toggle" type="button" aria-label="Toggle navigation">&#9776;</button>
+      <a class="brand" href="index.html">
+        <img src="assets/icon.svg" alt="" width="28" height="28" class="brand-icon brand-icon-dark" />
+        <img src="assets/icon-light.svg" alt="" width="28" height="28" class="brand-icon brand-icon-light" />
+        <span class="brand-wordmark">Sci<span class="brand-accent">Script</span></span>
+        <span class="version-pill">v0.1</span>
+      </a>
+      <nav class="top-nav" aria-label="Primary">
+        <a class="top-nav-link" href="index.html">Home</a><a class="top-nav-link" href="tour.html">Tour</a><a class="top-nav-link" href="syntax.html">Reference</a><a class="top-nav-link" href="stdlib.html">Stdlib</a><a class="top-nav-link" href="examples.html">Examples</a><a class="top-nav-link active" href="architecture.html">Architecture</a>
+      </nav>
+    </div>
+    <div class="header-right">
+      <button class="search-trigger" id="search-open" type="button" aria-label="Search documentation">
+        <span class="label">Search docs...</span>
+        <span class="kbd">&#8984;K</span>
+      </button>
+      <button class="theme-btn" id="theme-toggle" type="button" aria-label="Toggle color theme">Theme</button>
+    </div>
+  </header>
+
+  <div class="layout">
+  <nav class="sidebar" id="sidebar" aria-label="Documentation navigation">
+    <div class="nav-group"><div class="nav-group-title">Getting Started</div><a class="nav-link" href="tour.html">Language Tour</a></div><div class="nav-group"><div class="nav-group-title">Language Reference</div><a class="nav-link" href="syntax.html">Syntax &amp; Grammar</a><a class="nav-link" href="types.html">Types, Mutability &amp; Memory</a><a class="nav-link" href="units.html">Physical Units &amp; Dimensions</a><a class="nav-link" href="tensors.html">Vectors, Matrices &amp; Broadcasting</a><a class="nav-link" href="control-flow.html">Functions, Control Flow &amp; Modules</a></div><div class="nav-group"><div class="nav-group-title">Scientific Computing</div><a class="nav-link" href="autodiff.html">Autodiff &amp; ODE Solvers</a><a class="nav-link" href="stdlib.html">Builtins &amp; Standard Library</a><a class="nav-link" href="packages-ffi.html">Packages &amp; Native Rust FFI</a></div><div class="nav-group"><div class="nav-group-title">Examples, Tooling &amp; Internals</div><a class="nav-link" href="examples.html">Examples Gallery</a><a class="nav-link" href="tooling.html">CLI, REPL, LSP &amp; VS Code</a><a class="nav-link active" href="architecture.html">Compiler Architecture</a></div>
+  </nav>
+
+  <div class="main-wrap">
+    <main class="content">
+      <div class="page-eyebrow">Internals</div>
+      <h1>Compiler Architecture</h1>
+      <p class="lead">SciScript is a modular Rust compiler backed by Cranelift for both JIT execution and AOT native binaries. Here is the pipeline and the core methods each stage uses.</p>
+      <h2 id="end-to-end-pipeline">End-to-End Pipeline<a class="heading-anchor" href="#end-to-end-pipeline" aria-label="Link to section">#</a></h2>
+<div class="code-block"><div class="code-header"><span>text</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">Source (.sci)
+  │
+  ▼  sciscript-lexer &amp; sciscript-parser    Single-pass scanner + recursive descent / Pratt parser
+AST
+  │
+  ▼  sciscript-driver (packages)           BFS `use` discovery (embedded stdlib + local files + Cargo libs)
+Resolved Module Graph
+  │
+  ▼  sciscript-units &amp; sciscript-ty        8-axis rational unit algebra, shape/bounds &amp; anti-aliasing check
+CheckedProgram  ─────────────────────────▶ Also directly powers `sciscript lsp` (hover, hints, symbols)
+  │
+  ▼  sciscript-mir                         CFG lowering, unit erasure, forward-mode AD synthesis, RC pass
+MirModule
+  │
+  ▼  sciscript-codegen (Cranelift)         SSA Variable construction, opt_level = speed
+  ├── JITModule    ──▶ In-memory native execution (`run`, `test`, `repl`) + `dlopen` native packages
+  └── ObjectModule ──▶ PIC `.o` + system `cc` + `libsciscript_stdlib.a` ──▶ Standalone native binary</code></pre></div>
+<h2 id="high-level-methods-by-stage">High-Level Methods by Stage<a class="heading-anchor" href="#high-level-methods-by-stage" aria-label="Link to section">#</a></h2>
+<h3 id="1-whitespace-aware-lexing-pratt-parsing">1. Whitespace-Aware Lexing &amp; Pratt Parsing<a class="heading-anchor" href="#1-whitespace-aware-lexing-pratt-parsing" aria-label="Link to section">#</a></h3>
+<ul><li><strong>Single-pass lexer (<code>compiler/lexer</code>):</strong> Scans UTF-8 bytes directly and attaches a <code>had_whitespace_before</code> flag to every token. That single bit cleanly separates indexing (<code>a[i]</code>) from physical unit attachment (<code>9.81 [m/s^2]</code>) without grammar ambiguity, while handling nested <code>/* */</code> comments, <code>///</code> doc comments, Unicode math identifiers, and dotted broadcast operators.</li><li><strong>Recursive descent + Pratt expressions (<code>compiler/parser</code>):</strong> Declarations, statements, types, and unit expressions use straightforward recursive descent; expressions use top-down operator precedence (Pratt parsing) with exact binding powers (so <code>^</code> binds tighter than unary <code>-</code> and <code>|&gt;</code> sits cleanly between arithmetic and comparisons). Interpolated <code>${...}</code> strings are re-lexed and parsed with shifted byte spans for accurate diagnostics.</li></ul>
+<h3 id="2-rational-vector-dimensional-analysis-zero-cost-erasure">2. Rational-Vector Dimensional Analysis &amp; Zero-Cost Erasure<a class="heading-anchor" href="#2-rational-vector-dimensional-analysis-zero-cost-erasure" aria-label="Link to section">#</a></h3>
+<ul><li><strong>Algebraic representation (<code>compiler/units</code>):</strong> Every physical dimension is reduced to an 8-element vector of exact rational exponents <code>[L, M, T, I, Θ, N, J, Angle]</code> paired with a linear scale factor and optional affine offset (for <code>degC</code>/<code>degF</code>).</li><li><strong>Compile-time checking:</strong> Addition/subtraction check vector equality; multiplication/division add/subtract exponent vectors; constant integer powers scale them; <code>sqrt</code> halves them; affine units are restricted to non-multiplicative contexts.</li><li><strong>Erasure:</strong> During MIR lowering, all <code>float[Dim]</code> values erase to plain IEEE-754 <code>f64</code>. Unit scale factors and affine offsets are emitted inline only at unit attachment (<code>v [km]</code>) and conversion (<code>v in [mm]</code>) sites — zero runtime unit tags.</li></ul>
+<h3 id="3-unified-semantic-shape-alias-analysis">3. Unified Semantic, Shape &amp; Alias Analysis<a class="heading-anchor" href="#3-unified-semantic-shape-alias-analysis" aria-label="Link to section">#</a></h3>
+<ul><li><strong>Multi-pass checking (<code>compiler/ty</code>):</strong> Pass 1 registers imports, types, <code>dim</code>/<code>unit</code>, and structs; Pass 2 registers function/method signatures; Pass 3 type-checks bodies with local synthesis and single-pass structural unification for <code>&lt;T&gt;</code>, <code>&lt;const N: int&gt;</code>, and <code>&lt;dim D&gt;</code> calls.</li><li><strong>Directional shapes &amp; bounds:</strong> Static (<code>Const(N)</code>) and dynamic (<code>?</code>) dimensions allow widening (<code>Const -&gt; ?</code>) while rejecting unsafe narrowing (<code>E0306</code>), and constant indices on static containers are bounds-checked statically (<code>E0307</code>).</li><li><strong>Immutability anti-aliasing:</strong> Tracks binding mutability across expressions and parameters (<code>E0206</code>), forbidding mutable aliasing of <code>let</code> reference containers without explicit <code>copy</code>/<code>deepcopy</code>.</li><li><strong>Single source of truth for LSP:</strong> The checker records per-span types, unit scales, lexical definitions/references, inlay hints, and call edges in one <code>CheckedProgram</code> shared directly by MIR lowering and <code>sciscript-lsp</code>.</li></ul>
+<h3 id="4-mir-level-forward-mode-autodiff-synthesis">4. MIR-Level Forward-Mode Autodiff Synthesis<a class="heading-anchor" href="#4-mir-level-forward-mode-autodiff-synthesis" aria-label="Link to section">#</a></h3>
+<ul><li><strong>Program transformation (<code>compiler/mir</code>):</strong> Rather than overloading operators at runtime, <code>synthesize_forward_ad</code> clones each <code>ad.deriv(f, x)</code> target&#39;s MIR control-flow graph into a tangent function <code>f__jvp(x, dx)</code>.</li><li><strong>Dual locals in-place:</strong> Every primal <code>f64</code> virtual local is paired with a shadow tangent <code>f64</code> local, and dual-number chain rules are emitted inline alongside the primal instructions — preserving branches and loops with zero heap allocation.</li></ul>
+<h3 id="5-deterministic-reference-counting-0-1">5. Deterministic Reference Counting (<code>+0 / +1</code>)<a class="heading-anchor" href="#5-deterministic-reference-counting-0-1" aria-label="Link to section">#</a></h3>
+<ul><li><strong>Intrusive RC (<code>runtime</code> + <code>compiler/mir</code>):</strong> Heap containers (<code>SciVec</code>, <code>SciMat</code>, <code>SciStr</code>, <code>SciTuple</code>, <code>SciObjVec</code>, <code>@drop</code> <code>SciExtern</code>) share a common <code>RcHeader</code> at offset 0.</li><li><strong>CFG-aware insertion pass:</strong> <code>insert_rc_pass</code> enforces a <code>+0 borrow</code> convention for non-reassigned pointer parameters and <code>+1 owned</code> for locals and return values. It inspects loop membership and single-def/use temporaries to elide redundant retain/release pairs via dead-temporary moves.</li></ul>
+<h3 id="6-unified-cranelift-jit-aot-code-generation">6. Unified Cranelift JIT &amp; AOT Code Generation<a class="heading-anchor" href="#6-unified-cranelift-jit-aot-code-generation" aria-label="Link to section">#</a></h3>
+<ul><li><strong>Single lowering target (<code>compiler/codegen</code>):</strong> Both JIT and AOT translate the same <code>MirModule</code> into Cranelift IR (<code>opt_level = speed</code>), declaring MIR locals as Cranelift <code>Variable</code>s so Cranelift&#39;s SSA builder handles phi insertion across all CFG merges automatically.</li><li><strong>JIT vs. AOT emission:</strong> <code>JITModule</code> links <code>sciscript-rt</code>, <code>sciscript-stdlib</code>, and any auto-built native Cargo packages via <code>dlopen</code>/<code>dlsym</code> for instant <code>run</code>/<code>test</code>/<code>repl</code> execution. <code>ObjectModule</code> emits PIC <code>.o</code> object files wrapped in a C <code>main</code> entry point and invokes the system C compiler (<code>cc</code>) to link a standalone binary.</li></ul>
+
+      <div class="page-nav"><div><a href="tooling.html"><div class="dir">&larr; Previous</div><div class="title">CLI, REPL, LSP &amp; VS Code</div></a></div><div class="next"></div></div>
+      <footer class="doc-footer">SciScript v0.1 — Built from Markdown &amp; TOML by sciscript-sitegen (Rust + sciscript-lexer).</footer>
+    </main>
+  </div>
+
+  <aside class="toc" id="toc" aria-label="On this page">
+    <div class="toc-title">On this page</div><a href="#end-to-end-pipeline">End-to-End Pipeline</a><a href="#high-level-methods-by-stage">High-Level Methods by Stage</a><a href="#1-whitespace-aware-lexing-pratt-parsing" class="toc-h3">1. Whitespace-Aware Lexing &amp; Pratt Parsing</a><a href="#2-rational-vector-dimensional-analysis-zero-cost-erasure" class="toc-h3">2. Rational-Vector Dimensional Analysis &amp; Zero-Cost Erasure</a><a href="#3-unified-semantic-shape-alias-analysis" class="toc-h3">3. Unified Semantic, Shape &amp; Alias Analysis</a><a href="#4-mir-level-forward-mode-autodiff-synthesis" class="toc-h3">4. MIR-Level Forward-Mode Autodiff Synthesis</a><a href="#5-deterministic-reference-counting-0-1" class="toc-h3">5. Deterministic Reference Counting (+0 / +1)</a><a href="#6-unified-cranelift-jit-aot-code-generation" class="toc-h3">6. Unified Cranelift JIT &amp; AOT Code Generation</a>
+  </aside>
+</div>
+
+
+  <div class="search-backdrop" id="search-backdrop" aria-hidden="true">
+    <div class="search-modal" role="dialog" aria-modal="true" aria-label="Search documentation">
+      <div class="search-input-wrap">
+        <input class="search-input" id="search-input" type="text" placeholder="Search units, tensors, autodiff, ODEs, stdlib, CLI..." autocomplete="off" />
+        <span class="kbd">ESC</span>
+      </div>
+      <div class="search-results" id="search-results"></div>
+    </div>
+  </div>
+
+  <script src="assets/search-index.js"></script>
+  <script src="assets/site.js"></script>
+</body>
+</html>

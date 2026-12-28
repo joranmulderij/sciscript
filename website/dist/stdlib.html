@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Builtins &amp; Standard Library — SciScript Docs</title>
+  <meta name="description" content="Complete reference for global prelude builtins and all std.* modules: std.consts, std.linalg, std.ode, std.plot, std.signal, std.stats, std.rng, and std.ad." />
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
+  <script>
+    (function () {
+      var saved = localStorage.getItem("sciscript-theme");
+      var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+    })();
+  </script>
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body class="page-docs">
+  <header class="site-header">
+    <div class="header-left">
+      <button class="menu-btn" id="menu-toggle" type="button" aria-label="Toggle navigation">&#9776;</button>
+      <a class="brand" href="index.html">
+        <img src="assets/icon.svg" alt="" width="28" height="28" class="brand-icon brand-icon-dark" />
+        <img src="assets/icon-light.svg" alt="" width="28" height="28" class="brand-icon brand-icon-light" />
+        <span class="brand-wordmark">Sci<span class="brand-accent">Script</span></span>
+        <span class="version-pill">v0.1</span>
+      </a>
+      <nav class="top-nav" aria-label="Primary">
+        <a class="top-nav-link" href="index.html">Home</a><a class="top-nav-link" href="tour.html">Tour</a><a class="top-nav-link" href="syntax.html">Reference</a><a class="top-nav-link active" href="stdlib.html">Stdlib</a><a class="top-nav-link" href="examples.html">Examples</a><a class="top-nav-link" href="architecture.html">Architecture</a>
+      </nav>
+    </div>
+    <div class="header-right">
+      <button class="search-trigger" id="search-open" type="button" aria-label="Search documentation">
+        <span class="label">Search docs...</span>
+        <span class="kbd">&#8984;K</span>
+      </button>
+      <button class="theme-btn" id="theme-toggle" type="button" aria-label="Toggle color theme">Theme</button>
+    </div>
+  </header>
+
+  <div class="layout">
+  <nav class="sidebar" id="sidebar" aria-label="Documentation navigation">
+    <div class="nav-group"><div class="nav-group-title">Getting Started</div><a class="nav-link" href="tour.html">Language Tour</a></div><div class="nav-group"><div class="nav-group-title">Language Reference</div><a class="nav-link" href="syntax.html">Syntax &amp; Grammar</a><a class="nav-link" href="types.html">Types, Mutability &amp; Memory</a><a class="nav-link" href="units.html">Physical Units &amp; Dimensions</a><a class="nav-link" href="tensors.html">Vectors, Matrices &amp; Broadcasting</a><a class="nav-link" href="control-flow.html">Functions, Control Flow &amp; Modules</a></div><div class="nav-group"><div class="nav-group-title">Scientific Computing</div><a class="nav-link" href="autodiff.html">Autodiff &amp; ODE Solvers</a><a class="nav-link active" href="stdlib.html">Builtins &amp; Standard Library</a><a class="nav-link" href="packages-ffi.html">Packages &amp; Native Rust FFI</a></div><div class="nav-group"><div class="nav-group-title">Examples, Tooling &amp; Internals</div><a class="nav-link" href="examples.html">Examples Gallery</a><a class="nav-link" href="tooling.html">CLI, REPL, LSP &amp; VS Code</a><a class="nav-link" href="architecture.html">Compiler Architecture</a></div>
+  </nav>
+
+  <div class="main-wrap">
+    <main class="content">
+      <div class="page-eyebrow">Scientific Computing</div>
+      <h1>Builtins &amp; Standard Library</h1>
+      <p class="lead">Every global builtin and embedded <code>std.*</code> module shipped in SciScript v0.1, with exact signatures.</p>
+      <h2 id="global-prelude-no-import-needed">Global Prelude (No Import Needed)<a class="heading-anchor" href="#global-prelude-no-import-needed" aria-label="Link to section">#</a></h2>
+<p>Core mathematical functions, vector/matrix constructors, I/O, and memory utilities are always available without <code>use</code>:</p>
+<h3 id="constants-i-o">Constants &amp; I/O<a class="heading-anchor" href="#constants-i-o" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Type / Signature</th><th>Description</th></tr></thead><tbody><tr><td><code>PI</code>, <code>TAU</code>, <code>E</code></td><td><code>float</code></td><td>π, 2π, Euler&#39;s number e</td></tr><tr><td><code>print(...)</code>, <code>println(...)</code></td><td>Variadic</td><td>Prints formatted values with trailing newline</td></tr><tr><td><code>copy(x)</code> / <code>deepcopy(x)</code></td><td>Generic</td><td>Shallow copy / cycle-safe recursive deep copy</td></tr></tbody></table></div>
+<h3 id="scalar-math-19-functions">Scalar Math (19 Functions)<a class="heading-anchor" href="#scalar-math-19-functions" aria-label="Link to section">#</a></h3>
+<p><code>abs</code>, <code>sqrt</code>, <code>sin</code>, <code>cos</code>, <code>tan</code>, <code>asin</code>, <code>acos</code>, <code>atan</code>, <code>sinh</code>, <code>cosh</code>, <code>tanh</code>, <code>exp</code>, <code>ln</code>, <code>log10</code>, <code>log2</code>, <code>floor</code>, <code>ceil</code>, <code>round</code>.</p>
+<ul><li><code>abs</code> preserves physical units (<code>float[D] -&gt; float[D]</code>).</li><li><code>sqrt</code> halves physical dimension exponents (<code>float[m^2/s^2] -&gt; float[m/s]</code>).</li><li>Trigonometric, hyperbolic, exponential, and logarithmic functions require dimensionless <code>float</code>.</li><li>Eight of these also support dotted broadcasting: <code>sin.</code>, <code>cos.</code>, <code>tan.</code>, <code>exp.</code>, <code>ln.</code>, <code>sqrt.</code>, <code>abs.</code>, <code>log10.</code>.</li></ul>
+<h3 id="vectors-matrices-member-builtins">Vectors, Matrices &amp; Member Builtins<a class="heading-anchor" href="#vectors-matrices-member-builtins" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Function / Member</th><th>Description</th></tr></thead><tbody><tr><td><code>zeros(n)</code>, <code>zeros(r, c)</code></td><td>Zero-initialized <code>Vec</code> or <code>Mat</code> (static shape when args are constant ints)</td></tr><tr><td><code>ones(n)</code>, <code>ones(r, c)</code></td><td>One-initialized <code>Vec</code> or <code>Mat</code></td></tr><tr><td><code>linspace(start, stop, n)</code></td><td><code>n</code> evenly spaced samples preserving physical units (<code>Vec&lt;float[D], N&gt;</code>)</td></tr><tr><td><code>dot(a, b)</code></td><td>Dot product of matching vectors, multiplying their dimensions</td></tr><tr><td><code>cross(a, b)</code></td><td>3D cross product (requires static <code>Vec&lt;_, 3&gt;</code>)</td></tr><tr><td><code>norm(x)</code></td><td>Euclidean norm of a <code>Vec</code> or Frobenius norm of a <code>Mat</code></td></tr><tr><td><code>sum(v)</code>, <code>min(v)</code>, <code>max(v)</code></td><td>Vector reductions preserving physical dimensions</td></tr><tr><td><code>v.len()</code>, <code>s.len()</code></td><td>Length of a <code>Vec</code> or <code>str</code></td></tr><tr><td><code>A.shape()</code>, <code>A.T</code></td><td>Matrix <code>(rows, cols)</code> tuple and transpose</td></tr></tbody></table></div>
+<hr />
+<h2 id="std-consts-physical-constants"><code>std.consts</code> — Physical Constants<a class="heading-anchor" href="#std-consts-physical-constants" aria-label="Link to section">#</a></h2>
+<p>Pure-SciScript module exporting 8 exact SI constants with compile-time units:</p>
+<div class="table-wrap"><table><thead><tr><th>Constant</th><th>Type</th><th>Value</th></tr></thead><tbody><tr><td><code>consts.G</code></td><td><code>float[m^3 * kg^-1 * s^-2]</code></td><td><code>6.67430e-11</code> (Newtonian gravity)</td></tr><tr><td><code>consts.C</code></td><td><code>float[m/s]</code></td><td><code>299792458.0</code> (Speed of light)</td></tr><tr><td><code>consts.G_0</code></td><td><code>float[m/s^2]</code></td><td><code>9.80665</code> (Standard gravity)</td></tr><tr><td><code>consts.H</code></td><td><code>float[J*s]</code></td><td><code>6.62607015e-34</code> (Planck constant)</td></tr><tr><td><code>consts.HBAR</code></td><td><code>float[J*s]</code></td><td><code>1.054571817e-34</code> (Reduced Planck constant)</td></tr><tr><td><code>consts.K_B</code></td><td><code>float[J/K]</code></td><td><code>1.380649e-23</code> (Boltzmann constant)</td></tr><tr><td><code>consts.R_GAS</code></td><td><code>float[J * mol^-1 * K^-1]</code></td><td><code>8.314462618</code> (Molar gas constant)</td></tr><tr><td><code>consts.E_CHARGE</code></td><td><code>float[A*s]</code></td><td><code>1.602176634e-19</code> (Elementary charge)</td></tr></tbody></table></div>
+<hr />
+<h2 id="std-linalg-dense-linear-algebra"><code>std.linalg</code> — Dense Linear Algebra<a class="heading-anchor" href="#std-linalg-dense-linear-algebra" aria-label="Link to section">#</a></h2>
+<p>Backed by pure-Rust <code>sciscript-linalg</code> (Gaussian elimination / LU with partial pivoting):</p>
+<div class="code-block"><div class="code-header"><span>sciscript</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">use</span> std.linalg
+
+<span class="tok-kw">pub</span> <span class="tok-kw">fn</span> <span class="tok-fn">solve</span>&lt;<span class="tok-kw">const</span> N: <span class="tok-ty">int</span>&gt;(a: <span class="tok-ty">Mat</span>&lt;<span class="tok-ty">float</span>, N, N&gt;, b: <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">float</span>, N&gt;) <span class="tok-op">-&gt;</span> <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">float</span>, N&gt;</code></pre></div>
+<p>Matrix multiplication (<code>*</code>), matrix-vector multiplication (<code>A * v</code>), transpose (<code>.T</code>), <code>dot</code>, <code>norm</code>, and the dimension-preserving left-division operator (<code>A \ b</code>) are built directly into the language and backed by the same <code>sciscript-linalg</code> kernels.</p>
+<hr />
+<h2 id="std-ode-adaptive-ode-solvers"><code>std.ode</code> — Adaptive ODE Solvers<a class="heading-anchor" href="#std-ode-adaptive-ode-solvers" aria-label="Link to section">#</a></h2>
+<p>Backed by pure-Rust <code>sciscript-ode</code> (Dormand-Prince RK45):</p>
+<div class="code-block"><div class="code-header"><span>sciscript</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">use</span> std.ode
+
+<span class="tok-kw">pub</span> <span class="tok-kw">fn</span> <span class="tok-fn">solve</span>&lt;<span class="tok-kw">const</span> N: <span class="tok-ty">int</span>&gt;(
+    rhs: <span class="tok-kw">fn</span>(<span class="tok-ty">float</span><span class="tok-unit">[s]</span>, <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">float</span>, N&gt;) <span class="tok-op">-&gt;</span> <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">float</span>, N&gt;,
+    y0: <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">float</span>, N&gt;,
+    t_span: (<span class="tok-ty">float</span><span class="tok-unit">[s]</span>, <span class="tok-ty">float</span><span class="tok-unit">[s]</span>),
+    rtol: <span class="tok-ty">float</span> = <span class="tok-num">1e-8</span>,
+    atol: <span class="tok-ty">float</span> = <span class="tok-num">1e-10</span>
+) <span class="tok-op">-&gt;</span> <span class="tok-ty">OdeSolution</span></code></pre></div>
+<p>See <a href="autodiff.html">Autodiff &amp; ODE Solvers</a> for full <code>OdeSolution</code> fields (<code>sol.t</code>, <code>sol.y[i]</code>) and examples.</p>
+<hr />
+<h2 id="std-plot-2d-visualization"><code>std.plot</code> — 2D Visualization<a class="heading-anchor" href="#std-plot-2d-visualization" aria-label="Link to section">#</a></h2>
+<p>Backed by <strong><code>ruviz</code> 0.16</strong> (<code>sciscript-plot</code>) for fast static export and interactive plotting:</p>
+<div class="code-block"><div class="code-header"><span>sciscript</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">use</span> std.plot
+
+<span class="tok-kw">let</span> fig = plot.<span class="tok-fn">figure</span>(title: <span class="tok-str">&quot;Response&quot;</span>, width: <span class="tok-num">900</span>, height: <span class="tok-num">540</span>)
+fig.<span class="tok-fn">line</span>(x, y1, label: <span class="tok-str">&quot;Model&quot;</span>)
+fig.<span class="tok-fn">scatter</span>(x_obs, y_obs, label: <span class="tok-str">&quot;Measured&quot;</span>)
+fig.<span class="tok-fn">xlabel</span>(<span class="tok-str">&quot;Time [s]&quot;</span>)
+fig.<span class="tok-fn">ylabel</span>(<span class="tok-str">&quot;Amplitude&quot;</span>)
+fig.<span class="tok-fn">save</span>(<span class="tok-str">&quot;response.svg&quot;</span>)     <span class="tok-com">// supports .svg, .png, .pdf, .html</span>
+<span class="tok-com">// fig.show(block: false)    // opens interactive viewer window</span></code></pre></div>
+<h3 id="figure-axes-api"><code>Figure</code> &amp; <code>Axes</code> API<a class="heading-anchor" href="#figure-axes-api" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Function / Method</th><th>Signature</th><th>Notes</th></tr></thead><tbody><tr><td><code>plot.figure</code></td><td><code>(title: str = &quot;&quot;, width: int = 800, height: int = 500) -&gt; Figure</code></td><td>Creates a new figure</td></tr><tr><td><code>.line</code></td><td><code>(self, x: Vec&lt;float, ?&gt;, y: Vec&lt;float, ?&gt;, label: str = &quot;&quot;)</code></td><td>Adds 2D line series (auto-cycles 6-color palette)</td></tr><tr><td><code>.scatter</code></td><td><code>(self, x: Vec&lt;float, ?&gt;, y: Vec&lt;float, ?&gt;, label: str = &quot;&quot;)</code></td><td>Adds 2D scatter series</td></tr><tr><td><code>.xlabel</code>, <code>.ylabel</code>, <code>.title</code></td><td><code>(self, text: str)</code></td><td>Axis labels and title</td></tr><tr><td><code>.size</code></td><td><code>(self, width: int, height: int)</code></td><td>Pixel dimensions (clamped to min 100×100)</td></tr><tr><td><code>.legend</code></td><td><code>(self)</code></td><td>Legend renders automatically when any series has a non-empty <code>label</code></td></tr><tr><td><code>.save</code></td><td><code>(self, path: str)</code></td><td>Exports <code>.svg</code>, <code>.png</code>, <code>.pdf</code>, or standalone <code>.html</code></td></tr><tr><td><code>.show</code></td><td><code>(self, block: bool = true)</code></td><td>Spawns interactive viewer (<code>sciscript __plot-viewer</code>; non-blocking cap <code>SCISCRIPT_MAX_PLOTS</code>, default 16)</td></tr><tr><td><code>.axes</code></td><td><code>(self) -&gt; Axes</code></td><td>Returns <code>Axes</code> handle supporting the same plotting methods</td></tr></tbody></table></div>
+<hr />
+<h2 id="std-signal-std-stats-std-rng"><code>std.signal</code>, <code>std.stats</code> &amp; <code>std.rng</code><a class="heading-anchor" href="#std-signal-std-stats-std-rng" aria-label="Link to section">#</a></h2>
+<p>All three modules are backed by pure-Rust <code>sciscript-signal</code>:</p>
+<h3 id="std-signal"><code>std.signal</code><a class="heading-anchor" href="#std-signal" aria-label="Link to section">#</a></h3>
+<div class="code-block"><div class="code-header"><span>sciscript</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">use</span> std.signal
+<span class="tok-kw">pub</span> <span class="tok-kw">fn</span> <span class="tok-fn">fft_mag</span>(x: <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">float</span>, ?&gt;) <span class="tok-op">-&gt;</span> <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">float</span>, ?&gt;</code></pre></div>
+<p>Computes the single-sided DFT magnitude spectrum of a real signal <code>x</code>, returning <code>n / 2 + 1</code> frequency bins.</p>
+<h3 id="std-stats"><code>std.stats</code><a class="heading-anchor" href="#std-stats" aria-label="Link to section">#</a></h3>
+<div class="code-block"><div class="code-header"><span>sciscript</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">use</span> std.stats
+<span class="tok-kw">pub</span> <span class="tok-kw">fn</span> <span class="tok-fn">mean</span>&lt;<span class="tok-kw">dim</span> <span class="tok-ty">D</span>&gt;(x: <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">float</span><span class="tok-unit">[D]</span>, ?&gt;) <span class="tok-op">-&gt;</span> <span class="tok-ty">float</span><span class="tok-unit">[D]</span>
+<span class="tok-kw">pub</span> <span class="tok-kw">fn</span> <span class="tok-fn">std</span>&lt;<span class="tok-kw">dim</span> <span class="tok-ty">D</span>&gt;(x: <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">float</span><span class="tok-unit">[D]</span>, ?&gt;) <span class="tok-op">-&gt;</span> <span class="tok-ty">float</span><span class="tok-unit">[D]</span></code></pre></div>
+<p>Arithmetic mean and Bessel-corrected (<code>n - 1</code>) sample standard deviation, both preserving physical units via <code>&lt;dim D&gt;</code>.</p>
+<h3 id="std-rng"><code>std.rng</code><a class="heading-anchor" href="#std-rng" aria-label="Link to section">#</a></h3>
+<div class="code-block"><div class="code-header"><span>sciscript</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">use</span> std.rng
+
+<span class="tok-kw">let</span> g = rng.<span class="tok-fn">new</span>(seed: <span class="tok-num">42</span>)               <span class="tok-com">// deterministic PCG32 PRNG (@drop handle)</span>
+<span class="tok-kw">let</span> noise = g.<span class="tok-fn">normal_vec</span>(<span class="tok-num">1000</span>, mean: <span class="tok-num">0.0</span>, std: <span class="tok-num">0.1</span>)</code></pre></div>
+<hr />
+<h2 id="std-ad-std-parallel"><code>std.ad</code> &amp; <code>std.parallel</code><a class="heading-anchor" href="#std-ad-std-parallel" aria-label="Link to section">#</a></h2>
+<ul><li><strong><code>std.ad</code></strong> (compiler-intrinsic; usable as <code>ad.deriv(f, x)</code> without <code>use</code>): forward-mode dual-number differentiation. See <a href="autodiff.html">Autodiff &amp; ODE Solvers</a>.</li><li><strong><code>std.parallel</code></strong>: declares <code>pub fn map&lt;T, U&gt;(x: Vec&lt;T, ?&gt;, f: fn(T) -&gt; U) -&gt; Vec&lt;U, ?&gt;</code> as a forward-looking API stub (currently returns <code>zeros(x.len())</code>).</li></ul>
+
+      <div class="page-nav"><div><a href="autodiff.html"><div class="dir">&larr; Previous</div><div class="title">Autodiff &amp; ODE Solvers</div></a></div><div class="next"><a href="packages-ffi.html"><div class="dir">Next &rarr;</div><div class="title">Packages &amp; Native Rust FFI</div></a></div></div>
+      <footer class="doc-footer">SciScript v0.1 — Built from Markdown &amp; TOML by sciscript-sitegen (Rust + sciscript-lexer).</footer>
+    </main>
+  </div>
+
+  <aside class="toc" id="toc" aria-label="On this page">
+    <div class="toc-title">On this page</div><a href="#global-prelude-no-import-needed">Global Prelude (No Import Needed)</a><a href="#constants-i-o" class="toc-h3">Constants &amp; I/O</a><a href="#scalar-math-19-functions" class="toc-h3">Scalar Math (19 Functions)</a><a href="#vectors-matrices-member-builtins" class="toc-h3">Vectors, Matrices &amp; Member Builtins</a><a href="#std-consts-physical-constants">std.consts — Physical Constants</a><a href="#std-linalg-dense-linear-algebra">std.linalg — Dense Linear Algebra</a><a href="#std-ode-adaptive-ode-solvers">std.ode — Adaptive ODE Solvers</a><a href="#std-plot-2d-visualization">std.plot — 2D Visualization</a><a href="#figure-axes-api" class="toc-h3">Figure &amp; Axes API</a><a href="#std-signal-std-stats-std-rng">std.signal, std.stats &amp; std.rng</a><a href="#std-signal" class="toc-h3">std.signal</a><a href="#std-stats" class="toc-h3">std.stats</a><a href="#std-rng" class="toc-h3">std.rng</a><a href="#std-ad-std-parallel">std.ad &amp; std.parallel</a>
+  </aside>
+</div>
+
+
+  <div class="search-backdrop" id="search-backdrop" aria-hidden="true">
+    <div class="search-modal" role="dialog" aria-modal="true" aria-label="Search documentation">
+      <div class="search-input-wrap">
+        <input class="search-input" id="search-input" type="text" placeholder="Search units, tensors, autodiff, ODEs, stdlib, CLI..." autocomplete="off" />
+        <span class="kbd">ESC</span>
+      </div>
+      <div class="search-results" id="search-results"></div>
+    </div>
+  </div>
+
+  <script src="assets/search-index.js"></script>
+  <script src="assets/site.js"></script>
+</body>
+</html>

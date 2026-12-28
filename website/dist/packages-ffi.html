@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Packages &amp; Native Rust FFI — SciScript Docs</title>
+  <meta name="description" content="Authoring pure-SciScript packages, wrapping Rust libraries with extern types (@drop, @get, @index_get), and automatic Cargo release builds." />
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
+  <script>
+    (function () {
+      var saved = localStorage.getItem("sciscript-theme");
+      var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+    })();
+  </script>
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body class="page-docs">
+  <header class="site-header">
+    <div class="header-left">
+      <button class="menu-btn" id="menu-toggle" type="button" aria-label="Toggle navigation">&#9776;</button>
+      <a class="brand" href="index.html">
+        <img src="assets/icon.svg" alt="" width="28" height="28" class="brand-icon brand-icon-dark" />
+        <img src="assets/icon-light.svg" alt="" width="28" height="28" class="brand-icon brand-icon-light" />
+        <span class="brand-wordmark">Sci<span class="brand-accent">Script</span></span>
+        <span class="version-pill">v0.1</span>
+      </a>
+      <nav class="top-nav" aria-label="Primary">
+        <a class="top-nav-link" href="index.html">Home</a><a class="top-nav-link" href="tour.html">Tour</a><a class="top-nav-link" href="syntax.html">Reference</a><a class="top-nav-link" href="stdlib.html">Stdlib</a><a class="top-nav-link" href="examples.html">Examples</a><a class="top-nav-link" href="architecture.html">Architecture</a>
+      </nav>
+    </div>
+    <div class="header-right">
+      <button class="search-trigger" id="search-open" type="button" aria-label="Search documentation">
+        <span class="label">Search docs...</span>
+        <span class="kbd">&#8984;K</span>
+      </button>
+      <button class="theme-btn" id="theme-toggle" type="button" aria-label="Toggle color theme">Theme</button>
+    </div>
+  </header>
+
+  <div class="layout">
+  <nav class="sidebar" id="sidebar" aria-label="Documentation navigation">
+    <div class="nav-group"><div class="nav-group-title">Getting Started</div><a class="nav-link" href="tour.html">Language Tour</a></div><div class="nav-group"><div class="nav-group-title">Language Reference</div><a class="nav-link" href="syntax.html">Syntax &amp; Grammar</a><a class="nav-link" href="types.html">Types, Mutability &amp; Memory</a><a class="nav-link" href="units.html">Physical Units &amp; Dimensions</a><a class="nav-link" href="tensors.html">Vectors, Matrices &amp; Broadcasting</a><a class="nav-link" href="control-flow.html">Functions, Control Flow &amp; Modules</a></div><div class="nav-group"><div class="nav-group-title">Scientific Computing</div><a class="nav-link" href="autodiff.html">Autodiff &amp; ODE Solvers</a><a class="nav-link" href="stdlib.html">Builtins &amp; Standard Library</a><a class="nav-link active" href="packages-ffi.html">Packages &amp; Native Rust FFI</a></div><div class="nav-group"><div class="nav-group-title">Examples, Tooling &amp; Internals</div><a class="nav-link" href="examples.html">Examples Gallery</a><a class="nav-link" href="tooling.html">CLI, REPL, LSP &amp; VS Code</a><a class="nav-link" href="architecture.html">Compiler Architecture</a></div>
+  </nav>
+
+  <div class="main-wrap">
+    <main class="content">
+      <div class="page-eyebrow">Scientific Computing</div>
+      <h1>Packages &amp; Native Rust FFI</h1>
+      <p class="lead">Extend SciScript cleanly with pure <code>.sci</code> libraries or zero-boilerplate native Rust packages linked automatically in both JIT and AOT builds.</p>
+      <h2 id="pure-sciscript-packages">Pure-SciScript Packages<a class="heading-anchor" href="#pure-sciscript-packages" aria-label="Link to section">#</a></h2>
+<p>Any <code>.sci</code> file exporting <code>pub fn</code>, <code>pub const</code>, <code>pub struct</code>, or <code>pub extern type</code> items can be imported directly without a manifest file.</p>
+<p>When your code contains <code>use thermo</code> (or <code>use a.b</code>), the compiler searches relative to the entry file:</p>
+<ol><li><code>&lt;dir&gt;/thermo.sci</code></li><li><code>&lt;dir&gt;/thermo/thermo.sci</code></li><li><code>&lt;dir&gt;/thermo/mod.sci</code></li></ol>
+<p>For packages located elsewhere, pass <code>--pkg name=path/to/pkg.sci</code> on the CLI.</p>
+<div class="code-block"><div class="code-header"><span>examples/packages/thermo/demo.sci</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">use</span> thermo
+<span class="tok-kw">use</span> thermo.{STD_PRESSURE, STD_TEMP}
+
+<span class="tok-kw">fn</span> <span class="tok-fn">main</span>() {
+    <span class="tok-kw">let</span> rho = thermo.<span class="tok-fn">ideal_gas_density</span>(STD_PRESSURE, <span class="tok-num">20.0</span> <span class="tok-unit">[degC]</span>)
+    <span class="tok-kw">let</span> a   = thermo.<span class="tok-fn">speed_of_sound</span>(STD_TEMP)
+    <span class="tok-kw">let</span> t0  = thermo.<span class="tok-fn">stagnation_temp</span>(STD_TEMP, mach: <span class="tok-num">2.0</span>)
+
+    <span class="tok-fn">print</span>(<span class="tok-str">&quot;Air density at 20 C: ${rho:.4f} kg/m^3&quot;</span>)
+    <span class="tok-fn">print</span>(<span class="tok-str">&quot;Speed of sound:      ${a:.2f} m/s&quot;</span>)
+    <span class="tok-fn">print</span>(<span class="tok-str">&quot;Mach 2 stagnation T: ${t0 in [degC]:.2f} C&quot;</span>)
+}</code></pre></div>
+<h2 id="native-rust-packages-auto-build">Native Rust Packages &amp; Auto-Build<a class="heading-anchor" href="#native-rust-packages-auto-build" aria-label="Link to section">#</a></h2>
+<p>To back a SciScript package with compiled Rust code (for custom numerical kernels, stateful filters, or C/Rust crate bindings):</p>
+<ol><li>Place a <code>Cargo.toml</code> next to <code>&lt;name&gt;.sci</code> declaring <code>crate-type = [&quot;staticlib&quot;, &quot;cdylib&quot;]</code>.</li><li>Export <code>#[unsafe(no_mangle)] pub extern &quot;C&quot; fn ...</code> symbols from <code>src/lib.rs</code>.</li><li>Declare the SciScript interface using <code>extern &quot;C&quot; fn</code> and <code>pub extern type</code>.</li></ol>
+<p>When you run <code>sciscript run</code>, <code>sciscript test</code>, or <code>sciscript build</code>, the compiler driver automatically detects the sibling <code>Cargo.toml</code>:</p>
+<ul><li>Runs <code>cargo build --release</code> whenever Rust sources are newer than the compiled library.</li><li>In <strong>JIT mode</strong> (<code>run</code>/<code>test</code>), dynamically loads the <code>.dylib</code>/<code>.so</code> via <code>dlopen</code>/<code>dlsym</code>.</li><li>In <strong>AOT mode</strong> (<code>build</code>), links the <code>.a</code>/<code>.dylib</code>/<code>.so</code> directly into the output executable.</li><li>You can also pass prebuilt libraries manually with <code>--lib path/to/libfoo.dylib</code>.</li></ul>
+<h2 id="ffi-declarations-attributes">FFI Declarations &amp; Attributes<a class="heading-anchor" href="#ffi-declarations-attributes" aria-label="Link to section">#</a></h2>
+<p>SciScript provides four attributes so opaque C/Rust pointers behave like idiomatic, memory-safe, unit-typed SciScript objects:</p>
+<div class="table-wrap"><table><thead><tr><th>Attribute</th><th>Meaning</th></tr></thead><tbody><tr><td><code>@drop(&quot;c_free&quot;)</code></td><td>Wraps the raw pointer in a reference-counted <code>SciExtern</code> handle so <code>c_free(ptr)</code> runs automatically when the last reference drops</td></tr><tr><td><code>@get(&quot;c_getter&quot;)</code></td><td>Exposes a zero-argument C getter as a typed property (<code>obj.field</code>) — including SI unit types like <code>float[m]</code></td></tr><tr><td><code>@index_get(&quot;c_idx&quot;)</code></td><td>Exposes an indexed C getter (<code>obj.state[i]</code>)</td></tr><tr><td><code>@link_name(&quot;c_sym&quot;)</code></td><td>Binds an <code>extern &quot;C&quot; fn</code> to a different C symbol name</td></tr></tbody></table></div>
+<h3 id="example-stateful-rust-package-examples-packages-counter">Example: Stateful Rust Package (<code>examples/packages/counter</code>)<a class="heading-anchor" href="#example-stateful-rust-package-examples-packages-counter" aria-label="Link to section">#</a></h3>
+<div class="code-block"><div class="code-header"><span>examples/packages/counter/Cargo.toml</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-toml"><span class="tok-ty">[workspace]</span>
+
+<span class="tok-ty">[package]</span>
+<span class="tok-fn">name </span>=<span class="tok-str"> &quot;counter_native&quot;</span>
+<span class="tok-fn">version </span>=<span class="tok-str"> &quot;0.1.0&quot;</span>
+<span class="tok-fn">edition </span>=<span class="tok-str"> &quot;2024&quot;</span>
+
+<span class="tok-ty">[lib]</span>
+<span class="tok-fn">crate-type </span>=<span class="tok-str"> [&quot;staticlib&quot;, &quot;cdylib&quot;]</span></code></pre></div>
+<div class="code-block"><div class="code-header"><span>examples/packages/counter/src/lib.rs</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-rust"><span class="tok-attr">#[repr(C)]</span>
+<span class="tok-kw">pub</span> <span class="tok-kw">struct</span> <span class="tok-ty">Counter</span> { value: <span class="tok-ty">i64</span> }
+
+<span class="tok-attr">#[unsafe(no_mangle)]</span>
+<span class="tok-kw">pub</span> <span class="tok-kw">extern</span> <span class="tok-str">&quot;C&quot;</span> <span class="tok-kw">fn</span> <span class="tok-fn">counter_new</span>(start: <span class="tok-ty">i64</span>) -&gt; *<span class="tok-kw">mut</span> <span class="tok-ty">Counter</span> {
+    <span class="tok-ty">Box</span>::<span class="tok-fn">into_raw</span>(<span class="tok-ty">Box</span>::<span class="tok-fn">new</span>(<span class="tok-ty">Counter</span> { value: start }))
+}
+
+<span class="tok-attr">#[unsafe(no_mangle)]</span>
+<span class="tok-kw">pub</span> <span class="tok-kw">extern</span> <span class="tok-str">&quot;C&quot;</span> <span class="tok-kw">fn</span> <span class="tok-fn">counter_add</span>(c: *<span class="tok-kw">mut</span> <span class="tok-ty">Counter</span>, by: <span class="tok-ty">i64</span>) -&gt; <span class="tok-ty">i64</span> {
+    <span class="tok-kw">unsafe</span> { (*c).value += by; (*c).value }
+}
+
+<span class="tok-attr">#[unsafe(no_mangle)]</span>
+<span class="tok-kw">pub</span> <span class="tok-kw">extern</span> <span class="tok-str">&quot;C&quot;</span> <span class="tok-kw">fn</span> <span class="tok-fn">counter_value</span>(c: *<span class="tok-kw">const</span> <span class="tok-ty">Counter</span>) -&gt; <span class="tok-ty">i64</span> {
+    <span class="tok-kw">unsafe</span> { (*c).value }
+}
+
+<span class="tok-attr">#[unsafe(no_mangle)]</span>
+<span class="tok-kw">pub</span> <span class="tok-kw">extern</span> <span class="tok-str">&quot;C&quot;</span> <span class="tok-kw">fn</span> <span class="tok-fn">counter_free</span>(c: *<span class="tok-kw">mut</span> <span class="tok-ty">Counter</span>) {
+    <span class="tok-kw">if</span> !c.<span class="tok-fn">is_null</span>() { <span class="tok-kw">unsafe</span> { <span class="tok-fn">drop</span>(<span class="tok-ty">Box</span>::<span class="tok-fn">from_raw</span>(c)); } }
+}</code></pre></div>
+<div class="code-block"><div class="code-header"><span>examples/packages/counter/counter.sci</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-attr">@drop</span>(<span class="tok-str">&quot;counter_free&quot;</span>)
+<span class="tok-kw">pub</span> <span class="tok-kw">extern</span> <span class="tok-kw">type</span> <span class="tok-ty">Counter</span> {
+    <span class="tok-attr">@get</span>(<span class="tok-str">&quot;counter_value&quot;</span>)
+    <span class="tok-kw">pub</span> value: <span class="tok-ty">int</span>
+}
+
+<span class="tok-kw">extern</span> <span class="tok-str">&quot;C&quot;</span> <span class="tok-kw">fn</span> <span class="tok-fn">counter_new</span>(start: <span class="tok-ty">int</span>) <span class="tok-op">-&gt;</span> <span class="tok-ty">Counter</span>
+<span class="tok-kw">extern</span> <span class="tok-str">&quot;C&quot;</span> <span class="tok-kw">fn</span> <span class="tok-fn">counter_add</span>(c: <span class="tok-ty">Counter</span>, by: <span class="tok-ty">int</span>) <span class="tok-op">-&gt;</span> <span class="tok-ty">int</span>
+<span class="tok-kw">extern</span> <span class="tok-str">&quot;C&quot;</span> <span class="tok-kw">fn</span> <span class="tok-fn">counter_reset</span>(c: <span class="tok-ty">Counter</span>)
+
+<span class="tok-kw">impl</span> <span class="tok-ty">Counter</span> {
+    <span class="tok-kw">pub</span> <span class="tok-kw">fn</span> <span class="tok-fn">new</span>(start: <span class="tok-ty">int</span> = <span class="tok-num">0</span>) <span class="tok-op">-&gt;</span> <span class="tok-ty">Self</span> {
+        <span class="tok-fn">counter_new</span>(start)
+    }
+
+    <span class="tok-kw">pub</span> <span class="tok-kw">fn</span> <span class="tok-fn">increment</span>(<span class="tok-kw">self</span>, by: <span class="tok-ty">int</span> = <span class="tok-num">1</span>) <span class="tok-op">-&gt;</span> <span class="tok-ty">int</span> {
+        <span class="tok-fn">counter_add</span>(<span class="tok-kw">self</span>, by)
+    }
+
+    <span class="tok-kw">pub</span> <span class="tok-kw">fn</span> <span class="tok-fn">reset</span>(<span class="tok-kw">self</span>) {
+        <span class="tok-fn">counter_reset</span>(<span class="tok-kw">self</span>)
+    }
+}</code></pre></div>
+<p>And callers use it cleanly without touching raw pointers or manual frees:</p>
+<div class="code-block"><div class="code-header"><span>examples/packages/counter/demo.sci</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">use</span> counter
+
+<span class="tok-kw">fn</span> <span class="tok-fn">main</span>() {
+    <span class="tok-kw">let</span> c: counter.<span class="tok-ty">Counter</span> = counter.<span class="tok-ty">Counter</span>.<span class="tok-fn">new</span>(start: <span class="tok-num">10</span>)
+    <span class="tok-kw">let</span> _ = c.<span class="tok-fn">increment</span>(by: <span class="tok-num">5</span>)
+    <span class="tok-fn">print</span>(<span class="tok-str">&quot;Counter value = ${c.value}&quot;</span>)
+}</code></pre></div>
+<h2 id="inline-package-tests-test">Inline Package Tests (<code>@test</code>)<a class="heading-anchor" href="#inline-package-tests-test" aria-label="Link to section">#</a></h2>
+<p>Packages can embed <code>@test</code> functions directly in their <code>.sci</code> file or in a companion <code>*_test.sci</code> file and run them with:</p>
+<div class="code-block"><div class="code-header"><span>bash</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bash"><span class="tok-fn">sciscript</span> <span class="tok-kw">test</span> examples/packages/kalman/kalman_test.sci</code></pre></div>
+<p>See <code>examples/packages/kalman/</code> in the repository for a full unit-typed 1D Kalman filter combining <code>@drop</code>, five <code>@get</code> SI-unit properties (<code>float[m]</code>, <code>float[m/s]</code>, <code>float[m^2]</code>), an <code>@index_get</code> state vector, and <code>@link_name</code>.</p>
+
+      <div class="page-nav"><div><a href="stdlib.html"><div class="dir">&larr; Previous</div><div class="title">Builtins &amp; Standard Library</div></a></div><div class="next"><a href="examples.html"><div class="dir">Next &rarr;</div><div class="title">Examples Gallery</div></a></div></div>
+      <footer class="doc-footer">SciScript v0.1 — Built from Markdown &amp; TOML by sciscript-sitegen (Rust + sciscript-lexer).</footer>
+    </main>
+  </div>
+
+  <aside class="toc" id="toc" aria-label="On this page">
+    <div class="toc-title">On this page</div><a href="#pure-sciscript-packages">Pure-SciScript Packages</a><a href="#native-rust-packages-auto-build">Native Rust Packages &amp; Auto-Build</a><a href="#ffi-declarations-attributes">FFI Declarations &amp; Attributes</a><a href="#example-stateful-rust-package-examples-packages-counter" class="toc-h3">Example: Stateful Rust Package (examples/packages/counter)</a><a href="#inline-package-tests-test">Inline Package Tests (@test)</a>
+  </aside>
+</div>
+
+
+  <div class="search-backdrop" id="search-backdrop" aria-hidden="true">
+    <div class="search-modal" role="dialog" aria-modal="true" aria-label="Search documentation">
+      <div class="search-input-wrap">
+        <input class="search-input" id="search-input" type="text" placeholder="Search units, tensors, autodiff, ODEs, stdlib, CLI..." autocomplete="off" />
+        <span class="kbd">ESC</span>
+      </div>
+      <div class="search-results" id="search-results"></div>
+    </div>
+  </div>
+
+  <script src="assets/search-index.js"></script>
+  <script src="assets/site.js"></script>
+</body>
+</html>

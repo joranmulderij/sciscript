@@ -1,0 +1,137 @@
+<main class="home-main">
+  <section class="home-hero">
+    <div class="home-hero-bg" aria-hidden="true"></div>
+    <div class="home-container hero-grid">
+      <div class="hero-copy">
+        <div class="hero-brand-row">
+          <div class="hero-icon-tile">
+            <img src="assets/icon.svg" alt="SciScript damped wave emblem" width="54" height="54" />
+          </div>
+          <span class="hero-eyebrow-pill">{{hero_eyebrow}}</span>
+        </div>
+        <h1 class="hero-title">
+          {{hero_headline_prefix}} <span class="gradient-text">{{hero_headline_accent}}</span>
+        </h1>
+        <p class="hero-subtitle">{{{hero_subtitle}}}</p>
+        <div class="hero-actions">
+          <a class="btn btn-primary btn-lg" href="{{hero_primary_href}}">{{hero_primary_label}} &rarr;</a>
+          <a class="btn btn-secondary btn-lg" href="{{hero_secondary_href}}">{{hero_secondary_label}}</a>
+          <a class="btn btn-ghost btn-lg" href="{{hero_tertiary_href}}">{{hero_tertiary_label}}</a>
+        </div>
+        <div class="hero-commands">
+          {{{hero_quick_commands}}}
+        </div>
+        <div class="hero-metrics">
+          {{{hero_metrics}}}
+        </div>
+      </div>
+
+      <div class="hero-showcase">
+        <div class="showcase-shell">
+          <div class="showcase-tabs" role="tablist" aria-label="SciScript code examples">
+            {{{showcase_tabs}}}
+          </div>
+          <div class="showcase-panels">
+            {{{showcase_panels}}}
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="home-section home-section-alt">
+    <div class="home-container">
+      <div class="section-header">
+        <div class="page-eyebrow">{{diag_eyebrow}}</div>
+        <h2>{{diag_title}}</h2>
+        <p class="section-subtitle">{{{diag_subtitle}}}</p>
+      </div>
+
+      <div class="diag-grid">
+        <div class="code-block diag-card">
+          <div class="code-header">
+            <span>{{diag_source_file}}</span>
+            <span class="diag-badge diag-badge-src">Source</span>
+          </div>
+          <pre><code class="language-sci">{{{diag_source_code}}}</code></pre>
+        </div>
+        <div class="code-block diag-card diag-card-err">
+          <div class="code-header">
+            <span>sciscript check {{diag_source_file}}</span>
+            <span class="diag-badge diag-badge-err">Compile-Time Catch</span>
+          </div>
+          <pre><code class="language-diag">{{{diag_output_code}}}</code></pre>
+        </div>
+      </div>
+
+      <div class="diag-points">
+        {{{diag_points}}}
+      </div>
+    </div>
+  </section>
+
+  <section class="home-section">
+    <div class="home-container">
+      <div class="section-header">
+        <div class="page-eyebrow">{{pillars_eyebrow}}</div>
+        <h2>{{pillars_title}}</h2>
+        <p class="section-subtitle">{{{pillars_subtitle}}}</p>
+      </div>
+
+      <div class="card-grid home-pillars">
+        {{{pillars_cards}}}
+      </div>
+    </div>
+  </section>
+
+  <section class="home-section home-section-alt">
+    <div class="home-container">
+      <div class="section-header">
+        <div class="page-eyebrow">{{philosophy_eyebrow}}</div>
+        <h2>{{philosophy_title}}</h2>
+        <p class="section-subtitle">{{{philosophy_subtitle}}}</p>
+      </div>
+
+      <div class="table-wrap philosophy-table">
+        <table>
+          <thead>
+            <tr>
+              <th>Area</th>
+              <th>SciScript Choice</th>
+              <th>Why</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{{philosophy_rows}}}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="home-section">
+    <div class="home-container">
+      <div class="cta-band">
+        <div class="cta-band-copy">
+          <h2>{{cta_title}}</h2>
+          <p>{{{cta_subtitle}}}</p>
+        </div>
+        <div class="cta-band-actions">
+          <a class="btn btn-primary btn-lg" href="{{cta_primary_href}}">{{cta_primary_label}} &rarr;</a>
+          <a class="btn btn-secondary btn-lg" href="{{cta_secondary_href}}">{{cta_secondary_label}}</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="site-footer">
+    <div class="home-container footer-inner">
+      <div class="footer-brand">
+        <img src="assets/icon.svg" alt="" width="22" height="22" class="brand-icon-dark" />
+        <img src="assets/icon-light.svg" alt="" width="22" height="22" class="brand-icon-light" />
+        <span><strong>SciScript</strong></span>
+      </div>
+      <div class="footer-note">{{footer_note}}</div>
+    </div>
+  </footer>
+</main>

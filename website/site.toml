@@ -1,0 +1,100 @@
+[site]
+name = "SciScript"
+version = "v0.1"
+footer_note = "SciScript v0.1 — Built from Markdown & TOML by sciscript-sitegen (Rust + sciscript-lexer)."
+
+[[top_nav]]
+label = "Home"
+href = "index.html"
+
+[[top_nav]]
+label = "Tour"
+href = "tour.html"
+
+[[top_nav]]
+label = "Reference"
+href = "syntax.html"
+
+[[top_nav]]
+label = "Stdlib"
+href = "stdlib.html"
+
+[[top_nav]]
+label = "Examples"
+href = "examples.html"
+
+[[top_nav]]
+label = "Architecture"
+href = "architecture.html"
+
+[[nav]]
+section = "Getting Started"
+
+  [[nav.items]]
+  title = "Language Tour"
+  slug = "tour"
+  desc = "End-to-end walkthrough of units, linear algebra, broadcasting, autodiff, ODEs, and plotting."
+
+[[nav]]
+section = "Language Reference"
+
+  [[nav.items]]
+  title = "Syntax & Grammar"
+  slug = "syntax"
+  desc = "Brace blocks, Unicode math identifiers, literals, string interpolation, and exact operator precedence."
+
+  [[nav.items]]
+  title = "Types, Mutability & Memory"
+  slug = "types"
+  desc = "Primitives, structs, generics, strict let/var/mut anti-aliasing, deterministic RC, and copy/deepcopy."
+
+  [[nav.items]]
+  title = "Physical Units & Dimensions"
+  slug = "units"
+  desc = "8-axis rational SI dimensions, prefixes, affine temperatures, custom dim/unit, and zero-cost erasure."
+
+  [[nav.items]]
+  title = "Vectors, Matrices & Broadcasting"
+  slug = "tensors"
+  desc = "Static & dynamic shapes, compile-time bounds checking, slicing, A \\ b solve, and elementwise ops."
+
+  [[nav.items]]
+  title = "Functions, Control Flow & Modules"
+  slug = "control-flow"
+  desc = "Named/default arguments, pipes (|>), match patterns, comprehensions, and auto-discovered use imports."
+
+[[nav]]
+section = "Scientific Computing"
+
+  [[nav.items]]
+  title = "Autodiff & ODE Solvers"
+  slug = "autodiff"
+  desc = "Compiler-synthesized forward-mode ad.deriv and adaptive Dormand-Prince RK45 integration in std.ode."
+
+  [[nav.items]]
+  title = "Builtins & Standard Library"
+  slug = "stdlib"
+  desc = "Global math/vector builtins plus std.consts, std.linalg, std.ode, std.plot, std.signal, std.stats, std.rng."
+
+  [[nav.items]]
+  title = "Packages & Native Rust FFI"
+  slug = "packages-ffi"
+  desc = "Pure-SciScript packages, extern types (@drop/@get/@index_get), and auto-built Cargo native libraries."
+
+[[nav]]
+section = "Examples, Tooling & Internals"
+
+  [[nav.items]]
+  title = "Examples Gallery"
+  slug = "examples"
+  desc = "Complete runnable models: harmonic oscillator, 3-node truss, Newton-Raphson, FFT, thermo, and Kalman filter."
+
+  [[nav.items]]
+  title = "CLI, REPL, LSP & VS Code"
+  slug = "tooling"
+  desc = "sciscript run/build/check/test/repl, 17-capability LSP server, formatter, and VS Code extension."
+
+  [[nav.items]]
+  title = "Compiler Architecture"
+  slug = "architecture"
+  desc = "Concise overview of the Rust compiler pipeline and high-level methods from lexing to Cranelift JIT/AOT."

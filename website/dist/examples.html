@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Examples Gallery — SciScript Docs</title>
+  <meta name="description" content="Complete, verified SciScript programs from the repository: damped harmonic oscillator, 3-node spring truss, Newton-Raphson autodiff, FFT &amp; statistics, and custom packages." />
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
+  <script>
+    (function () {
+      var saved = localStorage.getItem("sciscript-theme");
+      var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+    })();
+  </script>
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body class="page-docs">
+  <header class="site-header">
+    <div class="header-left">
+      <button class="menu-btn" id="menu-toggle" type="button" aria-label="Toggle navigation">&#9776;</button>
+      <a class="brand" href="index.html">
+        <img src="assets/icon.svg" alt="" width="28" height="28" class="brand-icon brand-icon-dark" />
+        <img src="assets/icon-light.svg" alt="" width="28" height="28" class="brand-icon brand-icon-light" />
+        <span class="brand-wordmark">Sci<span class="brand-accent">Script</span></span>
+        <span class="version-pill">v0.1</span>
+      </a>
+      <nav class="top-nav" aria-label="Primary">
+        <a class="top-nav-link" href="index.html">Home</a><a class="top-nav-link" href="tour.html">Tour</a><a class="top-nav-link" href="syntax.html">Reference</a><a class="top-nav-link" href="stdlib.html">Stdlib</a><a class="top-nav-link active" href="examples.html">Examples</a><a class="top-nav-link" href="architecture.html">Architecture</a>
+      </nav>
+    </div>
+    <div class="header-right">
+      <button class="search-trigger" id="search-open" type="button" aria-label="Search documentation">
+        <span class="label">Search docs...</span>
+        <span class="kbd">&#8984;K</span>
+      </button>
+      <button class="theme-btn" id="theme-toggle" type="button" aria-label="Toggle color theme">Theme</button>
+    </div>
+  </header>
+
+  <div class="layout">
+  <nav class="sidebar" id="sidebar" aria-label="Documentation navigation">
+    <div class="nav-group"><div class="nav-group-title">Getting Started</div><a class="nav-link" href="tour.html">Language Tour</a></div><div class="nav-group"><div class="nav-group-title">Language Reference</div><a class="nav-link" href="syntax.html">Syntax &amp; Grammar</a><a class="nav-link" href="types.html">Types, Mutability &amp; Memory</a><a class="nav-link" href="units.html">Physical Units &amp; Dimensions</a><a class="nav-link" href="tensors.html">Vectors, Matrices &amp; Broadcasting</a><a class="nav-link" href="control-flow.html">Functions, Control Flow &amp; Modules</a></div><div class="nav-group"><div class="nav-group-title">Scientific Computing</div><a class="nav-link" href="autodiff.html">Autodiff &amp; ODE Solvers</a><a class="nav-link" href="stdlib.html">Builtins &amp; Standard Library</a><a class="nav-link" href="packages-ffi.html">Packages &amp; Native Rust FFI</a></div><div class="nav-group"><div class="nav-group-title">Examples, Tooling &amp; Internals</div><a class="nav-link active" href="examples.html">Examples Gallery</a><a class="nav-link" href="tooling.html">CLI, REPL, LSP &amp; VS Code</a><a class="nav-link" href="architecture.html">Compiler Architecture</a></div>
+  </nav>
+
+  <div class="main-wrap">
+    <main class="content">
+      <div class="page-eyebrow">Examples &amp; Patterns</div>
+      <h1>Examples Gallery</h1>
+      <p class="lead">Every example below corresponds directly to working programs in the repository&#39;s <code>examples/</code> directory.</p>
+      <h2 id="1-damped-harmonic-oscillator-std-ode-std-plot">1. Damped Harmonic Oscillator (<code>std.ode</code> + <code>std.plot</code>)<a class="heading-anchor" href="#1-damped-harmonic-oscillator-std-ode-std-plot" aria-label="Link to section">#</a></h2>
+<p>Solves <code>m·x&#39;&#39; + c·x&#39; + k·x = 0</code> (as a first-order 2-state system <code>[x, v]</code>) using Dormand-Prince RK45 and plots displacement in centimeters with <code>ruviz</code>:</p>
+<div class="code-block"><div class="code-header"><span>examples/harmonic_oscillator.sci</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">use</span> std.ode
+<span class="tok-kw">use</span> std.plot
+
+<span class="tok-com">/// Right-hand side for a damped harmonic oscillator with state `y = [x, v]`</span>
+<span class="tok-com">/// (`y[0]` = displacement in m, `y[1]` = velocity in m/s).</span>
+<span class="tok-kw">fn</span> <span class="tok-fn">osc_rhs</span>(t: <span class="tok-ty">float</span><span class="tok-unit">[s]</span>, y: <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">float</span>, <span class="tok-num">2</span>&gt;) <span class="tok-op">-&gt;</span> <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">float</span>, <span class="tok-num">2</span>&gt; {
+    <span class="tok-kw">let</span> mass      = <span class="tok-num">2.0</span>
+    <span class="tok-kw">let</span> stiffness = <span class="tok-num">50.0</span>
+    <span class="tok-kw">let</span> damping   = <span class="tok-num">0.8</span>
+    <span class="tok-kw">let</span> x = y[<span class="tok-num">0</span>]
+    <span class="tok-kw">let</span> v = y[<span class="tok-num">1</span>]
+    [v, -(stiffness * x + damping * v) / mass]
+}
+
+<span class="tok-kw">fn</span> <span class="tok-fn">main</span>() {
+    <span class="tok-kw">let</span> y0 = [<span class="tok-num">0.25</span>, <span class="tok-num">0.0</span>]
+    <span class="tok-kw">let</span> sol = ode.<span class="tok-fn">solve</span>(osc_rhs, y0: y0, t_span: (<span class="tok-num">0.0</span> <span class="tok-unit">[s]</span>, <span class="tok-num">6.0</span> <span class="tok-unit">[s]</span>))
+
+    <span class="tok-kw">let</span> xs_cm = sol.y[<span class="tok-num">0</span>] * <span class="tok-num">100.0</span>
+    <span class="tok-fn">print</span>(<span class="tok-str">&quot;Simulated ${sol.t.len()} adaptive RK45 steps&quot;</span>)
+    <span class="tok-fn">print</span>(<span class="tok-str">&quot;Final displacement: ${xs_cm[-1]:.4f} cm&quot;</span>)
+
+    <span class="tok-kw">let</span> fig = plot.<span class="tok-fn">figure</span>(title: <span class="tok-str">&quot;Damped Harmonic Oscillator&quot;</span>)
+    fig.<span class="tok-fn">line</span>(sol.t <span class="tok-kw">in</span> <span class="tok-unit">[s]</span>, xs_cm, label: <span class="tok-str">&quot;x(t) [cm]&quot;</span>)
+    fig.<span class="tok-fn">xlabel</span>(<span class="tok-str">&quot;Time [s]&quot;</span>)
+    fig.<span class="tok-fn">ylabel</span>(<span class="tok-str">&quot;Displacement [cm]&quot;</span>)
+    fig.<span class="tok-fn">size</span>(<span class="tok-num">1200</span>, <span class="tok-num">720</span>)
+    fig.<span class="tok-fn">save</span>(<span class="tok-str">&quot;oscillator.svg&quot;</span>)
+}</code></pre></div>
+<div class="code-block"><div class="code-header"><span>bash</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bash"><span class="tok-fn">sciscript</span> <span class="tok-kw">run</span> examples/harmonic_oscillator.sci</code></pre></div>
+<h2 id="2-3-node-spring-truss-a-b-compile-time-si-units">2. 3-Node Spring Truss (<code>A \ b</code> + Compile-Time SI Units)<a class="heading-anchor" href="#2-3-node-spring-truss-a-b-compile-time-si-units" aria-label="Link to section">#</a></h2>
+<p>Demonstrates unit-attached matrix literals (<code>[N/m]</code>), native LU left-division (<code>K \ f</code> inferring <code>Vec&lt;float[m], 3&gt;</code>), energy dot product (<code>[N] · [m] -&gt; [J]</code>), and vector unit conversion (<code>u in [mm]</code>):</p>
+<div class="code-block"><div class="code-header"><span>examples/truss_solve.sci</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">fn</span> <span class="tok-fn">main</span>() {
+    <span class="tok-kw">let</span> K = [
+         <span class="tok-num">200.0</span>, -<span class="tok-num">100.0</span>,    <span class="tok-num">0.0</span>;
+        -<span class="tok-num">100.0</span>,  <span class="tok-num">200.0</span>, -<span class="tok-num">100.0</span>;
+           <span class="tok-num">0.0</span>, -<span class="tok-num">100.0</span>,  <span class="tok-num">100.0</span>
+    ] <span class="tok-unit">[N/m]</span>
+
+    <span class="tok-kw">let</span> f = [<span class="tok-num">0.0</span>, <span class="tok-num">50.0</span>, <span class="tok-num">100.0</span>] <span class="tok-unit">[N]</span>
+
+    <span class="tok-com">// Solve K * u = f natively via LU factorization with partial pivoting</span>
+    <span class="tok-kw">let</span> u = K <span class="tok-op">\</span> f
+    <span class="tok-kw">let</span> energy = <span class="tok-num">0.5</span> * <span class="tok-fn">dot</span>(f, u)
+
+    <span class="tok-fn">print</span>(<span class="tok-str">&quot;Nodal displacements [m]:  ${u}&quot;</span>)
+    <span class="tok-fn">print</span>(<span class="tok-str">&quot;Nodal displacements [mm]: ${u in [mm]}&quot;</span>)
+    <span class="tok-fn">print</span>(<span class="tok-str">&quot;Total strain energy:      ${energy:.2f} J&quot;</span>)
+}</code></pre></div>
+<h2 id="3-newton-raphson-root-finding-ad-deriv">3. Newton-Raphson Root Finding (<code>ad.deriv</code>)<a class="heading-anchor" href="#3-newton-raphson-root-finding-ad-deriv" aria-label="Link to section">#</a></h2>
+<p>Finds the fixed point of <code>cos(x) = x</code> to <code>1e-12</code> in 8 iterations using compiler-synthesized forward-mode autodiff:</p>
+<div class="code-block"><div class="code-header"><span>examples/autodiff_newton.sci</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">fn</span> <span class="tok-fn">f</span>(x: <span class="tok-ty">float</span>) <span class="tok-op">-&gt;</span> <span class="tok-ty">float</span> {
+    <span class="tok-fn">cos</span>(x) - x
+}
+
+<span class="tok-kw">fn</span> <span class="tok-fn">main</span>() {
+    <span class="tok-kw">var</span> x = <span class="tok-num">0.5</span>
+    <span class="tok-kw">for</span> iter <span class="tok-kw">in</span> <span class="tok-num">0</span>..<span class="tok-num">8</span> {
+        <span class="tok-kw">let</span> fx  = <span class="tok-fn">f</span>(x)
+        <span class="tok-kw">let</span> dfx = ad.<span class="tok-fn">deriv</span>(f, x)
+        x = x - fx / dfx
+        <span class="tok-fn">print</span>(<span class="tok-str">&quot;iter ${iter}: x = ${x:.10f}, |f(x)| = ${abs(f(x)):.12e}&quot;</span>)
+    }
+    <span class="tok-kw">assert</span> <span class="tok-fn">abs</span>(<span class="tok-fn">cos</span>(x) - x) &lt; <span class="tok-num">1e-12</span>, <span class="tok-str">&quot;Newton solver did not converge&quot;</span>
+}</code></pre></div>
+<h2 id="4-broadcasted-waveform-fft-statistics">4. Broadcasted Waveform, FFT &amp; Statistics<a class="heading-anchor" href="#4-broadcasted-waveform-fft-statistics" aria-label="Link to section">#</a></h2>
+<p>Combines <code>linspace</code> over physical seconds, unit cancellation <code>[Hz] * [s] -&gt; 1</code>, dotted trigonometric broadcasting (<code>sin.</code>, <code>cos.</code>, <code>.+</code>), DFT magnitude (<code>std.signal</code>), and summary stats (<code>std.stats</code>):</p>
+<div class="code-block"><div class="code-header"><span>examples/signal_fft_stats.sci</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-sci"><span class="tok-kw">use</span> std.signal
+<span class="tok-kw">use</span> std.stats
+
+<span class="tok-kw">fn</span> <span class="tok-fn">main</span>() {
+    <span class="tok-kw">let</span> t = <span class="tok-fn">linspace</span>(<span class="tok-num">0.0</span> <span class="tok-unit">[s]</span>, <span class="tok-num">1.0</span> <span class="tok-unit">[s]</span>, <span class="tok-num">128</span>)
+    <span class="tok-kw">let</span> wave = <span class="tok-fn">sin</span>.(<span class="tok-num">2.0</span> * <span class="tok-num">PI</span> * <span class="tok-num">8.0</span> <span class="tok-unit">[Hz]</span> * t)
+            <span class="tok-op">.+</span> <span class="tok-num">0.5</span> * <span class="tok-fn">cos</span>.(<span class="tok-num">2.0</span> * <span class="tok-num">PI</span> * <span class="tok-num">20.0</span> <span class="tok-unit">[Hz]</span> * t)
+
+    <span class="tok-kw">let</span> spec = signal.<span class="tok-fn">fft_mag</span>(wave)
+    <span class="tok-fn">print</span>(<span class="tok-str">&quot;Signal mean = ${stats.mean(wave):.4f}, std = ${stats.std(wave):.4f}&quot;</span>)
+    <span class="tok-fn">print</span>(<span class="tok-str">&quot;FFT peak magnitude = ${max(spec):.2f}&quot;</span>)
+}</code></pre></div>
+<h2 id="5-multi-file-native-rust-packages">5. Multi-File &amp; Native Rust Packages<a class="heading-anchor" href="#5-multi-file-native-rust-packages" aria-label="Link to section">#</a></h2>
+<p>The repository includes three complete package examples under <code>examples/packages/</code>:</p>
+<div class="table-wrap"><table><thead><tr><th>Package</th><th>Kind</th><th>Highlights</th></tr></thead><tbody><tr><td><code>examples/packages/thermo/</code></td><td>Pure SciScript</td><td>Ideal gas &amp; compressible flow library with <code>pub const</code> SI constants, affine <code>degC &lt;-&gt; K</code> conversions, default/named args, and <code>@test</code> suites</td></tr><tr><td><code>examples/packages/counter/</code></td><td>Rust <code>cdylib</code>/<code>staticlib</code></td><td>Minimal <code>@drop</code> + <code>@get</code> <code>extern type Counter</code> with <code>impl Counter</code> static constructors and methods</td></tr><tr><td><code>examples/packages/kalman/</code></td><td>Rust + SI units + <code>std.rng</code></td><td>1D constant-velocity Kalman filter exposing unit-typed <code>@get</code> properties (<code>float[m]</code>, <code>float[m/s]</code>, <code>float[m^2]</code>), <code>@index_get</code> state vector, and <code>@link_name</code></td></tr></tbody></table></div>
+<div class="code-block"><div class="code-header"><span>bash</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bash"><span class="tok-fn">sciscript</span> <span class="tok-kw">run</span> examples/packages/thermo/demo.sci
+<span class="tok-fn">sciscript</span> <span class="tok-kw">run</span> examples/packages/kalman/demo.sci
+<span class="tok-fn">sciscript</span> <span class="tok-kw">test</span> examples/packages/kalman/kalman_test.sci</code></pre></div>
+
+      <div class="page-nav"><div><a href="packages-ffi.html"><div class="dir">&larr; Previous</div><div class="title">Packages &amp; Native Rust FFI</div></a></div><div class="next"><a href="tooling.html"><div class="dir">Next &rarr;</div><div class="title">CLI, REPL, LSP &amp; VS Code</div></a></div></div>
+      <footer class="doc-footer">SciScript v0.1 — Built from Markdown &amp; TOML by sciscript-sitegen (Rust + sciscript-lexer).</footer>
+    </main>
+  </div>
+
+  <aside class="toc" id="toc" aria-label="On this page">
+    <div class="toc-title">On this page</div><a href="#1-damped-harmonic-oscillator-std-ode-std-plot">1. Damped Harmonic Oscillator (std.ode + std.plot)</a><a href="#2-3-node-spring-truss-a-b-compile-time-si-units">2. 3-Node Spring Truss (A \ b + Compile-Time SI Units)</a><a href="#3-newton-raphson-root-finding-ad-deriv">3. Newton-Raphson Root Finding (ad.deriv)</a><a href="#4-broadcasted-waveform-fft-statistics">4. Broadcasted Waveform, FFT &amp; Statistics</a><a href="#5-multi-file-native-rust-packages">5. Multi-File &amp; Native Rust Packages</a>
+  </aside>
+</div>
+
+
+  <div class="search-backdrop" id="search-backdrop" aria-hidden="true">
+    <div class="search-modal" role="dialog" aria-modal="true" aria-label="Search documentation">
+      <div class="search-input-wrap">
+        <input class="search-input" id="search-input" type="text" placeholder="Search units, tensors, autodiff, ODEs, stdlib, CLI..." autocomplete="off" />
+        <span class="kbd">ESC</span>
+      </div>
+      <div class="search-results" id="search-results"></div>
+    </div>
+  </div>
+
+  <script src="assets/search-index.js"></script>
+  <script src="assets/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CLI, REPL, LSP &amp; VS Code — SciScript Docs</title>
+  <meta name="description" content="Reference for the sciscript CLI (run, build, check, test, repl, lsp), interactive REPL, 17-capability Language Server, formatter, and VS Code extension." />
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
+  <script>
+    (function () {
+      var saved = localStorage.getItem("sciscript-theme");
+      var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+    })();
+  </script>
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body class="page-docs">
+  <header class="site-header">
+    <div class="header-left">
+      <button class="menu-btn" id="menu-toggle" type="button" aria-label="Toggle navigation">&#9776;</button>
+      <a class="brand" href="index.html">
+        <img src="assets/icon.svg" alt="" width="28" height="28" class="brand-icon brand-icon-dark" />
+        <img src="assets/icon-light.svg" alt="" width="28" height="28" class="brand-icon brand-icon-light" />
+        <span class="brand-wordmark">Sci<span class="brand-accent">Script</span></span>
+        <span class="version-pill">v0.1</span>
+      </a>
+      <nav class="top-nav" aria-label="Primary">
+        <a class="top-nav-link" href="index.html">Home</a><a class="top-nav-link" href="tour.html">Tour</a><a class="top-nav-link" href="syntax.html">Reference</a><a class="top-nav-link" href="stdlib.html">Stdlib</a><a class="top-nav-link" href="examples.html">Examples</a><a class="top-nav-link" href="architecture.html">Architecture</a>
+      </nav>
+    </div>
+    <div class="header-right">
+      <button class="search-trigger" id="search-open" type="button" aria-label="Search documentation">
+        <span class="label">Search docs...</span>
+        <span class="kbd">&#8984;K</span>
+      </button>
+      <button class="theme-btn" id="theme-toggle" type="button" aria-label="Toggle color theme">Theme</button>
+    </div>
+  </header>
+
+  <div class="layout">
+  <nav class="sidebar" id="sidebar" aria-label="Documentation navigation">
+    <div class="nav-group"><div class="nav-group-title">Getting Started</div><a class="nav-link" href="tour.html">Language Tour</a></div><div class="nav-group"><div class="nav-group-title">Language Reference</div><a class="nav-link" href="syntax.html">Syntax &amp; Grammar</a><a class="nav-link" href="types.html">Types, Mutability &amp; Memory</a><a class="nav-link" href="units.html">Physical Units &amp; Dimensions</a><a class="nav-link" href="tensors.html">Vectors, Matrices &amp; Broadcasting</a><a class="nav-link" href="control-flow.html">Functions, Control Flow &amp; Modules</a></div><div class="nav-group"><div class="nav-group-title">Scientific Computing</div><a class="nav-link" href="autodiff.html">Autodiff &amp; ODE Solvers</a><a class="nav-link" href="stdlib.html">Builtins &amp; Standard Library</a><a class="nav-link" href="packages-ffi.html">Packages &amp; Native Rust FFI</a></div><div class="nav-group"><div class="nav-group-title">Examples, Tooling &amp; Internals</div><a class="nav-link" href="examples.html">Examples Gallery</a><a class="nav-link active" href="tooling.html">CLI, REPL, LSP &amp; VS Code</a><a class="nav-link" href="architecture.html">Compiler Architecture</a></div>
+  </nav>
+
+  <div class="main-wrap">
+    <main class="content">
+      <div class="page-eyebrow">Tooling</div>
+      <h1>CLI, REPL, LSP &amp; VS Code</h1>
+      <p class="lead">A single <code>sciscript</code> binary provides JIT execution, AOT compilation, static checking, testing, an interactive REPL, and a full Language Server.</p>
+      <h2 id="sciscript-cli-reference"><code>sciscript</code> CLI Reference<a class="heading-anchor" href="#sciscript-cli-reference" aria-label="Link to section">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Command</th><th>Flags</th><th>Description</th></tr></thead><tbody><tr><td><code>sciscript run &lt;file&gt;</code></td><td><code>--pkg SPEC</code>, <code>--lib PATH</code></td><td>Static check + Cranelift JIT compile and execute <code>main()</code></td></tr><tr><td><code>sciscript build &lt;file&gt;</code></td><td><code>-o &lt;out&gt;</code>, <code>--runtime &lt;path&gt;</code>, <code>--pkg SPEC</code>, <code>--lib PATH</code></td><td>AOT compile to <code>.o</code> via Cranelift and link with <code>cc</code> against <code>libsciscript_stdlib.a</code> into a standalone executable</td></tr><tr><td><code>sciscript check &lt;file&gt;</code></td><td><code>--pkg SPEC</code></td><td>Fast syntax, type, unit, shape, and mutability check without codegen</td></tr><tr><td><code>sciscript test &lt;file&gt;</code></td><td><code>--pkg SPEC</code>, <code>--lib PATH</code></td><td>JIT-compile and run every <code>@test</code> function in the file</td></tr><tr><td><code>sciscript repl</code></td><td>—</td><td>Start the interactive JIT REPL</td></tr><tr><td><code>sciscript lsp</code></td><td>—</td><td>Run the JSON-RPC Language Server over stdio</td></tr></tbody></table></div>
+<div class="code-block"><div class="code-header"><span>bash</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-bash"><span class="tok-com"># Quick check &amp; JIT run</span>
+<span class="tok-fn">sciscript</span> <span class="tok-kw">check</span> examples/truss_solve.sci
+<span class="tok-fn">sciscript</span> <span class="tok-kw">run</span> examples/truss_solve.sci
+
+<span class="tok-com"># Build a standalone native executable</span>
+<span class="tok-fn">sciscript</span> <span class="tok-kw">build</span> examples/truss_solve.sci <span class="tok-attr">-o</span> truss
+<span class="tok-fn">./truss</span>
+
+<span class="tok-com"># Run unit tests in a package</span>
+<span class="tok-fn">sciscript</span> <span class="tok-kw">test</span> examples/packages/thermo/thermo_test.sci</code></pre></div>
+<h2 id="interactive-jit-repl">Interactive JIT REPL<a class="heading-anchor" href="#interactive-jit-repl" aria-label="Link to section">#</a></h2>
+<p>Launch <code>sciscript repl</code> for quick calculations and type/unit exploration:</p>
+<ul><li>Type any expression to evaluate and print its value via Cranelift JIT.</li><li><code>let</code> and <code>var</code> bindings persist across lines in the session history.</li><li>Built-in REPL commands:<ul><li><code>:type &lt;expr&gt;</code> — inspect the inferred type and physical unit of an expression without executing it.</li><li><code>:quit</code> / <code>:q</code> — exit the REPL.</li></ul></li></ul>
+<div class="code-block"><div class="code-header"><span>text</span><button class="copy-btn" type="button">Copy</button></div><pre><code class="language-text">sci&gt; let v = 90.0 [km/h]
+sci&gt; :type v
+float[m/s]
+sci&gt; v in [m/s]
+25</code></pre></div>
+<h2 id="language-server-sciscript-lsp">Language Server (<code>sciscript lsp</code>)<a class="heading-anchor" href="#language-server-sciscript-lsp" aria-label="Link to section">#</a></h2>
+<p>The built-in Language Server (<code>sciscript-lsp</code>) indexes workspace <code>.sci</code> files on startup, re-checks dependent modules on edit, and reuses the exact compiler analysis pass (<code>CheckedProgram</code>) to deliver 17 IDE capabilities:</p>
+<div class="table-wrap"><table><thead><tr><th>Category</th><th>Implemented Capabilities</th></tr></thead><tbody><tr><td>Inspection</td><td>Live diagnostics, hover with doc comments + inferred types &amp; SI units, inline type/unit inlay hints, signature help</td></tr><tr><td>Navigation</td><td>Go to Definition, Find References, Document Symbols, cross-file Workspace Symbols, Call Hierarchy, Document Highlight (read/write)</td></tr><tr><td>Editing</td><td>Context-aware completions (SI units inside <code>[...]</code>, members after <code>.</code>, locals/builtins/modules), scope-aware Rename, Quick Fixes (<code>let</code> → <code>var</code> on E0206, <code>as float</code> on E0204, insert type annotation)</td></tr><tr><td>Structure &amp; Run</td><td>Delimiter-aware Document Formatting (<code>lsp/src/format.rs</code>), Folding Ranges, Semantic Tokens, CodeLens (<code>▶ Run</code> on <code>main</code>, <code>▶ Run Test</code> on <code>@test</code>)</td></tr></tbody></table></div>
+<h2 id="vs-code-extension-editors-vscode">VS Code Extension (<code>editors/vscode</code>)<a class="heading-anchor" href="#vs-code-extension-editors-vscode" aria-label="Link to section">#</a></h2>
+<p>The zero-dependency VS Code extension connects directly to <code>sciscript lsp</code> over stdio:</p>
+<ul><li>Auto-detects <code>sciscript</code> in workspace <code>target/release</code>, <code>target/debug</code>, <code>~/.cargo/bin</code>, or <code>PATH</code> (overridable via <code>sciscript.serverPath</code>).</li><li>Ships a dedicated TextMate grammar (<code>syntaxes/sciscript.tmLanguage.json</code>) and bracket/comment language configuration.</li><li>Adds editor commands and title-bar actions: <strong>Run File</strong>, <strong>Check File</strong>, <strong>Test File</strong>, and <strong>Restart Language Server</strong>, plus a toggle for <code>sciscript.inlayHints.enabled</code>.</li></ul>
+
+      <div class="page-nav"><div><a href="examples.html"><div class="dir">&larr; Previous</div><div class="title">Examples Gallery</div></a></div><div class="next"><a href="architecture.html"><div class="dir">Next &rarr;</div><div class="title">Compiler Architecture</div></a></div></div>
+      <footer class="doc-footer">SciScript v0.1 — Built from Markdown &amp; TOML by sciscript-sitegen (Rust + sciscript-lexer).</footer>
+    </main>
+  </div>
+
+  <aside class="toc" id="toc" aria-label="On this page">
+    <div class="toc-title">On this page</div><a href="#sciscript-cli-reference">sciscript CLI Reference</a><a href="#interactive-jit-repl">Interactive JIT REPL</a><a href="#language-server-sciscript-lsp">Language Server (sciscript lsp)</a><a href="#vs-code-extension-editors-vscode">VS Code Extension (editors/vscode)</a>
+  </aside>
+</div>
+
+
+  <div class="search-backdrop" id="search-backdrop" aria-hidden="true">
+    <div class="search-modal" role="dialog" aria-modal="true" aria-label="Search documentation">
+      <div class="search-input-wrap">
+        <input class="search-input" id="search-input" type="text" placeholder="Search units, tensors, autodiff, ODEs, stdlib, CLI..." autocomplete="off" />
+        <span class="kbd">ESC</span>
+      </div>
+      <div class="search-results" id="search-results"></div>
+    </div>
+  </div>
+
+  <script src="assets/search-index.js"></script>
+  <script src="assets/site.js"></script>
+</body>
+</html>

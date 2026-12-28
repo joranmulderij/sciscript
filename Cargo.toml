@@ -19,6 +19,7 @@ members = [
     "stdlib/ode",
     "stdlib/signal",
     "stdlib/plot",
+    "website/builder",
 ]
 
 [workspace.package]

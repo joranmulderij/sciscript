@@ -1,0 +1,262 @@
+[meta]
+title = "SciScript — Native Scientific & Engineering Programming Language"
+description = "A statically typed, Cranelift-compiled language for scientific computing with compile-time SI units, shape-checked matrices, forward-mode autodiff, and adaptive ODE solvers."
+
+[hero]
+eyebrow = "Native Scientific Language · v0.1"
+headline_prefix = "Write textbook equations."
+headline_accent = "Compile to native code."
+subtitle = "SciScript pairs clean brace-delimited syntax with compile-time SI dimensional analysis, shape-checked linear algebra, compiler-native forward-mode autodiff, and a fast Rust/Cranelift JIT & AOT compiler."
+primary_cta_label = "Take the Language Tour"
+primary_cta_href = "tour.html"
+secondary_cta_label = "Read the Docs"
+secondary_cta_href = "syntax.html"
+tertiary_cta_label = "Browse Examples"
+tertiary_cta_href = "examples.html"
+
+[[hero.quick_commands]]
+label = "JIT Run"
+cmd = "sciscript run examples/truss_solve.sci"
+
+[[hero.quick_commands]]
+label = "AOT Build"
+cmd = "sciscript build examples/truss_solve.sci -o truss"
+
+[[hero.quick_commands]]
+label = "Tests"
+cmd = "sciscript test examples/packages/thermo/thermo_test.sci"
+
+[[hero.metrics]]
+value = "8-Axis SI"
+label = "Zero-cost erased units"
+
+[[hero.metrics]]
+value = "Cranelift"
+label = "Native JIT & AOT"
+
+[[hero.metrics]]
+value = "ad.deriv"
+label = "Dual-number MIR pass"
+
+[[hero.metrics]]
+value = "17-Cap LSP"
+label = "Units in hover & hints"
+
+[showcase]
+eyebrow = "Live Examples"
+title = "SciScript in Action"
+subtitle = "Every snippet below compiles and runs directly with the current SciScript toolchain."
+
+[[showcase.tabs]]
+id = "truss"
+label = "Units & Solve"
+filename = "truss_solve.sci"
+compile_note = "Mat<float[N/m], 3, 3> \\ Vec<float[N], 3> -> Vec<float[m], 3>"
+summary = "Solve `K * u = f` via native LU factorization (`\\`) while tracking `[N/m]`, `[N]`, `[m]`, `[mm]`, and `[J]` at compile time."
+doc_href = "units.html"
+doc_label = "Explore Physical Units"
+code = """// 3-Node Spring Truss — Linear Solve with Compile-Time SI Units
+fn main() {
+    let K = [
+         200.0, -100.0,    0.0;
+        -100.0,  200.0, -100.0;
+           0.0, -100.0,  100.0
+    ] [N/m]
+
+    let f = [0.0, 50.0, 100.0] [N]
+
+    // Solve K * u = f via LU with partial pivoting
+    let u = K \\ f
+    let energy = 0.5 * dot(f, u)
+
+    print("Displacements [mm]: ${u in [mm]}")
+    print("Strain energy:      ${energy:.2f} J")
+}"""
+
+[[showcase.tabs]]
+id = "ode"
+label = "ODE & Plot"
+filename = "harmonic_oscillator.sci"
+compile_note = "Adaptive Dormand-Prince RK45 + ruviz"
+summary = "Integrate a damped harmonic oscillator with `std.ode`, convert time to dimensionless seconds via `in [s]`, and render publication-ready SVG/PNG/PDF plots."
+doc_href = "autodiff.html"
+doc_label = "Explore ODE Solvers"
+code = """use std.ode
+use std.plot
+
+fn osc_rhs(t: float[s], y: Vec<float, 2>) -> Vec<float, 2> {
+    let mass = 2.0; let k = 50.0; let c = 0.8
+    let x = y[0]; let v = y[1]
+    [v, -(k * x + c * v) / mass]
+}
+
+fn main() {
+    let sol = ode.solve(osc_rhs, y0: [0.25, 0.0], t_span: (0.0 [s], 6.0 [s]))
+    let xs_cm = sol.y[0] * 100.0
+    print("Steps: ${sol.t.len()}, final x: ${xs_cm[-1]:.4f} cm")
+
+    let fig = plot.figure(title: "Damped Harmonic Oscillator")
+    fig.line(sol.t in [s], xs_cm, label: "x(t) [cm]")
+    fig.xlabel("Time [s]")
+    fig.ylabel("Displacement [cm]")
+    fig.save("oscillator.svg")
+}"""
+
+[[showcase.tabs]]
+id = "autodiff"
+label = "Autodiff"
+filename = "autodiff_newton.sci"
+compile_note = "MIR-synthesized forward-mode JVP"
+summary = "Call `ad.deriv(f, x)` with zero finite-difference error: the compiler synthesizes a dual-number tangent function directly in MIR."
+doc_href = "autodiff.html"
+doc_label = "Explore Autodiff"
+code = """// Newton-Raphson Root Finding with Compiler-Native Forward-Mode AD
+fn f(x: float) -> float {
+    cos(x) - x
+}
+
+fn main() {
+    var x = 0.5
+    for iter in 0..8 {
+        let fx  = f(x)
+        let dfx = ad.deriv(f, x)    // exact dual-number derivative
+        x = x - fx / dfx
+        print("iter ${iter}: x = ${x:.10f}, |f(x)| = ${abs(f(x)):.12e}")
+    }
+    assert abs(cos(x) - x) < 1e-12, "Newton solver did not converge"
+}"""
+
+[[showcase.tabs]]
+id = "signal"
+label = "Signal & Stats"
+filename = "signal_fft_stats.sci"
+compile_note = "[Hz] * [s] -> dimensionless + broadcasted trig"
+summary = "Generate waveforms with dotted math broadcasting (`sin.`, `cos.`, `.+`), run single-sided DFT with `std.signal`, and compute dimension-preserving statistics with `std.stats`."
+doc_href = "stdlib.html"
+doc_label = "Explore Standard Library"
+code = """use std.signal
+use std.stats
+
+fn main() {
+    let t = linspace(0.0 [s], 1.0 [s], 128)
+    let wave = sin.(2.0 * PI * 8.0 [Hz] * t)
+            .+ 0.5 * cos.(2.0 * PI * 20.0 [Hz] * t)
+
+    let spec = signal.fft_mag(wave)
+    print("Mean = ${stats.mean(wave):.4f}, std = ${stats.std(wave):.4f}")
+    print("FFT peak magnitude = ${max(spec):.2f}")
+}"""
+
+[diagnostics]
+eyebrow = "Compile-Time Guarantees"
+title = "Catch unit, shape, and aliasing bugs before running a single step"
+subtitle = "SciScript checks physical dimensions, static container shapes, constant index bounds, and mutability before emitting machine code — then erases units completely into raw IEEE-754 doubles."
+source_filename = "kinematics.sci"
+source_code = """fn main() {
+    let dist = 120.0 [m]
+    let dt   = 4.0 [s]
+    let vel  = dist / dt          // inferred: float[m/s]
+    let bad  = vel + 9.81 [m/s^2] // dimension mismatch!
+}"""
+diagnostic_output = """error[E0201]: incompatible physical dimensions in addition/subtraction
+   ┌─ kinematics.sci:5:16
+   │
+ 5 │     let bad  = vel + 9.81 [m/s^2]
+   │                ^^^^^^^^^^^^^^^^^^ cannot combine `float[m/s]` and `float[m/s^2]`
+   = help: physical quantities must have identical dimensions for this operation"""
+
+[[diagnostics.points]]
+title = "Zero Runtime Overhead"
+detail = "All `float[Dim]` values erase to plain 64-bit `f64` floats in MIR. Scale factors like `[km]` or affine offsets like `[degC]` are folded inline at attachment and `in [...]` conversion sites."
+
+[[diagnostics.points]]
+title = "Static Shape & Bounds Checks"
+detail = "Matrix dimensions (`Mat<T, R, C>`) and vector lengths (`Vec<T, N>`) are checked across `*`, `\\`, `cross`, and constant indices (including negative indices like `v[-1]`)."
+
+[[diagnostics.points]]
+title = "Strict Immutability & Deterministic RC"
+detail = "`let` bindings cannot be mutated or aliased into `var` without explicit `copy(...)` or `deepcopy(...)`. Heap objects use deterministic reference counting — no GC pauses."
+
+[pillars]
+eyebrow = "Core Capabilities"
+title = "Everything built for mathematical & engineering code"
+subtitle = "Designed end-to-end as a cohesive Rust workspace: compiler, runtime, standard library, native package loader, and IDE tooling."
+
+[[pillars.items]]
+badge = "Zero Runtime Cost"
+title = "First-Class Physical Units"
+description = "8-axis rational exponent algebra (`m`, `kg`, `s`, `A`, `K`, `mol`, `cd`, `rad`), 14 SI prefixes, affine `degC`/`degF`, custom `dim`/`unit` declarations, and dimension-polymorphic `<dim D>` functions."
+href = "units.html"
+
+[[pillars.items]]
+badge = "Shape-Checked"
+title = "Vectors, Matrices & Broadcasting"
+description = "Static and dynamic `Vec<T, N>` / `Mat<T, R, C>`, column-major matrices, `A \\ b` LU solve, `.T` transpose, vector slicing, row/column extraction, and dotted elementwise operators."
+href = "tensors.html"
+
+[[pillars.items]]
+badge = "Compiler-Native"
+title = "Autodiff & Adaptive ODEs"
+description = "Exact forward-mode derivatives via `ad.deriv(f, x)` synthesized directly in MIR, paired with adaptive Dormand-Prince RK45 integration in `std.ode` and 2D plotting in `std.plot`."
+href = "autodiff.html"
+
+[[pillars.items]]
+badge = "Deterministic RC"
+title = "Safe Mutability & Reference Counting"
+description = "Clear `let`/`var`/`mut` semantics with compile-time anti-aliasing (E0206), explicit `copy`/`deepcopy`, and intrusive deterministic RC with dead-temporary move elision."
+href = "types.html"
+
+[[pillars.items]]
+badge = "Auto-Built Cargo FFI"
+title = "Pure & Native Rust Packages"
+description = "Auto-discovered `.sci` modules plus seamless Rust FFI using `extern type` (`@drop`, `@get`, `@index_get`) and automatic `cargo build --release` linking for both JIT and AOT."
+href = "packages-ffi.html"
+
+[[pillars.items]]
+badge = "Cranelift + LSP"
+title = "Fast JIT, Native AOT & Full IDE"
+description = "Instant execution with `sciscript run`, standalone native binaries via `sciscript build`, built-in `@test` runner, interactive REPL, and a 17-capability LSP + VS Code extension."
+href = "tooling.html"
+
+[philosophy]
+eyebrow = "Design Choices"
+title = "Pragmatic engineering trade-offs"
+subtitle = "Every choice in SciScript prioritizes mathematical clarity, static safety, and predictable native performance."
+
+[[philosophy.rows]]
+area = "Syntax"
+choice = "Brace-delimited `{ ... }` blocks, Unicode math identifiers"
+rationale = "Whitespace-agnostic layout eliminates copy-paste indentation bugs while letting equations use `ω_n`, `Δt`, or pure ASCII."
+
+[[philosophy.rows]]
+area = "Indexing"
+choice = "0-based with Python-style negative indices (`v[-1]`)"
+rationale = "Zero friction with Rust/C FFI and FFT bins, while negative indexing makes tail access ergonomic and bounds-checked."
+
+[[philosophy.rows]]
+area = "Physical Units"
+choice = "8-axis rational exponents, erased in MIR"
+rationale = "Prevents unit-mismatch bugs across scalars, vectors, matrices, `\\` solves, and `ad.deriv` with zero runtime tax."
+
+[[philosophy.rows]]
+area = "Memory Model"
+choice = "Value scalars + deterministic intrusive RC for containers"
+rationale = "No garbage-collector pauses and no lifetime annotations; `let`/`var`/`mut` rules prevent accidental shared mutation."
+
+[[philosophy.rows]]
+area = "Code Generation"
+choice = "Single Cranelift backend for both JIT and AOT"
+rationale = "Sub-second startup for `run`, `test`, and `repl`, plus standalone native binaries via `build` using one unified IR."
+
+[[philosophy.rows]]
+area = "Extensibility"
+choice = "First-class C-ABI `extern type` + Cargo auto-build"
+rationale = "Wrap heavy numerical Rust crates behind ergonomic, unit-typed SciScript APIs with automatic RAII cleanup (`@drop`)."
+
+[cta]
+title = "Ready to try SciScript?"
+subtitle = "Walk through the language in 5 minutes, or dive straight into the examples and compiler methods."
+primary_label = "Start the Language Tour"
+primary_href = "tour.html"
+secondary_label = "Explore Examples Gallery"
+secondary_href = "examples.html"

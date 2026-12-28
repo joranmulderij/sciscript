@@ -1,0 +1,75 @@
+/* SciScript Design Tokens — Light & Dark Palettes */
+:root {
+  --bg: #ffffff;
+  --bg-alt: #f8fafc;
+  --bg-elevated: #ffffff;
+  --bg-code: #0f172a;
+  --bg-inline-code: #f1f5f9;
+  --text: #0f172a;
+  --text-muted: #475569;
+  --text-subtle: #64748b;
+  --border: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --accent: #0284c7;
+  --accent-hover: #0369a1;
+  --accent-soft: #e0f2fe;
+  --accent-2: #0d9488;
+  --accent-2-soft: #ccfbf1;
+  --warn-bg: #fffbeb;
+  --warn-border: #f59e0b;
+  --warn-text: #92400e;
+  --tip-bg: #f0fdf4;
+  --tip-border: #10b981;
+  --tip-text: #065f46;
+  --info-bg: #eff6ff;
+  --info-border: #3b82f6;
+  --info-text: #1e40af;
+  --err-color: #f87171;
+  --dot-grid: rgba(15, 23, 42, 0.08);
+  --hero-glow-1: rgba(2, 132, 199, 0.12);
+  --hero-glow-2: rgba(13, 148, 136, 0.10);
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 10px 28px rgba(15, 23, 42, 0.12);
+  --shadow-lg: 0 18px 48px rgba(15, 23, 42, 0.14);
+  --sidebar-w: 272px;
+  --toc-w: 232px;
+  --header-h: 60px;
+  --radius: 10px;
+  --radius-lg: 14px;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+[data-theme="dark"] {
+  --bg: #0b1120;
+  --bg-alt: #0f172a;
+  --bg-elevated: #131d33;
+  --bg-code: #070c18;
+  --bg-inline-code: #1e293b;
+  --text: #e2e8f0;
+  --text-muted: #94a3b8;
+  --text-subtle: #64748b;
+  --border: #1e293b;
+  --border-strong: #334155;
+  --accent: #38bdf8;
+  --accent-hover: #7dd3fc;
+  --accent-soft: rgba(56, 189, 248, 0.14);
+  --accent-2: #2dd4bf;
+  --accent-2-soft: rgba(45, 212, 191, 0.14);
+  --warn-bg: rgba(245, 158, 11, 0.12);
+  --warn-border: #d97706;
+  --warn-text: #fcd34d;
+  --tip-bg: rgba(16, 185, 129, 0.12);
+  --tip-border: #10b981;
+  --tip-text: #6ee7b7;
+  --info-bg: rgba(59, 130, 246, 0.12);
+  --info-border: #3b82f6;
+  --info-text: #93c5fd;
+  --err-color: #fb7185;
+  --dot-grid: rgba(148, 163, 184, 0.11);
+  --hero-glow-1: rgba(56, 189, 248, 0.14);
+  --hero-glow-2: rgba(45, 212, 191, 0.12);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.55);
+  --shadow-lg: 0 24px 56px rgba(0, 0, 0, 0.65);
+}
