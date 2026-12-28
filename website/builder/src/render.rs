@@ -10,6 +10,7 @@ use crate::template::{escape_html, render_template};
 pub struct BuildPaths {
     pub website_dir: PathBuf,
     pub docs_dir: PathBuf,
+    pub assets_dir: PathBuf,
     pub output_dir: PathBuf,
 }
 
@@ -46,9 +47,20 @@ pub fn build_site(paths: &BuildPaths) -> Result<BuildReport, String> {
     .join("\n\n");
     write_str(&out_assets.join("style.css"), &css_bundle)?;
 
-    // 2. Copy JS & static visual assets from theme/
+    // 2. Copy JS & static visual assets from shared `assets/icons/` (and optional `theme/assets/`)
     let js_src = read_str(&paths.website_dir.join("theme/scripts/site.js"))?;
     write_str(&out_assets.join("site.js"), &js_src)?;
+
+    let brand_icons = [
+        ("icons/sciscript-icon-dark.svg", "icon.svg"),
+        ("icons/sciscript-icon-light.svg", "icon-light.svg"),
+        ("icons/sciscript-favicon.svg", "favicon.svg"),
+    ];
+    for (src_rel, dst_name) in brand_icons {
+        let src = paths.assets_dir.join(src_rel);
+        fs::copy(&src, out_assets.join(dst_name))
+            .map_err(|e| format!("failed to copy brand icon {}: {e}", src.display()))?;
+    }
 
     let theme_assets_dir = paths.website_dir.join("theme/assets");
     if theme_assets_dir.exists() {

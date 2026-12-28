@@ -23,6 +23,10 @@ struct Cli {
     #[arg(long, default_value = "docs")]
     docs_dir: PathBuf,
 
+    /// Directory containing shared project media assets (icons, logos, images)
+    #[arg(long, default_value = "assets")]
+    assets_dir: PathBuf,
+
     /// Output directory for generated static HTML and assets
     #[arg(long, default_value = "website/dist")]
     output_dir: PathBuf,
@@ -33,6 +37,7 @@ fn main() -> ExitCode {
     let paths = render::BuildPaths {
         website_dir: cli.website_dir,
         docs_dir: cli.docs_dir,
+        assets_dir: cli.assets_dir,
         output_dir: cli.output_dir,
     };
 
