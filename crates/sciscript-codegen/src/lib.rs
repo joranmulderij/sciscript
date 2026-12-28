@@ -27,6 +27,7 @@ impl CompiledJit {
         let ptr = self.module.get_finalized_function(id);
         let f: extern "C" fn() = unsafe { std::mem::transmute(ptr) };
         f();
+        sciscript_rt::sci_plot_wait_all();
         Ok(())
     }
 
@@ -422,9 +423,14 @@ fn emit_module<M: Module>(
             .map_err(|e| format!("codegen error in `{}`: {e:?}", f.name))?;
     }
 
-    // 4. For AOT executable, emit C `main() -> i32` calling `sci_user_main()`
+    // 4. For AOT executable, emit C `main() -> i32` calling `sci_user_main()` then `sci_plot_wait_all()`
     if emit_c_main_wrapper {
         if let Some(&user_main_id) = func_ids.get("main") {
+            let wait_sig = module.make_signature();
+            let wait_id = module
+                .declare_function("sci_plot_wait_all", Linkage::Import, &wait_sig)
+                .map_err(|e| e.to_string())?;
+
             ctx.clear();
             let mut sig = module.make_signature();
             sig.returns.push(AbiParam::new(types::I32));
@@ -438,6 +444,8 @@ fn emit_module<M: Module>(
             builder.switch_to_block(entry);
             let fref = module.declare_func_in_func(user_main_id, builder.func);
             builder.ins().call(fref, &[]);
+            let wait_ref = module.declare_func_in_func(wait_id, builder.func);
+            builder.ins().call(wait_ref, &[]);
             let zero = builder.ins().iconst(types::I32, 0);
             builder.ins().return_(&[zero]);
             builder.seal_all_blocks();

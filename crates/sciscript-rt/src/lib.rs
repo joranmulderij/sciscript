@@ -80,6 +80,108 @@ pub(crate) unsafe fn str_from_raw<'a>(ptr: *const u8, len: usize) -> &'a str {
     std::str::from_utf8(bytes).unwrap_or("")
 }
 
+// ============================================================================
+// Runtime String Type (`SciStr`)
+// ============================================================================
+
+#[repr(C)]
+pub struct SciStr {
+    data: String,
+}
+
+impl SciStr {
+    pub fn from_string(data: String) -> *mut Self {
+        Box::into_raw(Box::new(Self { data }))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.data
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_str_new(ptr: *const u8, len: usize) -> *mut SciStr {
+    let s = unsafe { str_from_raw(ptr, len) };
+    SciStr::from_string(s.to_owned())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_str_concat(a: *mut SciStr, b: *mut SciStr) -> *mut SciStr {
+    let sa = if a.is_null() { "" } else { unsafe { (&*a).as_str() } };
+    let sb = if b.is_null() { "" } else { unsafe { (&*b).as_str() } };
+    let mut out = String::with_capacity(sa.len() + sb.len());
+    out.push_str(sa);
+    out.push_str(sb);
+    SciStr::from_string(out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_str_eq(a: *mut SciStr, b: *mut SciStr) -> i8 {
+    let sa = if a.is_null() { "" } else { unsafe { (&*a).as_str() } };
+    let sb = if b.is_null() { "" } else { unsafe { (&*b).as_str() } };
+    i8::from(sa == sb)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_str_len(s: *mut SciStr) -> i64 {
+    if s.is_null() {
+        return 0;
+    }
+    unsafe { (&*s).data.len() as i64 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_str_from_i64(val: i64) -> *mut SciStr {
+    SciStr::from_string(val.to_string())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_str_from_f64(val: f64) -> *mut SciStr {
+    SciStr::from_string(val.to_string())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_str_from_f64_fmt(val: f64, prec: i64, sci_mode: i64) -> *mut SciStr {
+    let p = prec.max(0) as usize;
+    let formatted = if sci_mode != 0 {
+        format!("{val:.p$e}")
+    } else {
+        format!("{val:.p$}")
+    };
+    SciStr::from_string(formatted)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_str_from_bool(val: i8) -> *mut SciStr {
+    SciStr::from_string(if val != 0 { "true" } else { "false" }.to_owned())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_str_from_vec(ptr: *mut SciVec) -> *mut SciStr {
+    if ptr.is_null() {
+        return SciStr::from_string("[]".to_owned());
+    }
+    let v = unsafe { &*ptr };
+    let mut out = String::from("[");
+    for (i, x) in v.as_slice().iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        use std::fmt::Write;
+        let _ = write!(out, "{x:.4}");
+    }
+    out.push(']');
+    SciStr::from_string(out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_print_sci_str(ptr: *mut SciStr) {
+    if !ptr.is_null() {
+        let s = unsafe { (&*ptr).as_str() };
+        print!("{s}");
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn sci_print_str(ptr: *const u8, len: usize) {
     let s = unsafe { str_from_raw(ptr, len) };
@@ -352,6 +454,16 @@ pub extern "C" fn sci_mat_scale(m: *mut SciMat, s: f64) -> *mut SciMat {
 /// Complete list of runtime & stdlib-bridge symbols registered in Cranelift JIT.
 pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
     let mut syms = vec![
+        ("sci_str_new", sci_str_new as *const u8),
+        ("sci_str_concat", sci_str_concat as *const u8),
+        ("sci_str_eq", sci_str_eq as *const u8),
+        ("sci_str_len", sci_str_len as *const u8),
+        ("sci_str_from_i64", sci_str_from_i64 as *const u8),
+        ("sci_str_from_f64", sci_str_from_f64 as *const u8),
+        ("sci_str_from_f64_fmt", sci_str_from_f64_fmt as *const u8),
+        ("sci_str_from_bool", sci_str_from_bool as *const u8),
+        ("sci_str_from_vec", sci_str_from_vec as *const u8),
+        ("sci_print_sci_str", sci_print_sci_str as *const u8),
         ("sci_print_str", sci_print_str as *const u8),
         ("sci_print_i64", sci_print_i64 as *const u8),
         ("sci_print_f64", sci_print_f64 as *const u8),

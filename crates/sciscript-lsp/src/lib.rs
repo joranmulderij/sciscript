@@ -2114,12 +2114,12 @@ mod tests {
             .unwrap()
             .contains("Figure.size(width: int, height: int)"));
 
-        // Hover on `my_plot.show()` -> docs for Figure.show()
+        // Hover on `my_plot.show()` -> docs for Figure.show(block?: bool)
         let h_show = srv.hover("file:///msig.sci", 6, 13);
         assert!(h_show["contents"]["value"]
             .as_str()
             .unwrap()
-            .contains("Figure.show()"));
+            .contains("Figure.show(block?: bool)"));
 
         // Inside `my_plot.save(|"out.png")` -> activeParameter = 0
         let sig_save = srv.signature_help("file:///msig.sci", 7, 17);

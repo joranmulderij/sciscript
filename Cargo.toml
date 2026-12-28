@@ -55,4 +55,4 @@ cranelift-jit = "0.116"
 cranelift-object = "0.116"
 cranelift-native = "0.116"
 clap = { version = "4", features = ["derive"] }
-ruviz = { version = "0.16", default-features = false, features = ["parallel"] }
+ruviz = { version = "0.16", default-features = false, features = ["parallel", "pdf"] }

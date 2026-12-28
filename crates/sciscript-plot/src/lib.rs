@@ -1,16 +1,27 @@
 //! Pure-Rust scientific plotting engine for SciScript (`std.plot`) powered by `ruviz`.
 //!
-//! Supports SVG, PNG, and standalone HTML export from a single `ruviz` plotting pipeline.
+//! Supports SVG, PNG, PDF, and standalone HTML export from a single `ruviz` plotting pipeline.
 
 use ruviz::prelude::{Color, Plot};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Mutex;
 
 const DEFAULT_WIDTH: u32 = 800;
 const DEFAULT_HEIGHT: u32 = 500;
+const DEFAULT_MAX_OPEN_PLOTS: usize = 16;
+
+struct OpenPlotViewer {
+    child: Child,
+    /// Kept open for the lifetime of the parent; EOF signals the viewer to exit
+    /// if the parent is killed or crashes (including `SIGKILL`).
+    _stdin: Option<ChildStdin>,
+}
+
+static OPEN_PLOT_VIEWERS: Mutex<Vec<OpenPlotViewer>> = Mutex::new(Vec::new());
 
 const PALETTE: &[&str] = &[
     "#0284c7", "#e11d48", "#0d9488", "#d97706", "#7c3aed", "#16a34a",
@@ -31,7 +42,7 @@ pub struct PlotSeries {
     pub color: String,
 }
 
-/// 2D scientific figure rendered via `ruviz` to SVG, PNG, standalone HTML, or an interactive window.
+/// 2D scientific figure rendered via `ruviz` to SVG, PNG, PDF, standalone HTML, or an interactive window.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Figure {
     pub title: String,
@@ -183,6 +194,13 @@ impl Figure {
             .map_err(|e| io::Error::other(format!("failed to render PNG plot: {e}")))
     }
 
+    /// Save the figure as a PDF file.
+    pub fn save_pdf(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        self.build_plot()
+            .save_pdf(path)
+            .map_err(|e| io::Error::other(format!("failed to render PDF plot: {e}")))
+    }
+
     /// Open an interactive `ruviz` window directly in this process (used by `sciscript __plot-viewer`).
     #[cfg(feature = "interactive")]
     pub fn show_window(&self) -> io::Result<()> {
@@ -205,21 +223,52 @@ impl Figure {
             .map_err(|e| io::Error::other(format!("interactive plot window failed: {e}")))
     }
 
-    /// Open an interactive plot window by spawning `sciscript __plot-viewer`.
+    /// Open an interactive plot window by spawning `sciscript __plot-viewer` (blocking).
     ///
     /// Resolves the `sciscript` binary from:
     /// 1. `SCISCRIPT_BIN` environment variable (if set),
     /// 2. the current executable when running inside `sciscript` (JIT/REPL/test),
     /// 3. `sciscript` on `PATH`.
     pub fn show(&self) -> io::Result<()> {
-        let bin = resolve_sciscript_bin();
-        self.show_with_bin(&bin)
+        self.show_with_block(true)
     }
 
-    /// Open an interactive plot window by spawning `<bin> __plot-viewer` and piping JSON to stdin.
+    /// Open an interactive plot window by spawning `sciscript __plot-viewer`.
+    ///
+    /// When `block` is `true`, waits until the viewer window is closed.
+    /// When `block` is `false`, returns immediately after sending the figure payload.
+    /// Open viewers are tracked per process, waited on at script exit via
+    /// [`wait_for_open_plots`], and receive EOF on `stdin` if the parent dies.
+    pub fn show_with_block(&self, block: bool) -> io::Result<()> {
+        let bin = resolve_sciscript_bin();
+        self.show_with_bin_and_block(&bin, block)
+    }
+
+    /// Open an interactive plot window by spawning `<bin> __plot-viewer` and piping JSON to stdin (blocking).
     pub fn show_with_bin(&self, bin: &Path) -> io::Result<()> {
-        let payload = serde_json::to_vec(self)
+        self.show_with_bin_and_block(bin, true)
+    }
+
+    /// Open an interactive plot window by spawning `<bin> __plot-viewer` and piping a
+    /// newline-terminated JSON payload to stdin.
+    ///
+    /// The write end of `stdin` is kept open while the viewer is alive so the viewer
+    /// detects parent exit/death (including `SIGKILL`) via EOF.
+    ///
+    /// When `block` is `false`, skips `child.wait()` so the caller returns immediately.
+    /// Non-blocking viewers are tracked per process (default cap: 16, overridable via
+    /// `SCISCRIPT_MAX_PLOTS`) and exited viewers are reaped via `try_wait()`.
+    pub fn show_with_bin_and_block(&self, bin: &Path, block: bool) -> io::Result<()> {
+        if !block {
+            let mut open = OPEN_PLOT_VIEWERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            reap_and_check_open_plot_limit(&mut open, max_open_plots())?;
+        }
+
+        let mut payload = serde_json::to_vec(self)
             .map_err(|e| io::Error::other(format!("failed to serialize figure: {e}")))?;
+        payload.push(b'\n');
 
         let mut child = Command::new(bin)
             .arg("__plot-viewer")
@@ -235,20 +284,33 @@ impl Figure {
                 )
             })?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&payload)?;
+        let mut stdin = child.stdin.take();
+        if let Some(ref mut s) = stdin {
+            s.write_all(&payload)?;
+            s.flush()?;
         }
 
-        let status = child.wait()?;
-        if !status.success() {
-            return Err(io::Error::other(format!(
-                "plot viewer exited with status {status}"
-            )));
+        if block {
+            let status = child.wait()?;
+            drop(stdin);
+            if !status.success() {
+                return Err(io::Error::other(format!(
+                    "plot viewer exited with status {status}"
+                )));
+            }
+        } else {
+            let mut open = OPEN_PLOT_VIEWERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            open.push(OpenPlotViewer {
+                child,
+                _stdin: stdin,
+            });
         }
         Ok(())
     }
 
-    /// Save the figure, choosing format by file extension (`.png`, `.svg`, or `.html`).
+    /// Save the figure, choosing format by file extension (`.png`, `.svg`, `.pdf`, or `.html`).
     pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let path = path.as_ref();
         let ext = path
@@ -259,6 +321,7 @@ impl Figure {
         match ext.as_deref() {
             Some("png") => self.save_png(path),
             Some("svg") => self.save_svg(path),
+            Some("pdf") => self.save_pdf(path),
             Some("html") | Some("htm") => {
                 let svg = self
                     .build_plot()
@@ -274,13 +337,53 @@ impl Figure {
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "unsupported plot file extension {:?} for `{}` (supported: .svg, .png, .html)",
+                    "unsupported plot file extension {:?} for `{}` (supported: .svg, .png, .pdf, .html)",
                     other.unwrap_or(""),
                     path.display()
                 ),
             )),
         }
     }
+}
+
+/// Wait until all open non-blocking plot viewer windows have closed.
+///
+/// Each viewer's `stdin` pipe stays open while waiting, so if the parent process
+/// is killed (including `SIGKILL`), the OS closes the pipe and the viewer exits.
+pub fn wait_for_open_plots() {
+    loop {
+        let viewers = {
+            let mut open = OPEN_PLOT_VIEWERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if open.is_empty() {
+                break;
+            }
+            std::mem::take(&mut *open)
+        };
+        for mut viewer in viewers {
+            let _ = viewer.child.wait();
+            drop(viewer._stdin);
+        }
+    }
+}
+
+fn max_open_plots() -> usize {
+    std::env::var("SCISCRIPT_MAX_PLOTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_OPEN_PLOTS)
+}
+
+fn reap_and_check_open_plot_limit(open: &mut Vec<OpenPlotViewer>, limit: usize) -> io::Result<()> {
+    open.retain_mut(|v| matches!(v.child.try_wait(), Ok(None)));
+    if open.len() >= limit {
+        return Err(io::Error::other(format!(
+            "too many open plot windows (limit {limit}); close an existing window or set `SCISCRIPT_MAX_PLOTS`"
+        )));
+    }
+    Ok(())
 }
 
 fn resolve_sciscript_bin() -> PathBuf {
@@ -408,6 +511,21 @@ mod tests {
     }
 
     #[test]
+    fn pdf_plot_saves_valid_pdf() {
+        let fig = sample_figure();
+        let out = std::env::temp_dir().join("sciscript_plot_test.pdf");
+        fig.save(&out).expect("save pdf should succeed");
+        let bytes = fs::read(&out).expect("pdf file should exist");
+        let _ = fs::remove_file(&out);
+
+        assert!(bytes.starts_with(b"%PDF-"), "expected PDF magic header");
+        assert!(
+            bytes.windows(5).any(|w| w == b"%%EOF"),
+            "expected PDF %%EOF trailer"
+        );
+    }
+
+    #[test]
     fn figure_json_roundtrip_and_show_subprocess_protocol() {
         let mut fig = sample_figure();
         fig.set_size(1024, 600);
@@ -432,7 +550,7 @@ mod tests {
             fs::write(
                 &script,
                 format!(
-                    "#!/bin/sh\nprintf '%s' \"$1\" > \"{}\"\ncat > \"{}\"\n",
+                    "#!/bin/sh\nprintf '%s' \"$1\" > \"{}\"\nhead -n 1 > \"{}\"\n",
                     arg_file.display(),
                     dump.display()
                 ),
@@ -454,6 +572,80 @@ mod tests {
             let _ = fs::remove_file(&script);
             let _ = fs::remove_file(&dump);
             let _ = fs::remove_file(&arg_file);
+
+            // Non-blocking show returns immediately without waiting for the viewer to exit
+            let slow_script = std::env::temp_dir().join("sciscript_mock_viewer_nonblock.sh");
+            let nb_dump = std::env::temp_dir().join("sciscript_mock_viewer_nonblock.json");
+            let _ = fs::remove_file(&nb_dump);
+            fs::write(
+                &slow_script,
+                format!(
+                    "#!/bin/sh\nhead -n 1 > \"{}\"\nsleep 0.5\n",
+                    nb_dump.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&slow_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let start = std::time::Instant::now();
+            fig.show_with_bin_and_block(&slow_script, false)
+                .expect("non-blocking show should succeed");
+            assert!(
+                start.elapsed() < std::time::Duration::from_millis(400),
+                "non-blocking show unexpectedly blocked for {:?}",
+                start.elapsed()
+            );
+
+            // Wait for the background mock viewer to finish and confirm wait_for_open_plots() waits for it
+            wait_for_open_plots();
+            assert!(
+                start.elapsed() >= std::time::Duration::from_millis(400),
+                "wait_for_open_plots returned too early: {:?}",
+                start.elapsed()
+            );
+            let captured_nb = fs::read_to_string(&nb_dump).unwrap();
+            let parsed_nb: Figure = serde_json::from_str(&captured_nb).unwrap();
+            assert_eq!(parsed_nb.title, "Test Plot");
+
+            let _ = fs::remove_file(&slow_script);
+            let _ = fs::remove_file(&nb_dump);
+        }
+    }
+
+    #[test]
+    fn open_plot_limit_enforces_cap_and_reaps_exited_children() {
+        assert_eq!(DEFAULT_MAX_OPEN_PLOTS, 16);
+        let mut open = Vec::new();
+
+        // Fill up to a small test cap with still-running child processes
+        #[cfg(unix)]
+        {
+            for _ in 0..2 {
+                let child = Command::new("sleep")
+                    .arg("5")
+                    .spawn()
+                    .expect("spawn sleep");
+                open.push(OpenPlotViewer {
+                    child,
+                    _stdin: None,
+                });
+            }
+
+            let err = reap_and_check_open_plot_limit(&mut open, 2)
+                .expect_err("should fail when open plot limit is reached");
+            assert!(
+                err.to_string().contains("too many open plot windows"),
+                "unexpected error: {err}"
+            );
+
+            // Kill children, wait briefly so try_wait() observes exit, and verify slot is reclaimed
+            for viewer in &mut open {
+                let _ = viewer.child.kill();
+                let _ = viewer.child.wait();
+            }
+            reap_and_check_open_plot_limit(&mut open, 2)
+                .expect("exited children should be reaped and free slots");
+            assert!(open.is_empty());
         }
     }
 }

@@ -138,7 +138,7 @@ pub const STD_MODULES: &[ModuleInfo] = &[
     ModuleInfo {
         name: "plot",
         path: "std.plot",
-        doc: "2D scientific plotting powered by `ruviz` (`plot.figure`), supporting `.svg`, `.png`, and `.html` export.",
+        doc: "2D scientific plotting powered by `ruviz` (`plot.figure`), supporting `.svg`, `.png`, `.pdf`, and `.html` export.",
     },
     ModuleInfo {
         name: "signal",
@@ -450,7 +450,7 @@ pub const BUILTINS: &[BuiltinSig] = &[
         name: "plot.figure",
         params: &["title?: str", "width?: int", "height?: int"],
         ret: "Figure",
-        doc: "Creates a 2D scientific figure powered by `ruviz` (exportable to `.svg`, `.png`, or `.html`).",
+        doc: "Creates a 2D scientific figure powered by `ruviz` (exportable to `.svg`, `.png`, `.pdf`, or `.html`).",
         is_global: false,
     },
     BuiltinSig {
@@ -561,9 +561,9 @@ pub const TYPE_MEMBERS: &[TypeMemberDef] = &[
     TypeMemberDef {
         type_name: "Figure",
         name: "show",
-        params: &[],
+        params: &["block?: bool"],
         ret: "()",
-        doc: "Opens an interactive plot window (zoom, pan, box-zoom, Esc reset, Cmd/Ctrl+S save PNG) using `sciscript`.",
+        doc: "Opens an interactive plot window (zoom, pan, box-zoom, Esc reset, Cmd/Ctrl+S save PNG) using `sciscript`. Defaults to blocking (`block: true`); pass `false` to return immediately. Open windows are waited on when the script ends and close if the parent process is killed.",
         kind: MemberKind::Method,
     },
     TypeMemberDef {
@@ -571,7 +571,7 @@ pub const TYPE_MEMBERS: &[TypeMemberDef] = &[
         name: "save",
         params: &["path: str"],
         ret: "()",
-        doc: "Renders and saves the figure to disk. Output format is chosen by extension: `.svg`, `.png`, or `.html`.",
+        doc: "Renders and saves the figure to disk. Output format is chosen by extension: `.svg`, `.png`, `.pdf`, or `.html`.",
         kind: MemberKind::Method,
     },
     TypeMemberDef {
@@ -642,9 +642,9 @@ pub const TYPE_MEMBERS: &[TypeMemberDef] = &[
     TypeMemberDef {
         type_name: "Axes",
         name: "show",
-        params: &[],
+        params: &["block?: bool"],
         ret: "()",
-        doc: "Opens an interactive plot window (zoom, pan, box-zoom, Esc reset, Cmd/Ctrl+S save PNG) using `sciscript`.",
+        doc: "Opens an interactive plot window (zoom, pan, box-zoom, Esc reset, Cmd/Ctrl+S save PNG) using `sciscript`. Defaults to blocking (`block: true`); pass `false` to return immediately. Open windows are waited on when the script ends and close if the parent process is killed.",
         kind: MemberKind::Method,
     },
     TypeMemberDef {
@@ -652,7 +652,7 @@ pub const TYPE_MEMBERS: &[TypeMemberDef] = &[
         name: "save",
         params: &["path: str"],
         ret: "()",
-        doc: "Renders and saves the figure to disk. Output format is chosen by extension: `.svg`, `.png`, or `.html`.",
+        doc: "Renders and saves the figure to disk. Output format is chosen by extension: `.svg`, `.png`, `.pdf`, or `.html`.",
         kind: MemberKind::Method,
     },
     // Built-in containers & math types

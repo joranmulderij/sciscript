@@ -2821,9 +2821,24 @@ impl TypeChecker {
                 }
                 (Ty::Handle(h), "show") if h == "Figure" || h == "Axes" => {
                     self.builtin_refs.push((*name_span, format!("{h}.show")));
-                    if !args.is_empty() {
-                        self.arity_error("show", 0, args.len(), span);
+                    if args.len() > 1 {
+                        self.arity_error("show", 1, args.len(), span);
                         return Ty::Error;
+                    }
+                    if let Some((arg, ty)) = args.first().zip(arg_tys.first()) {
+                        if let Some(aname) = arg.name.as_deref() {
+                            if aname != "block" {
+                                self.diags.push(
+                                    Diagnostic::error(format!(
+                                        "unknown named argument `{aname}` in call to `show`"
+                                    ))
+                                    .with_code("E0209")
+                                    .with_label(arg.value.span, "expected `block`"),
+                                );
+                                return Ty::Error;
+                            }
+                        }
+                        self.expect_compatible(&Ty::Bool, ty, arg.value.span);
                     }
                     Ty::Unit
                 }

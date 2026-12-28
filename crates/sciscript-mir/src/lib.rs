@@ -532,6 +532,70 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 self.emit(MirInst::ConstBool { dst, val: *b });
                 Some((dst, Ty::Bool))
             }
+            ExprKind::Str(s) => {
+                let str_id = self.ctx.intern_str(s.clone());
+                let dst = self.new_local(MirTy::Ptr);
+                self.emit(MirInst::RuntimeCallWithStr {
+                    dst: Some(dst),
+                    symbol: "sci_str_new".into(),
+                    prefix_args: vec![],
+                    str_id,
+                    ret_ty: MirTy::Ptr,
+                });
+                Some((dst, Ty::Str))
+            }
+            ExprKind::InterpStr(parts) => {
+                let mut acc: Option<LocalId> = None;
+                for p in parts {
+                    let piece = match p {
+                        InterpPart::Literal(s) => {
+                            let str_id = self.ctx.intern_str(s.clone());
+                            let d = self.new_local(MirTy::Ptr);
+                            self.emit(MirInst::RuntimeCallWithStr {
+                                dst: Some(d),
+                                symbol: "sci_str_new".into(),
+                                prefix_args: vec![],
+                                str_id,
+                                ret_ty: MirTy::Ptr,
+                            });
+                            Some(d)
+                        }
+                        InterpPart::Expr { expr, format_spec } => {
+                            self.lower_expr(expr).map(|(val, ty)| {
+                                self.lower_val_to_str(val, &ty, format_spec.as_deref())
+                            })
+                        }
+                    };
+                    if let Some(piece_loc) = piece {
+                        acc = match acc {
+                            None => Some(piece_loc),
+                            Some(prev) => {
+                                let merged = self.new_local(MirTy::Ptr);
+                                self.emit(MirInst::RuntimeCall {
+                                    dst: Some(merged),
+                                    symbol: "sci_str_concat".into(),
+                                    args: vec![prev, piece_loc],
+                                    ret_ty: MirTy::Ptr,
+                                });
+                                Some(merged)
+                            }
+                        };
+                    }
+                }
+                let dst = acc.unwrap_or_else(|| {
+                    let str_id = self.ctx.intern_str(String::new());
+                    let d = self.new_local(MirTy::Ptr);
+                    self.emit(MirInst::RuntimeCallWithStr {
+                        dst: Some(d),
+                        symbol: "sci_str_new".into(),
+                        prefix_args: vec![],
+                        str_id,
+                        ret_ty: MirTy::Ptr,
+                    });
+                    d
+                });
+                Some((dst, Ty::Str))
+            }
             ExprKind::Ident(name) => {
                 if let Some((loc, ty)) = self.lookup_var(name) {
                     return Some((loc, ty));
@@ -1038,6 +1102,48 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             return Some((dst, res_ty));
         }
 
+        if lt == Ty::Str && rt == Ty::Str {
+            match op {
+                BinaryOp::Eq => {
+                    let dst = self.new_local(MirTy::Bool);
+                    self.emit(MirInst::RuntimeCall {
+                        dst: Some(dst),
+                        symbol: "sci_str_eq".into(),
+                        args: vec![lv, rv],
+                        ret_ty: MirTy::Bool,
+                    });
+                    return Some((dst, Ty::Bool));
+                }
+                BinaryOp::Ne => {
+                    let eq = self.new_local(MirTy::Bool);
+                    self.emit(MirInst::RuntimeCall {
+                        dst: Some(eq),
+                        symbol: "sci_str_eq".into(),
+                        args: vec![lv, rv],
+                        ret_ty: MirTy::Bool,
+                    });
+                    let dst = self.new_local(MirTy::Bool);
+                    self.emit(MirInst::Unary {
+                        dst,
+                        op: MirUnaryOp::Not,
+                        src: eq,
+                    });
+                    return Some((dst, Ty::Bool));
+                }
+                BinaryOp::Add => {
+                    let dst = self.new_local(MirTy::Ptr);
+                    self.emit(MirInst::RuntimeCall {
+                        dst: Some(dst),
+                        symbol: "sci_str_concat".into(),
+                        args: vec![lv, rv],
+                        ret_ty: MirTy::Ptr,
+                    });
+                    return Some((dst, Ty::Str));
+                }
+                _ => return None,
+            }
+        }
+
         if lt == Ty::Bool && rt == Ty::Bool {
             let mop = match op {
                 BinaryOp::And => MirBinOp::And,
@@ -1420,6 +1526,15 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         args: vec![ptr, idx],
                         ret_ty: MirTy::F64,
                     });
+                    if inferred_ty == Ty::Int {
+                        let idst = self.new_local(MirTy::I64);
+                        self.emit(MirInst::Unary {
+                            dst: idst,
+                            op: MirUnaryOp::F2I,
+                            src: dst,
+                        });
+                        return Some((idst, Ty::Int));
+                    }
                     return Some((dst, inferred_ty));
                 }
             }
@@ -1434,6 +1549,15 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         args: vec![ptr, r, c],
                         ret_ty: MirTy::F64,
                     });
+                    if inferred_ty == Ty::Int {
+                        let idst = self.new_local(MirTy::I64);
+                        self.emit(MirInst::Unary {
+                            dst: idst,
+                            op: MirUnaryOp::F2I,
+                            src: dst,
+                        });
+                        return Some((idst, Ty::Int));
+                    }
                     return Some((dst, inferred_ty));
                 }
             }
@@ -1616,6 +1740,15 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         args: vec![a],
                         ret_ty: MirTy::F64,
                     });
+                    if inferred_ty == Ty::Int {
+                        let idst = self.new_local(MirTy::I64);
+                        self.emit(MirInst::Unary {
+                            dst: idst,
+                            op: MirUnaryOp::F2I,
+                            src: dst,
+                        });
+                        return Some((idst, Ty::Int));
+                    }
                     return Some((dst, inferred_ty));
                 }
                 "linspace" if args.len() == 3 => {
@@ -1785,6 +1918,16 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     });
                     return Some((dst, Ty::Int));
                 }
+                (Ty::Str, "len") => {
+                    let dst = self.new_local(MirTy::I64);
+                    self.emit(MirInst::RuntimeCall {
+                        dst: Some(dst),
+                        symbol: "sci_str_len".into(),
+                        args: vec![recv],
+                        ret_ty: MirTy::I64,
+                    });
+                    return Some((dst, Ty::Int));
+                }
                 (Ty::Handle(h), "xlabel" | "ylabel" | "save")
                     if h == "Figure" || h == "Axes" =>
                 {
@@ -1847,11 +1990,22 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     return None;
                 }
                 (Ty::Handle(h), "show") if h == "Figure" || h == "Axes" => {
+                    let block_local = if let Some(ba) = args
+                        .iter()
+                        .find(|a| a.name.as_deref() == Some("block"))
+                        .or_else(|| args.first())
+                    {
+                        self.lower_expr(&ba.value)?.0
+                    } else {
+                        let b = self.new_local(MirTy::Bool);
+                        self.emit(MirInst::ConstBool { dst: b, val: true });
+                        b
+                    };
                     let dst = self.new_local(MirTy::I64);
                     self.emit(MirInst::RuntimeCall {
                         dst: Some(dst),
                         symbol: "sci_plot_show".into(),
-                        args: vec![recv],
+                        args: vec![recv, block_local],
                         ret_ty: MirTy::I64,
                     });
                     return None;
@@ -2076,15 +2230,161 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         }
     }
 
-    fn emit_print_val(&mut self, val: LocalId, ty: &Ty, fmt_spec: Option<&str>) {
+    fn parse_float_fmt_spec(spec: &str) -> (i64, i64) {
+        let sci_mode = if spec.ends_with('e') { 1 } else { 0 };
+        let prec: i64 = spec
+            .trim_start_matches('.')
+            .trim_end_matches(&['f', 'e'][..])
+            .parse()
+            .unwrap_or(4);
+        (prec, sci_mode)
+    }
+
+    fn lower_val_to_str(&mut self, val: LocalId, ty: &Ty, fmt_spec: Option<&str>) -> LocalId {
+        let mty = self.locals[val.0 as usize];
         match ty {
+            Ty::Str => val,
             Ty::Int => {
+                if let Some(spec) = fmt_spec {
+                    let fval = self.ensure_f64(val, ty);
+                    let (prec, sci_mode) = Self::parse_float_fmt_spec(spec);
+                    let pl = self.new_local(MirTy::I64);
+                    let sl = self.new_local(MirTy::I64);
+                    self.emit(MirInst::ConstInt { dst: pl, val: prec });
+                    self.emit(MirInst::ConstInt {
+                        dst: sl,
+                        val: sci_mode,
+                    });
+                    let dst = self.new_local(MirTy::Ptr);
+                    self.emit(MirInst::RuntimeCall {
+                        dst: Some(dst),
+                        symbol: "sci_str_from_f64_fmt".into(),
+                        args: vec![fval, pl, sl],
+                        ret_ty: MirTy::Ptr,
+                    });
+                    dst
+                } else {
+                    let ival = if mty == MirTy::F64 {
+                        let d = self.new_local(MirTy::I64);
+                        self.emit(MirInst::Unary {
+                            dst: d,
+                            op: MirUnaryOp::F2I,
+                            src: val,
+                        });
+                        d
+                    } else {
+                        val
+                    };
+                    let dst = self.new_local(MirTy::Ptr);
+                    self.emit(MirInst::RuntimeCall {
+                        dst: Some(dst),
+                        symbol: "sci_str_from_i64".into(),
+                        args: vec![ival],
+                        ret_ty: MirTy::Ptr,
+                    });
+                    dst
+                }
+            }
+            Ty::Bool => {
+                let dst = self.new_local(MirTy::Ptr);
+                self.emit(MirInst::RuntimeCall {
+                    dst: Some(dst),
+                    symbol: "sci_str_from_bool".into(),
+                    args: vec![val],
+                    ret_ty: MirTy::Ptr,
+                });
+                dst
+            }
+            Ty::Vec(_, _) => {
+                let dst = self.new_local(MirTy::Ptr);
+                self.emit(MirInst::RuntimeCall {
+                    dst: Some(dst),
+                    symbol: "sci_str_from_vec".into(),
+                    args: vec![val],
+                    ret_ty: MirTy::Ptr,
+                });
+                dst
+            }
+            _ => {
+                let fval = self.ensure_f64(val, ty);
+                if let Some(spec) = fmt_spec {
+                    let (prec, sci_mode) = Self::parse_float_fmt_spec(spec);
+                    let pl = self.new_local(MirTy::I64);
+                    let sl = self.new_local(MirTy::I64);
+                    self.emit(MirInst::ConstInt { dst: pl, val: prec });
+                    self.emit(MirInst::ConstInt {
+                        dst: sl,
+                        val: sci_mode,
+                    });
+                    let dst = self.new_local(MirTy::Ptr);
+                    self.emit(MirInst::RuntimeCall {
+                        dst: Some(dst),
+                        symbol: "sci_str_from_f64_fmt".into(),
+                        args: vec![fval, pl, sl],
+                        ret_ty: MirTy::Ptr,
+                    });
+                    dst
+                } else {
+                    let dst = self.new_local(MirTy::Ptr);
+                    self.emit(MirInst::RuntimeCall {
+                        dst: Some(dst),
+                        symbol: "sci_str_from_f64".into(),
+                        args: vec![fval],
+                        ret_ty: MirTy::Ptr,
+                    });
+                    dst
+                }
+            }
+        }
+    }
+
+    fn emit_print_val(&mut self, val: LocalId, ty: &Ty, fmt_spec: Option<&str>) {
+        let mty = self.locals[val.0 as usize];
+        match ty {
+            Ty::Str => {
                 self.emit(MirInst::RuntimeCall {
                     dst: None,
-                    symbol: "sci_print_i64".into(),
+                    symbol: "sci_print_sci_str".into(),
                     args: vec![val],
                     ret_ty: MirTy::Void,
                 });
+            }
+            Ty::Int => {
+                if let Some(spec) = fmt_spec {
+                    let fval = self.ensure_f64(val, ty);
+                    let (prec, sci_mode) = Self::parse_float_fmt_spec(spec);
+                    let pl = self.new_local(MirTy::I64);
+                    let sl = self.new_local(MirTy::I64);
+                    self.emit(MirInst::ConstInt { dst: pl, val: prec });
+                    self.emit(MirInst::ConstInt {
+                        dst: sl,
+                        val: sci_mode,
+                    });
+                    self.emit(MirInst::RuntimeCall {
+                        dst: None,
+                        symbol: "sci_print_f64_fmt".into(),
+                        args: vec![fval, pl, sl],
+                        ret_ty: MirTy::Void,
+                    });
+                } else {
+                    let ival = if mty == MirTy::F64 {
+                        let d = self.new_local(MirTy::I64);
+                        self.emit(MirInst::Unary {
+                            dst: d,
+                            op: MirUnaryOp::F2I,
+                            src: val,
+                        });
+                        d
+                    } else {
+                        val
+                    };
+                    self.emit(MirInst::RuntimeCall {
+                        dst: None,
+                        symbol: "sci_print_i64".into(),
+                        args: vec![ival],
+                        ret_ty: MirTy::Void,
+                    });
+                }
             }
             Ty::Bool => {
                 self.emit(MirInst::RuntimeCall {
@@ -2103,13 +2403,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 });
             }
             _ => {
+                let fval = self.ensure_f64(val, ty);
                 if let Some(spec) = fmt_spec {
-                    let sci_mode = if spec.ends_with('e') { 1 } else { 0 };
-                    let prec: i64 = spec
-                        .trim_start_matches('.')
-                        .trim_end_matches(&['f', 'e'][..])
-                        .parse()
-                        .unwrap_or(4);
+                    let (prec, sci_mode) = Self::parse_float_fmt_spec(spec);
                     let pl = self.new_local(MirTy::I64);
                     let sl = self.new_local(MirTy::I64);
                     self.emit(MirInst::ConstInt { dst: pl, val: prec });
@@ -2120,14 +2416,14 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     self.emit(MirInst::RuntimeCall {
                         dst: None,
                         symbol: "sci_print_f64_fmt".into(),
-                        args: vec![val, pl, sl],
+                        args: vec![fval, pl, sl],
                         ret_ty: MirTy::Void,
                     });
                 } else {
                     self.emit(MirInst::RuntimeCall {
                         dst: None,
                         symbol: "sci_print_f64".into(),
-                        args: vec![val],
+                        args: vec![fval],
                         ret_ty: MirTy::Void,
                     });
                 }

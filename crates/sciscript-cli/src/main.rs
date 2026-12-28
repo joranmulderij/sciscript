@@ -2,7 +2,7 @@
 
 use clap::{Parser, Subcommand};
 use sciscript_driver::{build_native_executable, check_source, compile_to_jit, run_source};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -156,18 +156,30 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::PlotViewer => {
-            let mut input = String::new();
-            if let Err(e) = io::stdin().read_to_string(&mut input) {
+            let mut reader = io::BufReader::new(io::stdin());
+            let mut line = String::new();
+            if let Err(e) = reader.read_line(&mut line) {
                 eprintln!("error: failed to read figure payload from stdin: {e}");
                 return ExitCode::FAILURE;
             }
-            let fig: sciscript_plot::Figure = match serde_json::from_str(&input) {
+            let fig: sciscript_plot::Figure = match serde_json::from_str(&line) {
                 Ok(f) => f,
                 Err(e) => {
                     eprintln!("error: invalid figure JSON payload: {e}");
                     return ExitCode::FAILURE;
                 }
             };
+            // Watch stdin for EOF: when the parent process exits or is killed
+            // (including SIGKILL), the OS closes the pipe and this viewer exits too.
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 16];
+                while let Ok(n) = reader.read(&mut buf) {
+                    if n == 0 {
+                        std::process::exit(0);
+                    }
+                }
+                std::process::exit(0);
+            });
             if let Err(e) = fig.show_window() {
                 eprintln!("error: {e}");
                 return ExitCode::FAILURE;

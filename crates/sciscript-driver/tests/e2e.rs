@@ -481,12 +481,47 @@ fn main() {{
 
 #[test]
 fn aot_plot_show_invokes_sciscript_viewer_with_figure_json() {
-    // Typecheck rejects arguments passed to `fig.show(...)`
-    let bad = check_source(
-        "bad_show.sci",
-        "use std.plot\nfn main() { let fig = plot.figure()\n fig.show(123) }",
-    );
-    assert!(bad.diags.has_errors());
+    // Typecheck rejects non-bool, unknown named, or extra arguments passed to `fig.show(...)`
+    for (name, src) in [
+        (
+            "bad_show_type.sci",
+            "use std.plot\nfn main() { let fig = plot.figure()\n fig.show(123) }",
+        ),
+        (
+            "bad_show_name.sci",
+            "use std.plot\nfn main() { let fig = plot.figure()\n fig.show(blocking: false) }",
+        ),
+        (
+            "bad_show_arity.sci",
+            "use std.plot\nfn main() { let fig = plot.figure()\n fig.show(true, false) }",
+        ),
+    ] {
+        let bad = check_source(name, src);
+        assert!(bad.diags.has_errors(), "expected type error for {name}");
+    }
+
+    // Valid calls: default, positional bool, and named `block:` arg
+    for (name, src) in [
+        (
+            "ok_show_default.sci",
+            "use std.plot\nfn main() { let fig = plot.figure()\n fig.show() }",
+        ),
+        (
+            "ok_show_pos.sci",
+            "use std.plot\nfn main() { let fig = plot.figure()\n fig.show(false) }",
+        ),
+        (
+            "ok_show_named.sci",
+            "use std.plot\nfn main() { let fig = plot.figure()\n fig.show(block: false) }",
+        ),
+    ] {
+        let ok = check_source(name, src);
+        assert!(
+            !ok.diags.has_errors(),
+            "unexpected type error for {name}: {:?}",
+            ok.diags
+        );
+    }
 
     let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -535,7 +570,7 @@ fn main() {
         std::fs::write(
             &mock_bin,
             format!(
-                "#!/bin/sh\nprintf '%s' \"$1\" > \"{}\"\ncat > \"{}\"\n",
+                "#!/bin/sh\nprintf '%s' \"$1\" > \"{}\"\nhead -n 1 > \"{}\"\n",
                 arg_file.display(),
                 dump.display()
             ),
@@ -566,4 +601,431 @@ fn main() {
     }
 
     let _ = std::fs::remove_file(&out_bin);
+}
+
+// ============================================================================
+// Comprehensive AOT Test Suite
+// ============================================================================
+
+fn workspace_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+/// Always rebuild `libsciscript_rt.a` once per test binary invocation so tests
+/// never silently link against a stale archive from an earlier build.
+fn ensure_fresh_rt_lib() -> std::path::PathBuf {
+    static BUILD_ONCE: std::sync::Once = std::sync::Once::new();
+    let root = workspace_root();
+    BUILD_ONCE.call_once(|| {
+        let st = Command::new("cargo")
+            .args(["build", "--offline", "-p", "sciscript-rt"])
+            .current_dir(&root)
+            .status()
+            .expect("cargo build sciscript-rt");
+        assert!(st.success(), "failed to build fresh sciscript-rt staticlib");
+    });
+    root.join("target/debug/libsciscript_rt.a")
+}
+
+fn compile_and_run_aot(
+    test_name: &str,
+    src: &str,
+    cwd: Option<&std::path::Path>,
+    envs: &[(&str, &std::path::Path)],
+) -> std::process::Output {
+    let rt_lib = ensure_fresh_rt_lib();
+    let out_bin = std::env::temp_dir().join(format!("sciscript_aot_{test_name}_{}", std::process::id()));
+    let _ = std::fs::remove_file(&out_bin);
+
+    build_native_executable(&format!("{test_name}.sci"), src, &out_bin, &rt_lib)
+        .unwrap_or_else(|e| panic!("AOT build failed for `{test_name}`: {e}"));
+
+    let mut cmd = Command::new(&out_bin);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let output = cmd
+        .output()
+        .unwrap_or_else(|e| panic!("AOT execution failed for `{test_name}`: {e}"));
+
+    let _ = std::fs::remove_file(&out_bin);
+    assert!(
+        output.status.success(),
+        "AOT binary `{test_name}` exited with {}\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn assert_valid_pdf_file(path: &std::path::Path) {
+    let bytes = std::fs::read(path).expect("PDF file should exist");
+    assert!(bytes.starts_with(b"%PDF-"), "expected PDF magic header in {}", path.display());
+    assert!(
+        bytes.windows(5).any(|w| w == b"%%EOF"),
+        "expected PDF %%EOF trailer in {}",
+        path.display()
+    );
+}
+
+#[test]
+fn aot_example_autodiff_newton() {
+    let path = workspace_root().join("examples/autodiff_newton.sci");
+    let src = std::fs::read_to_string(&path).expect("read autodiff_newton.sci");
+    let out = compile_and_run_aot("example_autodiff_newton", &src, None, &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.trim().is_empty(), "expected output from autodiff_newton.sci");
+}
+
+#[test]
+fn aot_example_signal_fft_stats() {
+    let path = workspace_root().join("examples/signal_fft_stats.sci");
+    let src = std::fs::read_to_string(&path).expect("read signal_fft_stats.sci");
+    let out = compile_and_run_aot("example_signal_fft_stats", &src, None, &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.trim().is_empty(), "expected output from signal_fft_stats.sci");
+}
+
+#[test]
+fn aot_example_truss_solve() {
+    let path = workspace_root().join("examples/truss_solve.sci");
+    let src = std::fs::read_to_string(&path).expect("read truss_solve.sci");
+    let out = compile_and_run_aot("example_truss_solve", &src, None, &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.trim().is_empty(), "expected output from truss_solve.sci");
+}
+
+#[cfg(unix)]
+#[test]
+fn aot_example_harmonic_oscillator() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let work_dir = std::env::temp_dir().join(format!("sciscript_aot_harm_dir_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let mock_viewer = work_dir.join("mock_viewer.sh");
+    let dump = work_dir.join("viewer.json");
+    std::fs::write(
+        &mock_viewer,
+        format!("#!/bin/sh\nhead -n 1 > \"{}\"\n", dump.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_viewer, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path = workspace_root().join("examples/harmonic_oscillator.sci");
+    let src = std::fs::read_to_string(&path).expect("read harmonic_oscillator.sci");
+    let out = compile_and_run_aot(
+        "example_harmonic_oscillator",
+        &src,
+        Some(&work_dir),
+        &[("SCISCRIPT_BIN", &mock_viewer)],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("adaptive RK45 steps"), "unexpected stdout: {stdout}");
+
+    let svg = std::fs::read_to_string(work_dir.join("oscillator.svg"))
+        .expect("oscillator.svg should be generated");
+    assert!(svg.contains("<svg") && svg.contains("Damped Harmonic Oscillator"));
+
+    let json = std::fs::read_to_string(&dump).expect("viewer payload should be written");
+    assert!(json.contains("\"title\":\"Damped Harmonic Oscillator\""));
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn aot_units_and_conversions() {
+    let src = r#"
+fn main() {
+    let d1 = 2.5 [km]
+    let d2 = 500.0 [m]
+    let t  = 5.0 [min]
+    let speed = (d1 + d2) / t
+    let kmh = speed in [km/h]
+    let k = (100.0 [degC]) in [K]
+    print("${kmh:.1f},${k:.2f}")
+}
+"#;
+    let out = compile_and_run_aot("units", src, None, &[]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "36.0,373.15");
+}
+
+#[test]
+fn aot_truss_linear_solve_and_energy() {
+    let src = r#"
+fn main() {
+    let K = [
+         200.0, -100.0,    0.0;
+        -100.0,  200.0, -100.0;
+           0.0, -100.0,  100.0
+    ] [N/m]
+    let f = [0.0, 50.0, 100.0] [N]
+    let u = K \ f
+    let e = 0.5 * dot(f, u)
+    print("${e:.1f}")
+}
+"#;
+    let out = compile_and_run_aot("truss_energy", src, None, &[]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "275.0");
+}
+
+#[test]
+fn aot_forward_mode_autodiff_and_units() {
+    let src = r#"
+fn trajectory(t: float[s]) -> float[m] {
+    let v0 = 20.0 [m/s]
+    let g  = 9.81 [m/s^2]
+    v0 * t - 0.5 * g * t^2
+}
+
+fn main() {
+    let v = ad.deriv(trajectory, 1.5 [s])
+    print("${v:.3f}")
+}
+"#;
+    let out = compile_and_run_aot("autodiff_units", src, None, &[]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "5.285");
+}
+
+#[test]
+fn aot_loops_broadcasting_and_set_builder() {
+    let src = r#"
+fn main() {
+    let sq = [i^2 | i in 0..10]
+    let s1 = sum(sq)
+    let xs = linspace(0.0, 3.14159, 50)
+    let ones = (sin.(xs) .^ 2) .+ (cos.(xs) .^ 2)
+    let s2 = sum(ones)
+    var acc = 1
+    var k = 1
+    while k <= 5 {
+        acc = acc * k
+        k += 1
+    }
+    print("${s1},${s1:.0f},${s2:.1f},${acc},${sq[3]}")
+}
+"#;
+    let out = compile_and_run_aot("loops_bcast_set", src, None, &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "285,285,50.0,120,9"
+    );
+}
+
+#[test]
+fn aot_single_quoted_strings_and_interpolation() {
+    let src = r#"
+fn main() {
+    let name = 'SciScript'
+    let s1 = 'hello \'world\''
+    let s2 = r'raw\nstring'
+    let val = 3.14159
+    let n = 42
+    let flag = true
+    assert s1 == "hello 'world'"
+    assert s1 != "something else"
+    assert s2 == "raw\\nstring"
+    let combined = 'name=${name}, n=${n}, n_f=${n:.1f}, val=${val:.2f}, flag=${flag}, q=${s1}'
+    assert combined == "name=SciScript, n=42, n_f=42.0, val=3.14, flag=true, q=hello 'world'"
+    print(combined)
+}
+"#;
+    let out = compile_and_run_aot("strings", src, None, &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "name=SciScript, n=42, n_f=42.0, val=3.14, flag=true, q=hello 'world'"
+    );
+}
+
+#[test]
+fn jit_string_and_int_interpolation_and_equality() {
+    let src = r#"
+fn main() {
+    let name = "SciScript"
+    let sq = [i^2 | i in 0..10]
+    let s1 = sum(sq)
+    let msg = "${name}: sum=${s1}, fmt=${s1:.1f}, elem=${sq[4]}, ok=${true}"
+    assert msg == "SciScript: sum=285, fmt=285.0, elem=16, ok=true"
+    assert msg != "wrong"
+    print(msg)
+}
+"#;
+    run_source("jit_interp.sci", src).expect("JIT string/int interpolation should succeed");
+}
+
+#[test]
+fn aot_signal_fft_stats_and_waveforms() {
+    let src = r#"
+use std.signal
+use std.stats
+
+fn main() {
+    let t = linspace(0.0 [s], 1.0 [s], 128)
+    let wave = sin.(2.0 * PI * 8.0 [Hz] * t) .+ 0.5 * cos.(2.0 * PI * 20.0 [Hz] * t)
+    let m = stats.mean(wave)
+    let s = stats.std(wave)
+    let spec = signal.fft_mag(wave)
+    print("${spec.len()},${m:.1f},${max(spec):.1f},${s:.2f}")
+}
+"#;
+    let out = compile_and_run_aot("signal_stats", src, None, &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = stdout.trim();
+    assert!(stdout.starts_with("65,"), "unexpected stdout: {stdout}");
+    let parts: Vec<&str> = stdout.split(',').collect();
+    assert_eq!(parts.len(), 4, "unexpected stdout: {stdout}");
+    let std_val: f64 = parts[3].parse().expect("std should be float");
+    assert!(std_val > 0.0, "expected positive std, got {std_val}");
+}
+
+#[test]
+fn aot_plot_all_formats_svg_png_pdf_html() {
+    let dir = std::env::temp_dir().join(format!("sciscript_aot_formats_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let svg_p = dir.join("out.svg");
+    let png_p = dir.join("out.png");
+    let pdf_p = dir.join("out.pdf");
+    let html_p = dir.join("out.html");
+
+    let src = format!(
+        r#"
+use std.plot
+
+fn main() {{
+    let x = linspace(0.0, 6.28318, 40)
+    let y = sin.(x)
+    let fig = plot.figure(title: "All Formats", width: 640, height: 480)
+    fig.line(x, y, label: "sin(x)")
+    fig.scatter([0.0, 3.14], [0.0, 0.0], label: "zeros")
+    fig.xlabel("x")
+    fig.ylabel("y")
+    fig.save("{}")
+    fig.save("{}")
+    fig.save("{}")
+    fig.save("{}")
+}}
+"#,
+        svg_p.display().to_string().replace('\\', "/"),
+        png_p.display().to_string().replace('\\', "/"),
+        pdf_p.display().to_string().replace('\\', "/"),
+        html_p.display().to_string().replace('\\', "/"),
+    );
+
+    compile_and_run_aot("all_formats", &src, None, &[]);
+
+    let svg = std::fs::read_to_string(&svg_p).expect("svg should exist");
+    assert!(svg.contains("<svg") && svg.contains("All Formats"));
+    assert_valid_png_file(&png_p, 640, 480);
+    assert_valid_pdf_file(&pdf_p);
+    let html = std::fs::read_to_string(&html_p).expect("html should exist");
+    assert!(html.starts_with("<!DOCTYPE html>") && html.contains("<svg"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn aot_plot_show_nonblocking_waits_for_all_viewers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("sciscript_aot_wait_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mock_bin = dir.join("slow_viewer.sh");
+    let count_file = dir.join("closed.log");
+    std::fs::write(
+        &mock_bin,
+        format!(
+            "#!/bin/sh\nline=$(head -n 1)\nsleep 0.35\nprintf '%s\\n' \"$line\" >> \"{}\"\n",
+            count_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let src = r#"
+use std.plot
+
+fn main() {
+    let f1 = plot.figure(title: "Plot One")
+    let f2 = plot.figure(title: "Plot Two")
+    f1.show(false)
+    f2.show(block: false)
+    print("launched")
+}
+"#;
+
+    let start = std::time::Instant::now();
+    let out = compile_and_run_aot(
+        "nonblocking_wait_all",
+        src,
+        Some(&dir),
+        &[("SCISCRIPT_BIN", &mock_bin)],
+    );
+    let elapsed = start.elapsed();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "launched");
+    // Must have waited for the background viewers to exit before returning
+    assert!(
+        elapsed >= std::time::Duration::from_millis(300),
+        "AOT binary exited before waiting for open plots ({elapsed:?})"
+    );
+    let log = std::fs::read_to_string(&count_file).expect("both viewers should have logged");
+    assert!(log.contains("\"title\":\"Plot One\""));
+    assert!(log.contains("\"title\":\"Plot Two\""));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn aot_plot_show_blocking_variants() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("sciscript_aot_block_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mock_bin = dir.join("block_viewer.sh");
+    let log_file = dir.join("block.log");
+    std::fs::write(
+        &mock_bin,
+        format!("#!/bin/sh\nhead -n 1 >> \"{}\"\n", log_file.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let src = r#"
+use std.plot
+
+fn main() {
+    let f = plot.figure(title: "Blocking")
+    f.show()
+    f.show(true)
+    f.show(block: true)
+}
+"#;
+    compile_and_run_aot(
+        "blocking_variants",
+        src,
+        Some(&dir),
+        &[("SCISCRIPT_BIN", &mock_bin)],
+    );
+
+    let log = std::fs::read_to_string(&log_file).unwrap();
+    assert_eq!(log.lines().count(), 3, "expected 3 blocking viewer calls");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

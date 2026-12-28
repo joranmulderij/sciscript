@@ -195,15 +195,20 @@ pub extern "C" fn sci_plot_size(fig: *mut Figure, width: i64, height: i64) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sci_plot_show(fig: *mut Figure) -> i64 {
+pub extern "C" fn sci_plot_show(fig: *mut Figure, block: u8) -> i64 {
     let f = unsafe { &*fig };
-    match f.show() {
+    match f.show_with_block(block != 0) {
         Ok(_) => 0,
         Err(e) => {
             eprintln!("error: failed to show plot: {e}");
             -1
         }
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_plot_wait_all() {
+    sciscript_plot::wait_for_open_plots();
 }
 
 #[unsafe(no_mangle)]
@@ -242,6 +247,7 @@ pub fn stdlib_jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_plot_scatter", sci_plot_scatter as *const u8),
         ("sci_plot_size", sci_plot_size as *const u8),
         ("sci_plot_show", sci_plot_show as *const u8),
+        ("sci_plot_wait_all", sci_plot_wait_all as *const u8),
         ("sci_plot_save", sci_plot_save as *const u8),
     ]
 }
