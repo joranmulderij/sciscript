@@ -30,19 +30,29 @@ where
 
     let mut t = t0;
     let mut y = y0.to_vec();
-    let mut h = ((t1 - t0) / 100.0).min(0.05).max(1e-6);
+    let span = t1 - t0;
+    let dir = if span >= 0.0 { 1.0 } else { -1.0 };
+    let mut h = dir * (span.abs() / 100.0).min(0.05).max(1e-6);
     let mut ts = vec![t];
     let mut cols: Vec<Vec<f64>> = (0..n).map(|i| vec![y[i]]).collect();
+
+    if span.abs() <= 1e-14 {
+        return OdeSolution {
+            t: ts,
+            n_vars: n,
+            cols,
+        };
+    }
 
     let mut k1 = rhs(t, &y);
     let mut tmp = vec![0.0; n];
 
     let max_steps = 100_000;
     for _ in 0..max_steps {
-        if t >= t1 - 1e-14 {
+        if (t1 - t) * dir <= 1e-14 {
             break;
         }
-        if t + h > t1 {
+        if (t + h - t1) * dir > 0.0 {
             h = t1 - t;
         }
 
@@ -108,6 +118,15 @@ where
         }
         let err = (err_sq / (n.max(1) as f64)).sqrt();
 
+        if !err.is_finite() {
+            let next_h = h.abs() * 0.25;
+            if next_h <= 1e-12 {
+                break;
+            }
+            h = dir * next_h;
+            continue;
+        }
+
         if err <= 1.0 {
             t += h;
             y = y_next;
@@ -123,7 +142,7 @@ where
         } else {
             (0.9 * err.powf(-0.2)).clamp(0.2, 5.0)
         };
-        h = (h * factor).max(1e-12);
+        h = dir * (h.abs() * factor).max(1e-12);
     }
 
     OdeSolution {
@@ -182,11 +201,19 @@ pub extern "C" fn sci_ode_sol_t(sol: *mut OdeSolution) -> *mut SciVec {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sci_ode_sol_col(sol: *mut OdeSolution, col: i64) -> *mut SciVec {
+pub extern "C-unwind" fn sci_ode_sol_col(sol: *mut OdeSolution, col: i64) -> *mut SciVec {
     let s = unsafe { &*sol };
-    let idx = col.max(0) as usize;
-    assert!(idx < s.n_vars, "ODE state column {idx} out of bounds");
-    SciVec::from_vec(s.cols[idx].clone())
+    let idx = if col < 0 {
+        s.n_vars as i64 + col
+    } else {
+        col
+    };
+    assert!(
+        idx >= 0 && (idx as usize) < s.n_vars,
+        "ODE state column {col} out of bounds for {} state variables",
+        s.n_vars
+    );
+    SciVec::from_vec(s.cols[idx as usize].clone())
 }
 
 pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
@@ -195,17 +222,4 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_ode_sol_t", sci_ode_sol_t as *const u8),
         ("sci_ode_sol_col", sci_ode_sol_col as *const u8),
     ]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rk45_exponential_decay_accuracy() {
-        let sol = solve_rk45(|_t, y| vec![-0.5 * y[0]], &[1.0], 0.0, 4.0, 1e-9, 1e-11);
-        let y_end = *sol.cols[0].last().unwrap();
-        let exact = (-2.0_f64).exp();
-        assert!((y_end - exact).abs() < 1e-8, "got {y_end}, expected {exact}");
-    }
 }

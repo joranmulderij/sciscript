@@ -505,6 +505,7 @@ impl<'a> Lexer<'a> {
     fn lex_string(&mut self, start: u32, quote: char) -> TokenKind {
         self.pos += 1; // consume opening quote (`"` or `'`)
         let mut out = String::new();
+        let mut interp_out = String::new();
         let mut has_interp = false;
         let mut closed = false;
 
@@ -516,20 +517,44 @@ impl<'a> Lexer<'a> {
             }
             if ch == '\\' {
                 match self.bump_char() {
-                    Some('n') => out.push('\n'),
-                    Some('r') => out.push('\r'),
-                    Some('t') => out.push('\t'),
-                    Some('\\') => out.push('\\'),
-                    Some('"') => out.push('"'),
-                    Some('\'') => out.push('\''),
-                    Some('$') => {
-                        // Escaped dollar stays literal; represent as literal `$`
-                        out.push('$');
+                    Some('n') => {
+                        out.push('\n');
+                        interp_out.push('\n');
                     }
-                    Some('0') => out.push('\0'),
+                    Some('r') => {
+                        out.push('\r');
+                        interp_out.push('\r');
+                    }
+                    Some('t') => {
+                        out.push('\t');
+                        interp_out.push('\t');
+                    }
+                    Some('\\') => {
+                        out.push('\\');
+                        interp_out.push_str("\\\\");
+                    }
+                    Some('"') => {
+                        out.push('"');
+                        interp_out.push('"');
+                    }
+                    Some('\'') => {
+                        out.push('\'');
+                        interp_out.push('\'');
+                    }
+                    Some('$') => {
+                        // Escaped dollar stays literal; keep `\$` in `interp_out` so parser doesn't interpolate `\${...}`
+                        out.push('$');
+                        interp_out.push_str("\\$");
+                    }
+                    Some('0') => {
+                        out.push('\0');
+                        interp_out.push('\0');
+                    }
                     Some(other) => {
                         out.push('\\');
                         out.push(other);
+                        interp_out.push('\\');
+                        interp_out.push(other);
                     }
                     None => break,
                 }
@@ -537,6 +562,8 @@ impl<'a> Lexer<'a> {
                 has_interp = true;
                 out.push('$');
                 out.push('{');
+                interp_out.push('$');
+                interp_out.push('{');
                 self.pos += 1; // consume '{'
                 let mut depth = 1u32;
                 let mut nested_quote: Option<char> = None;
@@ -544,9 +571,11 @@ impl<'a> Lexer<'a> {
                     let c = self.bump_char().unwrap();
                     if let Some(nq) = nested_quote {
                         out.push(c);
+                        interp_out.push(c);
                         if c == '\\' {
                             if let Some(esc) = self.bump_char() {
                                 out.push(esc);
+                                interp_out.push(esc);
                             }
                         } else if c == nq {
                             nested_quote = None;
@@ -561,9 +590,11 @@ impl<'a> Lexer<'a> {
                         depth -= 1;
                     }
                     out.push(c);
+                    interp_out.push(c);
                 }
             } else {
                 out.push(ch);
+                interp_out.push(ch);
             }
         }
 
@@ -579,7 +610,7 @@ impl<'a> Lexer<'a> {
         }
 
         if has_interp {
-            TokenKind::InterpStr(out)
+            TokenKind::InterpStr(interp_out)
         } else {
             TokenKind::Str(out)
         }
@@ -748,54 +779,4 @@ fn is_ident_start(ch: char) -> bool {
 
 fn is_ident_continue(ch: char) -> bool {
     ch == '_' || ch.is_alphanumeric()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lexes_units_broadcast_and_unicode() {
-        let (toks, diags) = lex(
-            FileId(0),
-            "let ω_n = 9.81 [m/s^2]\nlet y = a[0] .+ 2.0i\n",
-        );
-        assert!(!diags.has_errors(), "{:?}", diags);
-        // Check whitespace tracking before `[`
-        let lbrackets: Vec<_> = toks
-            .iter()
-            .filter(|t| t.kind == TokenKind::LBracket)
-            .collect();
-        assert_eq!(lbrackets.len(), 2);
-        assert!(lbrackets[0].had_whitespace_before); // `9.81 [m/s^2]` -> unit!
-        assert!(!lbrackets[1].had_whitespace_before); // `a[0]` -> index!
-        assert!(toks.iter().any(|t| t.kind == TokenKind::DotPlus));
-        assert!(toks.iter().any(|t| matches!(t.kind, TokenKind::Imag(v) if (v - 2.0).abs() < 1e-12)));
-    }
-
-    #[test]
-    fn nested_block_comments() {
-        let (toks, diags) = lex(FileId(0), "/* outer /* inner */ still comment */ let x = 1");
-        assert!(!diags.has_errors());
-        assert_eq!(toks[0].kind, TokenKind::KwLet);
-    }
-
-    #[test]
-    fn lexes_single_quoted_strings_raw_bytes_and_interp() {
-        let (toks, diags) = lex(
-            FileId(0),
-            r#"let a = 'hello \'world\''
-let b = 'val = ${x:.2f} "quoted"'
-let c = r'C:\raw\npath'
-let d = b'hi\''
-"#,
-        );
-        assert!(!diags.has_errors(), "{:?}", diags);
-        assert!(toks.iter().any(|t| t.kind == TokenKind::Str("hello 'world'".into())));
-        assert!(toks
-            .iter()
-            .any(|t| t.kind == TokenKind::InterpStr("val = ${x:.2f} \"quoted\"".into())));
-        assert!(toks.iter().any(|t| t.kind == TokenKind::Str(r"C:\raw\npath".into())));
-        assert!(toks.iter().any(|t| t.kind == TokenKind::Bytes(b"hi'".to_vec())));
-    }
 }

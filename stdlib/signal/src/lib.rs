@@ -2,6 +2,9 @@
 
 /// Single-sided discrete Fourier transform magnitude spectrum of real signal `x`.
 pub fn fft_mag(x: &[f64]) -> Vec<f64> {
+    if x.is_empty() {
+        return Vec::new();
+    }
     let n = x.len();
     let half = n / 2 + 1;
     let mut mags = vec![0.0; half];
@@ -46,10 +49,14 @@ pub struct Rng {
 
 impl Rng {
     pub fn from_seed(seed: i64) -> Self {
-        Self {
-            state: (seed as u64).wrapping_add(0x853c49e6748fea9b),
+        let mut rng = Self {
+            state: 0,
             inc: 0xda3e39cb94b95bdb,
-        }
+        };
+        let _ = rng.next_u32();
+        rng.state = rng.state.wrapping_add(seed as u64);
+        let _ = rng.next_u32();
+        rng
     }
 
     pub fn next_u32(&mut self) -> u32 {
@@ -121,32 +128,4 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_rng_new", sci_rng_new as *const u8),
         ("sci_rng_normal_vec", sci_rng_normal_vec as *const u8),
     ]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fft_detects_pure_cosine_bin() {
-        let n = 64;
-        let x: Vec<f64> = (0..n)
-            .map(|i| (std::f64::consts::TAU * 5.0 * (i as f64) / (n as f64)).cos())
-            .collect();
-        let mags = fft_mag(&x);
-        let peak = mags
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-            .unwrap()
-            .0;
-        assert_eq!(peak, 5);
-    }
-
-    #[test]
-    fn mean_and_std_are_accurate() {
-        let data = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0];
-        assert!((mean(&data) - 5.0).abs() < 1e-12);
-        assert!((std_dev(&data) - (32.0_f64 / 7.0).sqrt()).abs() < 1e-12);
-    }
 }

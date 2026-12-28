@@ -228,6 +228,18 @@ pub extern "C" fn sci_tuple_get_ptr(t: *mut SciTuple, idx: i64) -> *mut u8 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn sci_tuple_set_bool(t: *mut SciTuple, idx: i64, val: i8) {
+    let tup = unsafe { &mut *t };
+    tup.slots[idx as usize] = u64::from(val != 0);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_tuple_get_bool(t: *mut SciTuple, idx: i64) -> i8 {
+    let tup = unsafe { &*t };
+    i8::from(tup.slots[idx as usize] != 0)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn sci_print_str(ptr: *const u8, len: usize) {
     let s = unsafe { str_from_raw(ptr, len) };
     print!("{s}");
@@ -280,15 +292,46 @@ pub extern "C" fn sci_print_vec(ptr: *mut SciVec) {
     print!("]");
 }
 
+use std::cell::{Cell, RefCell};
+
+thread_local! {
+    static TEST_ASSERT_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static TEST_ASSERT_FAILURE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Enable capturing `sci_assert` failures on the current thread instead of unwinding
+/// through JIT frames (which lack platform unwind tables on macOS/ARM64).
+pub fn begin_test_capture() {
+    TEST_ASSERT_ACTIVE.with(|a| a.set(true));
+    TEST_ASSERT_FAILURE.with(|f| *f.borrow_mut() = None);
+}
+
+/// Disable test assertion capture and return the first failure message, if any.
+pub fn end_test_capture() -> Option<String> {
+    TEST_ASSERT_ACTIVE.with(|a| a.set(false));
+    TEST_ASSERT_FAILURE.with(|f| f.borrow_mut().take())
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn sci_assert(cond: i8, msg_ptr: *const u8, msg_len: usize) {
+pub extern "C-unwind" fn sci_assert(cond: i8, msg_ptr: *const u8, msg_len: usize) {
     if cond == 0 {
         let msg = unsafe { str_from_raw(msg_ptr, msg_len) };
-        if msg.is_empty() {
-            panic!("SciScript assertion failed");
+        let full = if msg.is_empty() {
+            "SciScript assertion failed".to_string()
         } else {
-            panic!("SciScript assertion failed: {msg}");
+            format!("SciScript assertion failed: {msg}")
+        };
+        let captured = TEST_ASSERT_ACTIVE.with(|a| a.get());
+        if captured {
+            TEST_ASSERT_FAILURE.with(|f| {
+                let mut slot = f.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(full);
+                }
+            });
+            return;
         }
+        panic!("{full}");
     }
 }
 
@@ -315,6 +358,35 @@ pub extern "C" fn sci_assert(cond: i8, msg_ptr: *const u8, msg_len: usize) {
 #[unsafe(no_mangle)] pub extern "C" fn sci_floor(x: f64) -> f64 { x.floor() }
 #[unsafe(no_mangle)] pub extern "C" fn sci_ceil(x: f64) -> f64 { x.ceil() }
 #[unsafe(no_mangle)] pub extern "C" fn sci_round(x: f64) -> f64 { x.round() }
+
+/// Exact forward-mode derivative of `u^v` given `(u, du, v, dv)`.
+/// Avoids `ln(u) * 0.0 == NaN` when `v` is constant (`dv == 0.0`) and `u <= 0.0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_ad_pow_deriv(u: f64, du: f64, v: f64, dv: f64) -> f64 {
+    let t1 = if du == 0.0 {
+        0.0
+    } else {
+        v * u.powf(v - 1.0) * du
+    };
+    let t2 = if dv == 0.0 {
+        0.0
+    } else {
+        u.powf(v) * u.ln() * dv
+    };
+    t1 + t2
+}
+
+/// Forward-mode derivative of `abs(u)` given `(u, du)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_ad_abs_deriv(u: f64, du: f64) -> f64 {
+    if u > 0.0 {
+        du
+    } else if u < 0.0 {
+        -du
+    } else {
+        0.0
+    }
+}
 
 // ============================================================================
 // Core Vector & Matrix Container Primitives
@@ -354,13 +426,13 @@ pub extern "C" fn sci_vec_len(v: *mut SciVec) -> i64 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sci_vec_get(v: *mut SciVec, idx: i64) -> f64 {
+pub extern "C-unwind" fn sci_vec_get(v: *mut SciVec, idx: i64) -> f64 {
     let s = unsafe { (*v).as_slice() };
     s[resolve_idx(idx, s.len())]
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sci_vec_set(v: *mut SciVec, idx: i64, val: f64) {
+pub extern "C-unwind" fn sci_vec_set(v: *mut SciVec, idx: i64, val: f64) {
     let vec = unsafe { (*v).make_mut() };
     let i = resolve_idx(idx, vec.len());
     vec[i] = val;
@@ -400,28 +472,28 @@ pub extern "C" fn sci_vec_max(a: *mut SciVec) -> f64 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sci_vec_add(a: *mut SciVec, b: *mut SciVec) -> *mut SciVec {
+pub extern "C-unwind" fn sci_vec_add(a: *mut SciVec, b: *mut SciVec) -> *mut SciVec {
     let (sa, sb) = unsafe { ((*a).as_slice(), (*b).as_slice()) };
     assert_eq!(sa.len(), sb.len(), "vector add length mismatch");
     SciVec::from_vec(sa.iter().zip(sb).map(|(x, y)| x + y).collect())
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sci_vec_sub(a: *mut SciVec, b: *mut SciVec) -> *mut SciVec {
+pub extern "C-unwind" fn sci_vec_sub(a: *mut SciVec, b: *mut SciVec) -> *mut SciVec {
     let (sa, sb) = unsafe { ((*a).as_slice(), (*b).as_slice()) };
     assert_eq!(sa.len(), sb.len(), "vector sub length mismatch");
     SciVec::from_vec(sa.iter().zip(sb).map(|(x, y)| x - y).collect())
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sci_vec_mul(a: *mut SciVec, b: *mut SciVec) -> *mut SciVec {
+pub extern "C-unwind" fn sci_vec_mul(a: *mut SciVec, b: *mut SciVec) -> *mut SciVec {
     let (sa, sb) = unsafe { ((*a).as_slice(), (*b).as_slice()) };
     assert_eq!(sa.len(), sb.len(), "vector mul length mismatch");
     SciVec::from_vec(sa.iter().zip(sb).map(|(x, y)| x * y).collect())
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sci_vec_div(a: *mut SciVec, b: *mut SciVec) -> *mut SciVec {
+pub extern "C-unwind" fn sci_vec_div(a: *mut SciVec, b: *mut SciVec) -> *mut SciVec {
     let (sa, sb) = unsafe { ((*a).as_slice(), (*b).as_slice()) };
     assert_eq!(sa.len(), sb.len(), "vector div length mismatch");
     SciVec::from_vec(sa.iter().zip(sb).map(|(x, y)| x / y).collect())
@@ -472,7 +544,7 @@ pub extern "C" fn sci_mat_new(rows: i64, cols: i64) -> *mut SciMat {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sci_mat_get(m: *mut SciMat, r: i64, c: i64) -> f64 {
+pub extern "C-unwind" fn sci_mat_get(m: *mut SciMat, r: i64, c: i64) -> f64 {
     let mat = unsafe { &*m };
     let ri = resolve_idx(r, mat.rows);
     let ci = resolve_idx(c, mat.cols);
@@ -480,7 +552,7 @@ pub extern "C" fn sci_mat_get(m: *mut SciMat, r: i64, c: i64) -> f64 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sci_mat_set(m: *mut SciMat, r: i64, c: i64, val: f64) {
+pub extern "C-unwind" fn sci_mat_set(m: *mut SciMat, r: i64, c: i64, val: f64) {
     let mat = unsafe { &mut *m };
     let ri = resolve_idx(r, mat.rows);
     let ci = resolve_idx(c, mat.cols);
@@ -542,6 +614,8 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_tuple_get_f64", sci_tuple_get_f64 as *const u8),
         ("sci_tuple_set_ptr", sci_tuple_set_ptr as *const u8),
         ("sci_tuple_get_ptr", sci_tuple_get_ptr as *const u8),
+        ("sci_tuple_set_bool", sci_tuple_set_bool as *const u8),
+        ("sci_tuple_get_bool", sci_tuple_get_bool as *const u8),
         ("sci_print_str", sci_print_str as *const u8),
         ("sci_print_i64", sci_print_i64 as *const u8),
         ("sci_print_f64", sci_print_f64 as *const u8),
@@ -569,6 +643,8 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_floor", sci_floor as *const u8),
         ("sci_ceil", sci_ceil as *const u8),
         ("sci_round", sci_round as *const u8),
+        ("sci_ad_pow_deriv", sci_ad_pow_deriv as *const u8),
+        ("sci_ad_abs_deriv", sci_ad_abs_deriv as *const u8),
         ("sci_vec_new", sci_vec_new as *const u8),
         ("sci_vec_linspace", sci_vec_linspace as *const u8),
         ("sci_vec_len", sci_vec_len as *const u8),

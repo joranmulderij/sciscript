@@ -151,22 +151,3 @@ impl DiagBag {
             .join("\n")
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn renders_pretty_unit_error() {
-        let mut sm = SourceMap::new();
-        let file = sm.add_file("osc.sci", "let x = 1.0 [m] + 2.0 [s]\n");
-        let diag = Diagnostic::error("incompatible physical dimensions in addition")
-            .with_code("E0201")
-            .with_label(Span::new(file, 8, 25), "cannot add `float[m]` and `float[s]`")
-            .with_help("dimensions must match when adding quantities");
-        let rendered = diag.render(&sm);
-        assert!(rendered.contains("error[E0201]"));
-        assert!(rendered.contains("osc.sci:1:9"));
-        assert!(rendered.contains("cannot add `float[m]` and `float[s]`"));
-    }
-}

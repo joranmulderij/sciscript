@@ -10,15 +10,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 
-const DEFAULT_WIDTH: u32 = 800;
-const DEFAULT_HEIGHT: u32 = 500;
-const DEFAULT_MAX_OPEN_PLOTS: usize = 16;
+pub const DEFAULT_WIDTH: u32 = 800;
+pub const DEFAULT_HEIGHT: u32 = 500;
+pub const DEFAULT_MAX_OPEN_PLOTS: usize = 16;
 
-struct OpenPlotViewer {
-    child: Child,
+#[doc(hidden)]
+pub struct OpenPlotViewer {
+    pub child: Child,
     /// Kept open for the lifetime of the parent; EOF signals the viewer to exit
     /// if the parent is killed or crashes (including `SIGKILL`).
-    _stdin: Option<ChildStdin>,
+    pub _stdin: Option<ChildStdin>,
 }
 
 static OPEN_PLOT_VIEWERS: Mutex<Vec<OpenPlotViewer>> = Mutex::new(Vec::new());
@@ -75,8 +76,8 @@ impl Figure {
     }
 
     pub fn set_size(&mut self, width: u32, height: u32) {
-        self.width = width.max(64);
-        self.height = height.max(64);
+        self.width = width.max(100);
+        self.height = height.max(100);
     }
 
     pub fn set_xlabel(&mut self, label: impl Into<String>) {
@@ -377,7 +378,8 @@ fn max_open_plots() -> usize {
         .unwrap_or(DEFAULT_MAX_OPEN_PLOTS)
 }
 
-fn reap_and_check_open_plot_limit(open: &mut Vec<OpenPlotViewer>, limit: usize) -> io::Result<()> {
+#[doc(hidden)]
+pub fn reap_and_check_open_plot_limit(open: &mut Vec<OpenPlotViewer>, limit: usize) -> io::Result<()> {
     open.retain_mut(|v| matches!(v.child.try_wait(), Ok(None)));
     if open.len() >= limit {
         return Err(io::Error::other(format!(
@@ -535,243 +537,4 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_plot_wait_all", sci_plot_wait_all as *const u8),
         ("sci_plot_save", sci_plot_save as *const u8),
     ]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_figure() -> Figure {
-        let mut fig = Figure::new("Test Plot");
-        fig.set_xlabel("x");
-        fig.set_ylabel("y");
-        let x: Vec<f64> = (0..50).map(|i| i as f64 * 6.28 / 49.0).collect();
-        let y: Vec<f64> = x.iter().map(|v| v.sin()).collect();
-        fig.add_line(&x, &y, "sin(x)");
-        fig.add_scatter(&[0.0, 1.57, 3.14], &[0.0, 1.0, 0.0], "samples");
-        fig
-    }
-
-    #[test]
-    fn svg_plot_renders_valid_svg() {
-        let fig = sample_figure();
-        let svg = fig.render_svg();
-        assert!(svg.contains("<svg"), "expected <svg tag");
-        assert!(svg.contains("</svg>"), "expected closing </svg> tag");
-        assert!(svg.contains("sin(x)"));
-        assert!(svg.contains("Test Plot"));
-    }
-
-    fn assert_valid_png(bytes: &[u8], expected_w: u32, expected_h: u32) {
-        assert!(bytes.len() > 33, "PNG too small: {} bytes", bytes.len());
-        // PNG 8-byte magic header
-        assert_eq!(&bytes[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
-        // First chunk must be IHDR with big-endian width & height
-        assert_eq!(&bytes[12..16], b"IHDR");
-        let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
-        let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
-        assert_eq!((w, h), (expected_w, expected_h));
-        // Must contain IDAT and end with IEND
-        assert!(bytes.windows(4).any(|w| w == b"IDAT"), "PNG missing IDAT chunk");
-        assert!(bytes.windows(4).any(|w| w == b"IEND"), "PNG missing IEND chunk");
-    }
-
-    #[test]
-    fn png_plot_saves_valid_png_with_expected_dimensions() {
-        let mut fig = sample_figure();
-        let out = std::env::temp_dir().join("sciscript_plot_test_default.png");
-        fig.save(&out).expect("save png should succeed");
-        let bytes = fs::read(&out).expect("png file should exist");
-        let _ = fs::remove_file(&out);
-        assert_valid_png(&bytes, DEFAULT_WIDTH, DEFAULT_HEIGHT);
-
-        fig.set_size(400, 300);
-        let out_upper = std::env::temp_dir().join("sciscript_plot_test_custom.PNG");
-        fig.save(&out_upper).expect("save .PNG should succeed");
-        let bytes = fs::read(&out_upper).expect("custom png file should exist");
-        let _ = fs::remove_file(&out_upper);
-        assert_valid_png(&bytes, 400, 300);
-    }
-
-    #[test]
-    fn unsupported_extension_returns_error() {
-        let fig = sample_figure();
-        let out = std::env::temp_dir().join("sciscript_plot_test.fff");
-        let _ = fs::remove_file(&out);
-        let err = fig.save(&out).expect_err("unsupported extension should fail");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert!(!out.exists(), "should not create file for unsupported extension");
-    }
-
-    #[test]
-    fn empty_and_non_finite_data_render_to_svg_and_png() {
-        let mut fig = Figure::new("Edge Cases");
-        fig.add_line(&[0.0, f64::NAN, 1.0], &[f64::INFINITY, 2.0, 3.0], "noisy");
-        let svg = fig.render_svg();
-        assert!(svg.contains("<svg"));
-
-        let out = std::env::temp_dir().join("sciscript_plot_test_edge.png");
-        fig.save(&out).expect("edge case png should succeed");
-        let bytes = fs::read(&out).unwrap();
-        let _ = fs::remove_file(&out);
-        assert_valid_png(&bytes, DEFAULT_WIDTH, DEFAULT_HEIGHT);
-    }
-
-    #[test]
-    fn html_and_svg_save_work() {
-        let fig = sample_figure();
-        let svg_path = std::env::temp_dir().join("sciscript_plot_test.svg");
-        let html_path = std::env::temp_dir().join("sciscript_plot_test.html");
-
-        fig.save(&svg_path).expect("save svg should succeed");
-        fig.save(&html_path).expect("save html should succeed");
-
-        let svg = fs::read_to_string(&svg_path).unwrap();
-        let html = fs::read_to_string(&html_path).unwrap();
-        let _ = fs::remove_file(&svg_path);
-        let _ = fs::remove_file(&html_path);
-
-        assert!(svg.contains("<svg"));
-        assert!(html.starts_with("<!DOCTYPE html>"));
-        assert!(html.contains("<svg"));
-    }
-
-    #[test]
-    fn pdf_plot_saves_valid_pdf() {
-        let fig = sample_figure();
-        let out = std::env::temp_dir().join("sciscript_plot_test.pdf");
-        fig.save(&out).expect("save pdf should succeed");
-        let bytes = fs::read(&out).expect("pdf file should exist");
-        let _ = fs::remove_file(&out);
-
-        assert!(bytes.starts_with(b"%PDF-"), "expected PDF magic header");
-        assert!(
-            bytes.windows(5).any(|w| w == b"%%EOF"),
-            "expected PDF %%EOF trailer"
-        );
-    }
-
-    #[test]
-    fn figure_json_roundtrip_and_show_subprocess_protocol() {
-        let mut fig = sample_figure();
-        fig.set_size(1024, 600);
-
-        let json = serde_json::to_string(&fig).expect("serialize figure");
-        let back: Figure = serde_json::from_str(&json).expect("deserialize figure");
-        assert_eq!(back.title, "Test Plot");
-        assert_eq!(back.xlabel, "x");
-        assert_eq!(back.ylabel, "y");
-        assert_eq!((back.width, back.height), (1024, 600));
-        assert_eq!(back.series.len(), 2);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let script = std::env::temp_dir().join("sciscript_mock_viewer_unit.sh");
-            let dump = std::env::temp_dir().join("sciscript_mock_viewer_unit.json");
-            let arg_file = std::env::temp_dir().join("sciscript_mock_viewer_unit.arg");
-            let _ = fs::remove_file(&dump);
-            let _ = fs::remove_file(&arg_file);
-
-            fs::write(
-                &script,
-                format!(
-                    "#!/bin/sh\nprintf '%s' \"$1\" > \"{}\"\nhead -n 1 > \"{}\"\n",
-                    arg_file.display(),
-                    dump.display()
-                ),
-            )
-            .unwrap();
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-
-            fig.show_with_bin(&script)
-                .expect("show_with_bin should succeed with mock viewer");
-
-            let subcmd = fs::read_to_string(&arg_file).unwrap();
-            assert_eq!(subcmd, "__plot-viewer");
-            let captured = fs::read_to_string(&dump).unwrap();
-            let parsed: Figure = serde_json::from_str(&captured).unwrap();
-            assert_eq!(parsed.title, "Test Plot");
-            assert_eq!((parsed.width, parsed.height), (1024, 600));
-            assert_eq!(parsed.series.len(), 2);
-
-            let _ = fs::remove_file(&script);
-            let _ = fs::remove_file(&dump);
-            let _ = fs::remove_file(&arg_file);
-
-            // Non-blocking show returns immediately without waiting for the viewer to exit
-            let slow_script = std::env::temp_dir().join("sciscript_mock_viewer_nonblock.sh");
-            let nb_dump = std::env::temp_dir().join("sciscript_mock_viewer_nonblock.json");
-            let _ = fs::remove_file(&nb_dump);
-            fs::write(
-                &slow_script,
-                format!(
-                    "#!/bin/sh\nhead -n 1 > \"{}\"\nsleep 0.5\n",
-                    nb_dump.display()
-                ),
-            )
-            .unwrap();
-            fs::set_permissions(&slow_script, fs::Permissions::from_mode(0o755)).unwrap();
-
-            let start = std::time::Instant::now();
-            fig.show_with_bin_and_block(&slow_script, false)
-                .expect("non-blocking show should succeed");
-            assert!(
-                start.elapsed() < std::time::Duration::from_millis(400),
-                "non-blocking show unexpectedly blocked for {:?}",
-                start.elapsed()
-            );
-
-            // Wait for the background mock viewer to finish and confirm wait_for_open_plots() waits for it
-            wait_for_open_plots();
-            assert!(
-                start.elapsed() >= std::time::Duration::from_millis(400),
-                "wait_for_open_plots returned too early: {:?}",
-                start.elapsed()
-            );
-            let captured_nb = fs::read_to_string(&nb_dump).unwrap();
-            let parsed_nb: Figure = serde_json::from_str(&captured_nb).unwrap();
-            assert_eq!(parsed_nb.title, "Test Plot");
-
-            let _ = fs::remove_file(&slow_script);
-            let _ = fs::remove_file(&nb_dump);
-        }
-    }
-
-    #[test]
-    fn open_plot_limit_enforces_cap_and_reaps_exited_children() {
-        assert_eq!(DEFAULT_MAX_OPEN_PLOTS, 16);
-        let mut open = Vec::new();
-
-        // Fill up to a small test cap with still-running child processes
-        #[cfg(unix)]
-        {
-            for _ in 0..2 {
-                let child = Command::new("sleep")
-                    .arg("5")
-                    .spawn()
-                    .expect("spawn sleep");
-                open.push(OpenPlotViewer {
-                    child,
-                    _stdin: None,
-                });
-            }
-
-            let err = reap_and_check_open_plot_limit(&mut open, 2)
-                .expect_err("should fail when open plot limit is reached");
-            assert!(
-                err.to_string().contains("too many open plot windows"),
-                "unexpected error: {err}"
-            );
-
-            // Kill children, wait briefly so try_wait() observes exit, and verify slot is reclaimed
-            for viewer in &mut open {
-                let _ = viewer.child.kill();
-                let _ = viewer.child.wait();
-            }
-            reap_and_check_open_plot_limit(&mut open, 2)
-                .expect("exited children should be reaped and free slots");
-            assert!(open.is_empty());
-        }
-    }
 }

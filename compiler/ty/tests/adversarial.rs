@@ -794,3 +794,53 @@ fn main() { let sol = ode.solve(rhs, y0: 42.0, t_span: (0.0 [s], 5.0 [s])) }
         "Vec<float, 2>",
     );
 }
+
+#[test]
+fn pipe_operator_checks_types_units_and_arity() {
+    assert_ok(
+        r#"
+fn scale_len(d: float[m], k: float) -> float[m] = d * k
+fn main() {
+    let x: float[m] = 3.0 [m] |> scale_len(2.0)
+    let y: float = 1.0 |> sin
+}
+"#,
+    );
+    assert_errors(
+        r#"
+fn add_two(a: float, b: float) -> float = a + b
+fn main() {
+    let bad = 1.0 |> add_two(2.0, 3.0)
+}
+"#,
+        "argument",
+    );
+    assert_errors(
+        r#"
+fn need_meters(d: float[m]) -> float[m] = d
+fn main() {
+    let bad = 1.0 [s] |> need_meters
+}
+"#,
+        "mismatch",
+    );
+}
+
+#[test]
+fn use_aliases_selective_imports_and_custom_units() {
+    assert_ok(
+        r#"
+use std.consts as pc
+use std.signal.{fft_mag}
+
+unit knot = 1852.0 [m] / 3600.0 [s]
+dim Speed = m/s
+
+fn main() {
+    let g: float[m/s^2] = pc.G_0
+    let v: float[Speed] = 10.0 [knot]
+    let s = fft_mag([1.0, 2.0, 3.0, 4.0])
+}
+"#,
+    );
+}

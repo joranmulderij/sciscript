@@ -70,9 +70,15 @@ impl CompiledJit {
         for name in &self.test_names {
             let id = self.func_ids[name];
             let ptr = self.module.get_finalized_function(id);
-            let f: extern "C" fn() = unsafe { std::mem::transmute(ptr) };
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f()))
-                .map_err(|_| "assertion or panic inside test".to_string());
+            let f: extern "C-unwind" fn() = unsafe { std::mem::transmute(ptr) };
+            sciscript_rt::begin_test_capture();
+            let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f()));
+            let captured_err = sciscript_rt::end_test_capture();
+            let res = match (unwind_res, captured_err) {
+                (Err(_), _) => Err("panic inside test".to_string()),
+                (Ok(()), Some(msg)) => Err(msg),
+                (Ok(()), None) => Ok(()),
+            };
             results.push((name.clone(), res));
         }
         results
@@ -387,6 +393,12 @@ fn emit_module<M: Module>(
                         } else {
                             builder.ins().return_(&[]);
                         }
+                    } else if let Some(ct) = cl_type(f.ret_ty, ptr_ty) {
+                        let dummy = match f.ret_ty {
+                            MirTy::F64 => builder.ins().f64const(0.0),
+                            _ => builder.ins().iconst(ct, 0),
+                        };
+                        builder.ins().return_(&[dummy]);
                     } else {
                         builder.ins().return_(&[]);
                     }
@@ -540,6 +552,10 @@ fn emit_inst<M: Module>(
                     builder.ins().bxor(x, one)
                 }
                 MirUnaryOp::I2F => builder.ins().fcvt_from_sint(types::F64, x),
+                MirUnaryOp::B2F => {
+                    let ext = builder.ins().uextend(types::I64, x);
+                    builder.ins().fcvt_from_sint(types::F64, ext)
+                }
                 MirUnaryOp::F2I => builder.ins().fcvt_to_sint_sat(types::I64, x),
                 MirUnaryOp::Sqrt => builder.ins().sqrt(x),
                 MirUnaryOp::Abs => builder.ins().fabs(x),

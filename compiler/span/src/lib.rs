@@ -153,20 +153,3 @@ impl SourceMap {
         &self.files[id.0 as usize]
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn line_col_and_slice() {
-        let mut sm = SourceMap::new();
-        let id = sm.add_file("test.sci", "let x = 1\nlet y = 2\n");
-        let f = sm.get(id);
-        assert_eq!(f.line_col(0), LineCol { line: 1, col: 1 });
-        assert_eq!(f.line_col(10), LineCol { line: 2, col: 1 });
-        assert_eq!(f.line_col(14), LineCol { line: 2, col: 5 });
-        assert_eq!(f.line_text(2), "let y = 2");
-        assert_eq!(f.slice(Span::new(id, 4, 5)), "x");
-    }
-}

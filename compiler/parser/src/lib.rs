@@ -546,6 +546,7 @@ impl Parser {
         let mut variants = Vec::new();
         self.skip_separators();
         while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+            let before = self.pos;
             let _doc = self.collect_doc_comments();
             self.skip_newlines();
             if self.at(&TokenKind::RBrace) || self.at(&TokenKind::Eof) {
@@ -556,6 +557,7 @@ impl Parser {
             if self.eat(&TokenKind::LParen) {
                 self.skip_newlines();
                 while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
+                    let f_before = self.pos;
                     if matches!(self.cur().kind, TokenKind::Ident(_))
                         && self.peek_kind(1) == &TokenKind::Colon
                     {
@@ -572,8 +574,29 @@ impl Parser {
                         break;
                     }
                     self.skip_newlines();
+                    if self.pos == f_before {
+                        self.bump();
+                    }
                 }
                 self.expect(&TokenKind::RParen, "`)`");
+            } else if self.eat(&TokenKind::LBrace) {
+                self.skip_newlines();
+                while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+                    let f_before = self.pos;
+                    let (fname, _) = self.expect_ident();
+                    self.expect(&TokenKind::Colon, "`:`");
+                    let ty = self.parse_type();
+                    fields.push((Some(fname), ty));
+                    self.skip_newlines();
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                    self.skip_newlines();
+                    if self.pos == f_before {
+                        self.bump();
+                    }
+                }
+                self.expect(&TokenKind::RBrace, "`}`");
             }
             let end = self.tokens[self.pos.saturating_sub(1)].span;
             variants.push(EnumVariant {
@@ -583,6 +606,9 @@ impl Parser {
             });
             self.eat(&TokenKind::Comma);
             self.skip_separators();
+            if self.pos == before {
+                self.bump();
+            }
         }
         self.expect(&TokenKind::RBrace, "`}`");
         EnumDecl {
@@ -601,6 +627,7 @@ impl Parser {
         let mut methods = Vec::new();
         self.skip_separators();
         while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+            let before = self.pos;
             let _doc = self.collect_doc_comments();
             self.skip_newlines();
             if self.at(&TokenKind::RBrace) || self.at(&TokenKind::Eof) {
@@ -625,6 +652,9 @@ impl Parser {
                 span: start.merge(end),
             });
             self.skip_separators();
+            if self.pos == before {
+                self.bump();
+            }
         }
         self.expect(&TokenKind::RBrace, "`}`");
         TraitDecl {
@@ -1859,6 +1889,7 @@ impl Parser {
         let mut arms = Vec::new();
         self.skip_separators();
         while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+            let before = self.pos;
             let arm_start = self.cur().span;
             let pat = self.parse_pattern();
             let guard = if self.eat(&TokenKind::KwIf) {
@@ -1877,6 +1908,9 @@ impl Parser {
             });
             self.eat(&TokenKind::Comma);
             self.skip_separators();
+            if self.pos == before {
+                self.bump();
+            }
         }
         let end = self.expect(&TokenKind::RBrace, "`}`").span;
         Expr {
@@ -1895,6 +1929,21 @@ impl Parser {
         let mut lit = String::new();
 
         while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                match bytes[i + 1] {
+                    b'$' => {
+                        lit.push('$');
+                        i += 2;
+                        continue;
+                    }
+                    b'\\' => {
+                        lit.push('\\');
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
                 if !lit.is_empty() {
                     parts.push(InterpPart::Literal(std::mem::take(&mut lit)));
@@ -1902,10 +1951,25 @@ impl Parser {
                 i += 2;
                 let expr_start = i;
                 let mut depth = 1u32;
+                let mut nested_quote: Option<u8> = None;
                 while i < bytes.len() && depth > 0 {
-                    if bytes[i] == b'{' {
+                    let b = bytes[i];
+                    if let Some(nq) = nested_quote {
+                        if b == b'\\' && i + 1 < bytes.len() {
+                            i += 2;
+                            continue;
+                        }
+                        if b == nq {
+                            nested_quote = None;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'"' || b == b'\'' {
+                        nested_quote = Some(b);
+                    } else if b == b'{' {
                         depth += 1;
-                    } else if bytes[i] == b'}' {
+                    } else if b == b'}' {
                         depth -= 1;
                         if depth == 0 {
                             break;
@@ -2022,8 +2086,21 @@ fn shift_expr_spans(expr: &mut Expr, delta: u32) {
 
 fn split_format_spec(s: &str) -> (&str, Option<&str>) {
     let mut depth = 0i32;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
     for (idx, ch) in s.char_indices() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
         match ch {
+            '"' | '\'' => in_quote = Some(ch),
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth -= 1,
             ':' if depth == 0 => return (&s[..idx], Some(&s[idx + 1..])),
@@ -2086,73 +2163,4 @@ fn infix_bp(kind: &TokenKind) -> Option<(BinaryOp, u8, u8)> {
         TokenKind::DotCaret => (BinaryOp::DotPow, 26, 25),
         _ => return None,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn math_power_and_unary_precedence() {
-        // -x^2 MUST parse as -(x^2)
-        let (expr, diags) = parse_expr_str(FileId(0), "-x^2");
-        assert!(!diags.has_errors(), "{:?}", diags);
-        match expr.unwrap().kind {
-            ExprKind::Unary {
-                op: UnaryOp::Neg,
-                expr,
-            } => assert!(matches!(
-                expr.kind,
-                ExprKind::Binary {
-                    op: BinaryOp::Pow,
-                    ..
-                }
-            )),
-            other => panic!("expected Unary(Neg, Pow), got {:?}", other),
-        }
-
-        // 2^-3 MUST parse as 2^(-3)
-        let (expr2, diags2) = parse_expr_str(FileId(0), "2^-3");
-        assert!(!diags2.has_errors(), "{:?}", diags2);
-        match expr2.unwrap().kind {
-            ExprKind::Binary {
-                op: BinaryOp::Pow,
-                rhs,
-                ..
-            } => assert!(matches!(
-                rhs.kind,
-                ExprKind::Unary {
-                    op: UnaryOp::Neg,
-                    ..
-                }
-            )),
-            other => panic!("expected Pow(_, Neg(3)), got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn parses_full_engineering_program() {
-        let src = r#"
-use std.ode
-use std.plot
-
-struct Body {
-    x: float[m],
-    v: float[m/s],
-}
-
-fn main() {
-    let k = 50.0 [N/m]
-    let m = 2.0 [kg]
-    let K = [2.0, -1.0; -1.0, 2.0]
-    let f = [1.0, 0.0]
-    let u = K \ f
-    let sq = [i^2 | i in 0..5]
-    print("u0 = ${u[0]:.3f}")
-}
-"#;
-        let (prog, diags) = parse(FileId(0), src);
-        assert!(!diags.has_errors(), "{:?}", diags);
-        assert_eq!(prog.items.len(), 4);
-    }
 }

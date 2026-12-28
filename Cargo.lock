@@ -2476,6 +2476,8 @@ version = "0.1.0"
 dependencies = [
  "indexmap",
  "sciscript-ast",
+ "sciscript-parser",
+ "sciscript-span",
  "sciscript-ty",
  "sciscript-units",
 ]

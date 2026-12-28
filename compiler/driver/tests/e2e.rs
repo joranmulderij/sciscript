@@ -1102,3 +1102,270 @@ fn main() {
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "30.0,1200");
 }
+
+#[test]
+fn jit_and_aot_for_loops_break_continue_early_return_and_recursion() {
+    let src = r#"
+fn fib(n: int) -> int {
+    if n <= 1 {
+        return n
+    } else {
+        return fib(n - 1) + fib(n - 2)
+    }
+}
+
+fn loop_work() -> int {
+    var sum_for = 0
+    // 0 + 1 + 2 + (skip 3) + 4 + 5 + (break at 6) = 12
+    for i in 0..=10 {
+        if i == 3 { continue }
+        if i == 6 { break }
+        sum_for += i
+    }
+
+    // Exclusive range 0..5 -> 0+1+2+3+4 = 10
+    var sum_excl = 0
+    for k in 0..5 {
+        sum_excl += k
+    }
+
+    // While loop with continue and break: odd numbers < 10 -> 1+3+5+7+9 = 25
+    var w = 0
+    var sum_odd = 0
+    while w < 20 {
+        w += 1
+        if w > 10 { break }
+        if w % 2 == 0 { continue }
+        sum_odd += w
+    }
+
+    sum_for * 1000 + sum_excl * 100 + sum_odd + fib(8)
+}
+
+fn main() {
+    print("${loop_work()}")
+}
+"#;
+    // 12*1000 + 10*100 + 25 + 21 = 13046
+    let jit = compile_to_jit("ctrl_flow.sci", src).expect("should compile");
+    assert_eq!(jit.call_i64("loop_work").unwrap(), 13046);
+
+    let out = compile_and_run_aot("ctrl_flow", src, None, &[]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "13046");
+}
+
+#[test]
+fn jit_and_aot_structs_impl_methods_tuples_and_match() {
+    let src = r#"
+struct Particle {
+    x: float,
+    steps: int,
+    active: bool,
+}
+
+impl Particle {
+    fn advance(self, dx: float) -> float {
+        self.x + dx
+    }
+}
+
+fn classify(code: int, tag: str) -> int {
+    let by_code = match code {
+        0 => 10,
+        v if v > 10 => v * 2,
+        _ => 1,
+    }
+    let by_tag = match tag {
+        "ok" => 5,
+        "warn" => 2,
+        _ => 0,
+    }
+    by_code + by_tag
+}
+
+fn run_all() -> float {
+    var p = Particle { x: 2.5, steps: 3, active: true }
+    p.x += 1.5
+    p.steps += 2
+    let moved = p.advance(6.0) // 4.0 + 6.0 = 10.0
+
+    let tup = (p.steps, moved, p.active, "ok")
+    let (n, pos, flag, tag) = tup
+    let c1 = classify(0, tag)      // 10 + 5 = 15
+    let c2 = classify(12, "warn")  // 24 + 2 = 26
+    let c3 = classify(3, "other")  // 1 + 0 = 1
+    let bonus = if flag { 100.0 } else { 0.0 }
+    (n as float) + pos + ((c1 + c2 + c3) as float) + bonus
+}
+
+fn main() {
+    print("${run_all():.1f}")
+}
+"#;
+    // n=5, pos=10.0, c1+c2+c3=42, bonus=100 -> 157.0
+    let jit = compile_to_jit("structs_match.sci", src).expect("should compile");
+    assert!((jit.call_f64("run_all").unwrap() - 157.0).abs() < 1e-12);
+
+    let out = compile_and_run_aot("structs_match", src, None, &[]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "157.0");
+}
+
+#[test]
+fn jit_and_aot_all_scalar_math_pipe_matrix_ops_and_strings() {
+    let src = r#"
+fn add_scaled(a: float, b: float) -> float = a + 2.0 * b
+
+fn compute() -> float {
+    let m1 = sin(0.5) + cos(0.5) + tan(0.5)
+    let m2 = asin(0.5) + acos(0.5) + atan(1.0)
+    let m3 = sinh(0.4) + cosh(0.4) + tanh(0.4)
+    let m4 = exp(1.0) + ln(E) + log10(1000.0) + log2(16.0)
+    let m5 = sqrt(9.0) + abs(-4.5) + floor(2.9) + ceil(2.1) + round(2.6)
+
+    // Pipe operator & compound broadcast assignment
+    let piped = 3.0 |> add_scaled(4.0) // 11.0
+    var v = [1.0, 2.0, 3.0]
+    v .+= 1.0 // [2, 3, 4]
+    v .*= 2.0 // [4, 6, 8] -> sum = 18.0
+
+    // Matrix transpose, mat-mat mul, mat-vec mul, indexing
+    let A = [1.0, 2.0; 3.0, 4.0]
+    let AT = A.T
+    let P = A * AT
+    let mv = P * [1.0, 0.0]
+    // A = [[1,2],[3,4]], AT = [[1,3],[2,4]], P = [[5,11],[11,25]], mv = [5, 11]
+
+    // String concat, len, escaped dollar interpolation
+    let s = "hi" + "!"
+    let escaped = "price=\${x} len=${s.len()}"
+    assert escaped == "price=\${x} len=3"
+
+    m1 + m2 + m3 + m4 + m5 + piped + sum(v) + mv[0] + mv[-1] + P[1, 1]
+}
+
+fn main() {
+    print("${compute():.6f}")
+}
+"#;
+    let expected = (0.5_f64.sin() + 0.5_f64.cos() + 0.5_f64.tan())
+        + (0.5_f64.asin() + 0.5_f64.acos() + 1.0_f64.atan())
+        + (0.4_f64.sinh() + 0.4_f64.cosh() + 0.4_f64.tanh())
+        + (1.0_f64.exp() + 1.0 + 3.0 + 4.0)
+        + (3.0 + 4.5 + 2.0 + 3.0 + 3.0)
+        + 11.0
+        + 18.0
+        + 5.0
+        + 11.0
+        + 25.0;
+
+    let jit = compile_to_jit("math_pipe_mat.sci", src).expect("should compile");
+    let got = jit.call_f64("compute").unwrap();
+    assert!((got - expected).abs() < 1e-10, "got {got}, expected {expected}");
+
+    let out = compile_and_run_aot("math_pipe_mat", src, None, &[]);
+    let aot_val: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+    assert!((aot_val - expected).abs() < 1e-5);
+}
+
+#[test]
+fn jit_and_aot_forward_mode_autodiff_all_rules() {
+    let src = r#"
+fn f_tan(x: float) -> float = tan(x)
+fn f_quot(x: float) -> float = (x^2 + 1.0) / (x + 2.0)
+fn f_exp_pow(x: float) -> float = 2.0^x + x^x
+fn f_neg_pow(x: float) -> float = x^3
+fn f_abs(x: float) -> float = abs(x)
+fn f_log_sqrt(x: float) -> float = ln(x) + log10(x) + log2(x) + sqrt(x)
+fn f_hyp_inv(x: float) -> float = sinh(x) + cosh(x) + tanh(x) + atan(x) + asin(x) + acos(x)
+
+fn d_tan(x: float) -> float = ad.deriv(f_tan, x)
+fn d_quot(x: float) -> float = ad.deriv(f_quot, x)
+fn d_exp_pow(x: float) -> float = ad.deriv(f_exp_pow, x)
+fn d_neg_pow(x: float) -> float = ad.deriv(f_neg_pow, x)
+fn d_abs(x: float) -> float = ad.deriv(f_abs, x)
+fn d_log_sqrt(x: float) -> float = ad.deriv(f_log_sqrt, x)
+fn d_hyp_inv(x: float) -> float = ad.deriv(f_hyp_inv, x)
+
+fn main() {
+    let r = d_exp_pow(2.0)
+    print("${r:.6f}")
+}
+"#;
+    let jit = compile_to_jit("ad_all.sci", src).expect("should compile");
+
+    let x = 0.6_f64;
+    // d/dx tan(x) = 1 / cos(x)^2
+    assert!((jit.call_f64_1("d_tan", x).unwrap() - 1.0 / (x.cos() * x.cos())).abs() < 1e-11);
+    // d/dx (x^2+1)/(x+2) = (2x(x+2) - (x^2+1)) / (x+2)^2
+    let exact_quot = (2.0 * x * (x + 2.0) - (x * x + 1.0)) / (x + 2.0).powi(2);
+    assert!((jit.call_f64_1("d_quot", x).unwrap() - exact_quot).abs() < 1e-11);
+    // d/dx (2^x + x^x) at x=2.0 = 4*ln(2) + 4*(1 + ln(2))
+    let exact_exp_pow = 4.0 * 2.0_f64.ln() + 4.0 * (1.0 + 2.0_f64.ln());
+    assert!((jit.call_f64_1("d_exp_pow", 2.0).unwrap() - exact_exp_pow).abs() < 1e-11);
+    // d/dx x^3 at x=-1.5 = 3*(-1.5)^2 = 6.75 (must NOT become NaN!)
+    assert!((jit.call_f64_1("d_neg_pow", -1.5).unwrap() - 6.75).abs() < 1e-11);
+    // d/dx abs(x)
+    assert_eq!(jit.call_f64_1("d_abs", 3.0).unwrap(), 1.0);
+    assert_eq!(jit.call_f64_1("d_abs", -3.0).unwrap(), -1.0);
+    // d/dx (ln(x) + log10(x) + log2(x) + sqrt(x)) at x=4.0
+    let exact_ls = 0.25 + 1.0 / (4.0 * 10.0_f64.ln()) + 1.0 / (4.0 * 2.0_f64.ln()) + 0.25;
+    assert!((jit.call_f64_1("d_log_sqrt", 4.0).unwrap() - exact_ls).abs() < 1e-11);
+    // d/dx (sinh + cosh + tanh + atan + asin + acos) at x=0.5 (asin' + acos' cancels!)
+    let exact_hi = 0.5_f64.cosh()
+        + 0.5_f64.sinh()
+        + (1.0 - 0.5_f64.tanh().powi(2))
+        + 1.0 / (1.0 + 0.25);
+    assert!((jit.call_f64_1("d_hyp_inv", 0.5).unwrap() - exact_hi).abs() < 1e-11);
+
+    let out = compile_and_run_aot("ad_all", src, None, &[]);
+    let aot_val: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+    assert!((aot_val - exact_exp_pow).abs() < 1e-5);
+}
+
+#[test]
+fn jit_and_aot_std_consts_and_std_rng() {
+    let src = r#"
+use std.consts
+use std.rng
+use std.stats
+
+fn main() {
+    let weight: float[N] = 10.0 [kg] * consts.G_0
+    let r1 = rng.new(42)
+    let r2 = rng.new(42)
+    let s1 = r1.normal_vec(100, mean: 5.0, std: 1.0)
+    let s2 = r2.normal_vec(100, mean: 5.0, std: 1.0)
+    assert abs(s1[0] - s2[0]) < 1e-12
+    assert abs(s1[-1] - s2[-1]) < 1e-12
+    let m = stats.mean(s1)
+    print("${weight in [N]:.2f},${s1.len()},${m:.1f}")
+}
+"#;
+    run_source("consts_rng.sci", src).expect("JIT consts+rng should run");
+    let out = compile_and_run_aot("consts_rng", src, None, &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.trim().starts_with("98.07,100,"), "got: {stdout}");
+}
+
+#[test]
+fn jit_at_test_runner_reports_pass_and_fail() {
+    let src = r#"
+@test
+fn passes() {
+    assert 2 + 2 == 4, "math works"
+}
+
+@test
+fn fails() {
+    assert 2 + 2 == 5, "deliberate failure"
+}
+"#;
+    let jit = compile_to_jit("pass_fail.sci", src).expect("should compile");
+    let res = jit.run_tests();
+    assert_eq!(res.len(), 2);
+    assert_eq!(res[0].0, "passes");
+    assert!(res[0].1.is_ok());
+    assert_eq!(res[1].0, "fails");
+    let err = res[1].1.as_ref().expect_err("failing @test must return Err");
+    assert!(err.contains("deliberate failure"), "got error: {err}");
+}

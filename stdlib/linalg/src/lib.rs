@@ -120,7 +120,7 @@ pub fn solve_lu(n: usize, a_col_major: &[f64], b: &[f64]) -> Result<Vec<f64>, St
 use sciscript_rt::{SciMat, SciVec};
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sci_vec_dot(a: *mut SciVec, b: *mut SciVec) -> f64 {
+pub extern "C-unwind" fn sci_vec_dot(a: *mut SciVec, b: *mut SciVec) -> f64 {
     let (sa, sb) = unsafe { ((*a).as_slice(), (*b).as_slice()) };
     dot(sa, sb)
 }
@@ -138,14 +138,14 @@ pub extern "C" fn sci_mat_transpose(m: *mut SciMat) -> *mut SciMat {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sci_mat_mul_vec(m: *mut SciMat, v: *mut SciVec) -> *mut SciVec {
+pub extern "C-unwind" fn sci_mat_mul_vec(m: *mut SciMat, v: *mut SciVec) -> *mut SciVec {
     let mat = unsafe { &*m };
     let vec = unsafe { (*v).as_slice() };
     SciVec::from_vec(mat_mul_vec(mat.rows, mat.cols, mat.as_slice(), vec))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sci_mat_mul_mat(a: *mut SciMat, b: *mut SciMat) -> *mut SciMat {
+pub extern "C-unwind" fn sci_mat_mul_mat(a: *mut SciMat, b: *mut SciMat) -> *mut SciMat {
     let (ma, mb) = unsafe { (&*a, &*b) };
     let out = mat_mul_mat(
         ma.rows,
@@ -159,7 +159,7 @@ pub extern "C" fn sci_mat_mul_mat(a: *mut SciMat, b: *mut SciMat) -> *mut SciMat
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sci_mat_solve(a: *mut SciMat, b: *mut SciVec) -> *mut SciVec {
+pub extern "C-unwind" fn sci_mat_solve(a: *mut SciMat, b: *mut SciVec) -> *mut SciVec {
     let (ma, vb) = unsafe { (&*a, (*b).as_slice()) };
     assert_eq!(ma.rows, ma.cols, "linear solve requires square matrix");
     let x = solve_lu(ma.rows, ma.as_slice(), vb).expect("linear solve failed");
@@ -175,30 +175,4 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_mat_mul_mat", sci_mat_mul_mat as *const u8),
         ("sci_mat_solve", sci_mat_solve as *const u8),
     ]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lu_linear_solve_exact() {
-        // Column-major K = [200, -100, 0; -100, 200, -100; 0, -100, 100]
-        let k = vec![
-            200.0, -100.0, 0.0,
-            -100.0, 200.0, -100.0,
-            0.0, -100.0, 100.0,
-        ];
-        let f = vec![0.0, 50.0, 100.0];
-        let u = solve_lu(3, &k, &f).unwrap();
-        assert!((u[0] - 1.5).abs() < 1e-12);
-        assert!((u[1] - 3.0).abs() < 1e-12);
-        assert!((u[2] - 4.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn singular_matrix_returns_err() {
-        let a = vec![1.0, 2.0, 2.0, 4.0];
-        assert!(solve_lu(2, &a, &[1.0, 2.0]).is_err());
-    }
 }
