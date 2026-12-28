@@ -26,51 +26,42 @@
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/images/tiles/units-dark.svg" />
       <source media="(prefers-color-scheme: light)" srcset="assets/images/tiles/units-light.svg" />
-      <img alt="First-Class Physical Units" src="assets/images/tiles/units-light.svg" width="48.5%" />
+      <img alt="First-Class Physical Units" src="assets/images/tiles/units-light.svg" width="415" />
     </picture>
   </a>
-  &nbsp;
   <a href="https://sciscript.org/tensors.html">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/images/tiles/linalg-dark.svg" />
       <source media="(prefers-color-scheme: light)" srcset="assets/images/tiles/linalg-light.svg" />
-      <img alt="Linear Algebra &amp; Broadcasting" src="assets/images/tiles/linalg-light.svg" width="48.5%" />
+      <img alt="Linear Algebra &amp; Broadcasting" src="assets/images/tiles/linalg-light.svg" width="415" />
     </picture>
   </a>
-</p>
-
-<p align="center">
   <a href="https://sciscript.org/autodiff.html">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/images/tiles/autodiff-dark.svg" />
       <source media="(prefers-color-scheme: light)" srcset="assets/images/tiles/autodiff-light.svg" />
-      <img alt="Autodiff &amp; Adaptive ODEs" src="assets/images/tiles/autodiff-light.svg" width="48.5%" />
+      <img alt="Autodiff &amp; Adaptive ODEs" src="assets/images/tiles/autodiff-light.svg" width="415" />
     </picture>
   </a>
-  &nbsp;
   <a href="https://sciscript.org/types.html">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/images/tiles/memory-dark.svg" />
       <source media="(prefers-color-scheme: light)" srcset="assets/images/tiles/memory-light.svg" />
-      <img alt="Safe Mutability &amp; Memory" src="assets/images/tiles/memory-light.svg" width="48.5%" />
+      <img alt="Safe Mutability &amp; Memory" src="assets/images/tiles/memory-light.svg" width="415" />
     </picture>
   </a>
-</p>
-
-<p align="center">
   <a href="https://sciscript.org/packages-ffi.html">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/images/tiles/ffi-dark.svg" />
       <source media="(prefers-color-scheme: light)" srcset="assets/images/tiles/ffi-light.svg" />
-      <img alt="Pure &amp; Native Rust Packages" src="assets/images/tiles/ffi-light.svg" width="48.5%" />
+      <img alt="Pure &amp; Native Rust Packages" src="assets/images/tiles/ffi-light.svg" width="415" />
     </picture>
   </a>
-  &nbsp;
   <a href="https://sciscript.org/tooling.html">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/images/tiles/tooling-dark.svg" />
       <source media="(prefers-color-scheme: light)" srcset="assets/images/tiles/tooling-light.svg" />
-      <img alt="Fast JIT, Native AOT &amp; IDE" src="assets/images/tiles/tooling-light.svg" width="48.5%" />
+      <img alt="Fast JIT, Native AOT &amp; IDE" src="assets/images/tiles/tooling-light.svg" width="415" />
     </picture>
   </a>
 </p>
