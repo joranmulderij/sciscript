@@ -168,25 +168,45 @@ fn normalize&lt;T: Float, dim D, const N: int&gt;(v: Vec&lt;T[D], N&gt;) -> Vec&
           </table>
         </div>
 
-        <h2>Memory Model: Value Semantics with Copy-on-Write</h2>
+        <h2>Memory Model: Reference Semantics with Reference Counting</h2>
         <p>
           Scientific code should not require wrestling with manual lifetime annotations (<code>'a</code>) or raw pointers,
-          nor should it suffer garbage-collection stalls during real-time or HPC simulations.
+          nor should it suffer garbage-collection stalls during real-time or HPC simulations. SciScript therefore uses
+          <strong>reference semantics</strong> for all heap-backed data and reclaims memory deterministically with
+          <strong>reference counting</strong>: no tracing garbage collector and no hidden copies.
         </p>
         <ul>
-          <li><strong>Logical Value Semantics:</strong> Every value — including large matrices, tensors, strings, and byte buffers — behaves as an independent value. Passing a matrix <code>A</code> to a function never secretly mutates the caller's <code>A</code> unless explicitly passed as <code>mut A</code>.</li>
-          <li><strong>Copy-on-Write (CoW) &amp; Uniqueness Optimization:</strong> Heap-backed buffers carry an atomic or thread-local reference count. When a buffer has reference count <code>1</code> (uniquely owned), in-place operations like <code>grid[i, j] = next_val</code> mutate directly in place with zero allocation.</li>
-          <li><strong>Static Reuse Analysis:</strong> The compiler's MIR pass (Perceus-style drop/reuse + escape analysis) eliminates redundant reference-count traffic inside tight numerical loops and promotes small fixed-size vectors/matrices (e.g., <code>Vec&lt;float, 3&gt;</code>, <code>Mat&lt;float, 4, 4&gt;</code>) directly onto the stack and into SIMD registers.</li>
+          <li><strong>Scalars are values:</strong> <code>int</code>, <code>float</code>, <code>bool</code>, <code>complex</code>, and unit quantities are copied on assignment and when passed to functions.</li>
+          <li><strong>Everything else is a reference:</strong> vectors, matrices, tensors, strings, tuples, <code>struct</code> instances, and <code>extern type</code> handles. Assigning (<code>var b = a</code>) or passing (<code>f(a)</code>) shares the same underlying object; nothing is copied. Mutations through any alias are visible through all of them.</li>
+          <li><strong>Copies are explicit:</strong> call <code>.copy()</code> to get an independent object, e.g. <code>var b = a.copy()</code>.</li>
+          <li><strong>Mutation permission, not ownership:</strong> function parameters are read-only by default. Mark a parameter <code>mut</code> to allow the function to modify the caller's object in place; the call site must pass a mutable binding (<code>var</code> or another <code>mut</code> parameter). <code>let</code> and non-<code>mut</code> parameters are read-only <em>views</em>: they forbid writes through that name, but do not freeze the object if it is also reachable through a mutable alias.</li>
+          <li><strong>Rebinding is local:</strong> assigning a new object to a parameter or variable (<code>u = zeros(n)</code>) only rebinds that name; it never affects the caller's binding.</li>
+          <li><strong>Deterministic reclamation:</strong> every heap object carries a reference count. The compiler inserts retain/release operations, and an object (including <code>extern type</code> handles, via their registered destructor) is freed as soon as its last reference goes away. Strings are immutable, so sharing them is always safe.</li>
+          <li><strong>Static RC elision:</strong> the MIR pass removes redundant retain/release pairs (borrowed parameters, last-use moves) so tight numerical loops carry no reference-count traffic.</li>
         </ul>
         <pre><code class="language-sci">fn step_in_place(mut u: Mat&lt;float, ?, ?&gt;, alpha: float, dt: float) {
-    // Explicitly mutates caller's matrix in-place without cloning
+    // `mut` permits in-place mutation of the caller's matrix (no copy is ever made)
     let (ny, nx) = u.shape()
     for i in 1..(ny - 1) {
         for j in 1..(nx - 1) {
             u[i, j] += alpha * dt * (u[i+1, j] + u[i-1, j] + u[i, j+1] + u[i, j-1] - 4.0 * u[i, j])
         }
     }
+}
+
+fn main() {
+    var grid = zeros(64, 64)
+    var alias = grid           // same matrix, not a copy
+    var snapshot = grid.copy() // independent copy
+
+    step_in_place(grid, 0.1, 0.01)
+    assert alias[1, 1] == grid[1, 1]   // alias observes the update
+    // snapshot is unchanged
 }</code></pre>
+        <p>
+          <strong>Reference cycles</strong> (e.g. two structs pointing at each other) are not reclaimed automatically;
+          break them explicitly or avoid them in long-running simulations.
+        </p>
       </main>
     </div>
   </div>

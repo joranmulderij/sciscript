@@ -1,6 +1,6 @@
 // Damped Harmonic Oscillator — Adaptive RK45 ODE Integration + SVG Plot
-// use std.ode
-// use std.plot.figure
+use std.ode
+use std.plot
 
 /// Right-hand side for a damped harmonic oscillator with state `y = [x, v]`
 /// (`y[0]` = displacement in m, `y[1]` = velocity in m/s).

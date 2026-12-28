@@ -22,7 +22,9 @@ pub mod format;
 use format::{compute_folding_ranges, format_document};
 use indexmap::IndexMap;
 use sciscript_diag::Severity;
-use sciscript_driver::{check_source, CheckResult};
+use sciscript_driver::{
+    check_source_with_packages_and_resolver, stdlib_packages, CheckResult,
+};
 use sciscript_span::{SourceFile, Span};
 use sciscript_ty::{SymbolDef, SymbolId, SymbolKind, Ty};
 use serde_json::{json, Value};
@@ -75,6 +77,7 @@ pub fn run_server_io<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io
 #[derive(Default)]
 pub struct LspServer {
     docs: IndexMap<String, (String, CheckResult)>,
+    open_uris: BTreeSet<String>,
     root_path: Option<PathBuf>,
 }
 
@@ -133,28 +136,39 @@ impl LspServer {
                 let td = &msg["params"]["textDocument"];
                 let uri = td["uri"].as_str()?.to_string();
                 let text = td["text"].as_str()?.to_string();
-                Some(vec![self.update_doc(uri, text)])
+                self.open_uris.insert(uri.clone());
+                let mut out = vec![self.update_doc(uri.clone(), text)];
+                out.extend(self.refresh_open_dependents(&uri));
+                Some(out)
             }
             "textDocument/didChange" => {
                 let uri = msg["params"]["textDocument"]["uri"].as_str()?.to_string();
                 let text = msg["params"]["contentChanges"][0]["text"]
                     .as_str()?
                     .to_string();
-                Some(vec![self.update_doc(uri, text)])
+                self.open_uris.insert(uri.clone());
+                let mut out = vec![self.update_doc(uri.clone(), text)];
+                out.extend(self.refresh_open_dependents(&uri));
+                Some(out)
             }
             "textDocument/didSave" => {
                 let uri = msg["params"]["textDocument"]["uri"].as_str()?.to_string();
                 if let Some(text) = msg["params"].get("text").and_then(|t| t.as_str()) {
-                    Some(vec![self.update_doc(uri, text.to_string())])
+                    let mut out = vec![self.update_doc(uri.clone(), text.to_string())];
+                    out.extend(self.refresh_open_dependents(&uri));
+                    Some(out)
                 } else if let Some((existing, _)) = self.docs.get(&uri) {
                     let t = existing.clone();
-                    Some(vec![self.update_doc(uri, t)])
+                    let mut out = vec![self.update_doc(uri.clone(), t)];
+                    out.extend(self.refresh_open_dependents(&uri));
+                    Some(out)
                 } else {
                     None
                 }
             }
             "textDocument/didClose" => {
                 let uri = msg["params"]["textDocument"]["uri"].as_str()?.to_string();
+                self.open_uris.remove(&uri);
                 // Keep workspace file indexed on disk if it exists, just clear live editor diagnostics
                 Some(vec![json!({
                     "jsonrpc": "2.0",
@@ -258,6 +272,56 @@ impl LspServer {
 
     // ---------- Workspace Indexing ----------
 
+    fn check_doc(&self, uri: &str, text: &str) -> CheckResult {
+        let roots: Vec<PathBuf> = self.root_path.iter().cloned().collect();
+        check_source_with_packages_and_resolver(uri, text, stdlib_packages(), &roots, |path| {
+            let direct_uri = path_to_uri(path);
+            if let Some((buf, _)) = self.docs.get(&direct_uri) {
+                return Some(buf.clone());
+            }
+            if let Ok(canon) = path.canonicalize() {
+                let canon_uri = path_to_uri(&canon);
+                if let Some((buf, _)) = self.docs.get(&canon_uri) {
+                    return Some(buf.clone());
+                }
+                for (doc_uri, (buf, _)) in &self.docs {
+                    if let Some(doc_path) = uri_to_path(doc_uri) {
+                        if doc_path.canonicalize().ok().as_ref() == Some(&canon) {
+                            return Some(buf.clone());
+                        }
+                    }
+                }
+            }
+            None
+        })
+    }
+
+    fn refresh_open_dependents(&mut self, changed_uri: &str) -> Vec<Value> {
+        let Some(stem) = uri_to_path(changed_uri)
+            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        else {
+            return Vec::new();
+        };
+        let to_refresh: Vec<(String, String)> = self
+            .open_uris
+            .iter()
+            .filter(|u| u.as_str() != changed_uri)
+            .filter_map(|u| {
+                let (text, _) = self.docs.get(u)?;
+                if text.contains("use ") && text.contains(&stem) {
+                    Some((u.clone(), text.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut notifications = Vec::with_capacity(to_refresh.len());
+        for (u, t) in to_refresh {
+            notifications.push(self.update_doc(u, t));
+        }
+        notifications
+    }
+
     pub fn index_workspace(&mut self, root: &Path) {
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
@@ -274,7 +338,7 @@ impl LspServer {
                 } else if p.extension().and_then(|e| e.to_str()) == Some("sci") {
                     if let Ok(text) = std::fs::read_to_string(&p) {
                         let uri = path_to_uri(&p);
-                        let res = check_source(&uri, &text);
+                        let res = self.check_doc(&uri, &text);
                         self.docs.insert(uri, (text, res));
                     }
                 }
@@ -283,7 +347,7 @@ impl LspServer {
     }
 
     pub fn update_doc(&mut self, uri: String, text: String) -> Value {
-        let res = check_source(&uri, &text);
+        let res = self.check_doc(&uri, &text);
         let file = res.sources.get(res.file);
         let diags: Vec<Value> = res
             .diags
@@ -1443,11 +1507,15 @@ fn resolve_receiver_type(
                 .map(|s| s.ty.clone())
         });
 
-    if cur_ty.is_none() && segments.len() == 1 {
+    if cur_ty.is_none() {
         if root_name == "std"
             || sciscript_ty::builtins::is_known_module(root_name, &res.checked)
         {
-            return Some(Ty::Handle(format!("mod:{root_name}")));
+            cur_ty = Some(Ty::Handle(format!("mod:{root_name}")));
+        } else if res.checked.extern_types.contains_key(root_name)
+            || res.checked.structs.contains_key(root_name)
+        {
+            cur_ty = Some(Ty::Handle(format!("type:{root_name}")));
         }
     }
 
@@ -1458,7 +1526,17 @@ fn resolve_receiver_type(
                 .structs
                 .get(&sname)
                 .and_then(|info| info.fields.get(seg).cloned()),
-            Some(Ty::Handle(h)) => res
+            Some(Ty::Handle(h)) if h.starts_with("mod:") => {
+                let mname = h.strip_prefix("mod:").unwrap_or("");
+                res.checked.resolve_module(mname).and_then(|m| {
+                    if m.exported_types.iter().any(|t| t == seg) {
+                        Some(Ty::Handle(format!("type:{seg}")))
+                    } else {
+                        m.consts.get(seg).map(|c| c.ty.clone())
+                    }
+                })
+            }
+            Some(Ty::Handle(h)) if !h.starts_with("type:") => res
                 .checked
                 .lookup_extern_field(&h, seg)
                 .map(|f| f.ty.clone()),
@@ -1478,6 +1556,7 @@ fn member_to_completion(m: &sciscript_ty::builtins::MemberInfo) -> Value {
         sciscript_ty::builtins::MemberKind::Field => 5,
         sciscript_ty::builtins::MemberKind::Constant => 21,
         sciscript_ty::builtins::MemberKind::Module => 9,
+        sciscript_ty::builtins::MemberKind::Type => 22,
     };
     let mut item = json!({
         "label": m.name,

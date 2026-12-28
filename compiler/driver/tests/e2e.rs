@@ -110,7 +110,7 @@ fn osc_rhs(t: float[s], y: Vec<float, 2>) -> Vec<float, 2> {{
 
 fn run_osc() -> float {{
     let y0 = [0.25, 0.0]
-    let sol: OdeSolution = ode.solve(osc_rhs, y0: y0, t_span: (0.0 [s], 4.0 [s]))?
+    let sol: ode.OdeSolution = ode.solve(osc_rhs, y0: y0, t_span: (0.0 [s], 4.0 [s]))?
 
     let xs = sol.y[0]
     let fig = plot.figure(title: "Damped Harmonic Oscillator")
@@ -1075,7 +1075,7 @@ fn main() {
 use mysampler
 
 fn main() {
-    let s: Sampler = mysampler.create()
+    let s: mysampler.Sampler = mysampler.create()
     let samples = s.sample(8, mean: 12.0, std: 0.0)
     let m = mysampler.scaled_mean(samples, factor: mysampler.DEFAULT_SCALE)
     let d_m = mysampler.scaled_mean([2.0, 4.0, 6.0] [m], factor: 3.0)

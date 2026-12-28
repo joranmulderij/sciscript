@@ -375,11 +375,17 @@ fn lsp_fig_dot_and_stdlib_completions() {
     srv.update_doc("file:///mods.sci".into(), src_mods.into());
     let std_labels = labels(&srv, "file:///mods.sci", 0, 8);
     assert!(std_labels.contains(&"plot".to_string()) && std_labels.contains(&"ode".to_string()));
-    assert_eq!(labels(&srv, "file:///mods.sci", 2, 9), vec!["figure"]);
+    assert_eq!(
+        labels(&srv, "file:///mods.sci", 2, 9),
+        vec!["figure", "Figure", "Axes"]
+    );
     let stats_labels = labels(&srv, "file:///mods.sci", 3, 10);
     assert!(stats_labels.contains(&"mean".to_string()) && stats_labels.contains(&"std".to_string()));
     assert_eq!(labels(&srv, "file:///mods.sci", 4, 11), vec!["fft_mag"]);
-    assert_eq!(labels(&srv, "file:///mods.sci", 5, 8), vec!["solve"]);
+    assert_eq!(
+        labels(&srv, "file:///mods.sci", 5, 8),
+        vec!["solve", "OdeSolution"]
+    );
 }
 
 #[test]
@@ -688,4 +694,106 @@ fn lsp_unit_completions_all_symbol_kinds_and_full_rpc_dispatch() {
         .handle_message(json!({"jsonrpc":"2.0","id":25,"method":"callHierarchy/incomingCalls","params":{"item":helper_item}}))
         .unwrap();
     assert_eq!(in_resp[0]["result"][0]["from"]["name"], "main");
+}
+
+#[test]
+fn lsp_auto_resolves_local_packages_without_pkg_flag_and_refreshes_on_live_edits() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    let thermo_test = root.join("examples/packages/thermo/thermo_test.sci");
+    let kalman_demo = root.join("examples/packages/kalman/demo.sci");
+
+    let mut srv = LspServer::default();
+    srv.handle_message(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "rootUri": path_to_uri(root) }
+    }));
+
+    // 1. Opening thermo_test.sci and kalman/demo.sci produces zero diagnostics
+    for path in [&thermo_test, &kalman_demo] {
+        let uri = path_to_uri(path);
+        let text = std::fs::read_to_string(path).unwrap();
+        let notif = srv.update_doc(uri.clone(), text);
+        let diags = notif["params"]["diagnostics"].as_array().unwrap();
+        assert!(
+            diags.is_empty(),
+            "expected zero diagnostics for `{}`, got: {diags:?}",
+            path.display()
+        );
+    }
+
+    // 2. Hover on imported custom package function (`thermo.ideal_gas_density`) works
+    let thermo_uri = path_to_uri(&thermo_test);
+    let hover = srv.hover(&thermo_uri, 10, 22);
+    let hover_txt = hover["contents"]["value"].as_str().unwrap_or("");
+    assert!(
+        hover_txt.contains("ideal_gas_density"),
+        "expected hover doc for `thermo.ideal_gas_density`, got: {hover:?}"
+    );
+
+    // 3. Live in-memory edits to an open package refresh diagnostics in an open importer
+    let tmp = std::env::temp_dir().join(format!("sciscript_lsp_live_pkg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let pkg_path = tmp.join("mylib.sci");
+    let app_path = tmp.join("app.sci");
+    std::fs::write(&pkg_path, "pub fn foo(x: float) -> float = x\n").unwrap();
+    std::fs::write(&app_path, "use mylib\nfn main() { let y = mylib.bar(1.0) }\n").unwrap();
+
+    let pkg_uri = path_to_uri(&pkg_path);
+    let app_uri = path_to_uri(&app_path);
+
+    let mut live_srv = LspServer::default();
+    // Open app.sci -> should report error because `mylib.bar` does not exist yet
+    let open_app = live_srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": app_uri,
+                    "text": "use mylib\nfn main() { let y = mylib.bar(1.0) }\n"
+                }
+            }
+        }))
+        .unwrap();
+    assert!(
+        !open_app[0]["params"]["diagnostics"].as_array().unwrap().is_empty(),
+        "expected error before mylib.bar exists"
+    );
+
+    // Open and edit mylib.sci in memory (without saving to disk!) to add `pub fn bar`
+    let _ = live_srv.handle_message(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": pkg_uri,
+                "text": "pub fn foo(x: float) -> float = x\n"
+            }
+        }
+    }));
+    let change_notifs = live_srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": pkg_uri },
+                "contentChanges": [{ "text": "pub fn bar(x: float) -> float = x * 2.0\n" }]
+            }
+        }))
+        .unwrap();
+    let app_refresh = change_notifs
+        .iter()
+        .find(|n| n["params"]["uri"] == app_uri)
+        .expect("editing mylib.sci should refresh open dependent app.sci");
+    assert!(
+        app_refresh["params"]["diagnostics"].as_array().unwrap().is_empty(),
+        "expected zero diagnostics in app.sci after live package edit, got: {app_refresh:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

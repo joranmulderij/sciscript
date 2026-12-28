@@ -304,6 +304,8 @@ pub struct CallableInfo {
     pub ret: Ty,
     pub doc: Option<String>,
     pub extern_symbol: Option<String>,
+    /// True for associated/static `impl` methods that do not take `self` (e.g. `Counter.new`).
+    pub is_static: bool,
 }
 
 impl CallableInfo {
@@ -580,8 +582,9 @@ impl TypeChecker {
         self.push_generics(&f.generics);
         let mut params = Vec::new();
         let mut required_params = 0;
+        let has_self = skip_self && f.params.first().is_some_and(|p| p.name == "self");
         for (idx, p) in f.params.iter().enumerate() {
-            if skip_self && idx == 0 && p.name == "self" {
+            if has_self && idx == 0 {
                 continue;
             }
             let ty = self.resolve_type(&p.ty);
@@ -609,6 +612,7 @@ impl TypeChecker {
             ret,
             doc: doc.or_else(|| f.doc.clone()),
             extern_symbol: None,
+            is_static: skip_self && !has_self,
         }
     }
 
@@ -646,6 +650,7 @@ impl TypeChecker {
             ret,
             doc,
             extern_symbol: Some(ef.symbol.clone()),
+            is_static: false,
         }
     }
 
@@ -699,13 +704,13 @@ impl TypeChecker {
     /// Load parsed SciScript packages (e.g., `std.*` and any user packages) without
     /// hardcoding any package names, types, or functions in the type checker.
     fn load_packages(&mut self, packages: &[PackageSource]) {
-        // Pass A: register all package types so cross-package signatures resolve cleanly.
+        // Pass A: register all package types and modules (all packages, including `std.*`,
+        // require explicit `use` imports to enter lexical scope).
         for pkg in packages {
-            let is_std_prelude = pkg.path.first().map(String::as_str) == Some("std");
             let mut exported_types = Vec::new();
             for item in &pkg.program.items {
                 if let ItemKind::ExternType(et) = &item.kind {
-                    self.register_extern_type(et, item.doc.clone(), is_std_prelude);
+                    self.register_extern_type(et, item.doc.clone(), false);
                     if item.is_pub {
                         exported_types.push(et.name.clone());
                     }
@@ -720,10 +725,6 @@ impl TypeChecker {
                 exported_types,
             };
             self.modules.insert(pkg.name.clone(), mod_info);
-            if is_std_prelude {
-                self.visible_modules
-                    .insert(pkg.name.clone(), pkg.name.clone());
-            }
         }
 
         // Pass B: register package functions, constants, and `impl` methods.
@@ -742,7 +743,9 @@ impl TypeChecker {
 
             for item in &pkg.program.items {
                 match &item.kind {
-                    ItemKind::Fn(f) if item.is_pub => {
+                    ItemKind::Fn(f)
+                        if item.is_pub && !item.attrs.iter().any(|a| a.name == "test") =>
+                    {
                         let callable = self.build_callable_from_fn(f, false, item.doc.clone());
                         mod_fns.insert(f.name.clone(), callable);
                     }
@@ -915,28 +918,73 @@ impl TypeChecker {
                         }
                     }
                     if let Some((canonical, single_member)) = matched_mod {
-                        let local_name = u.alias.clone().unwrap_or_else(|| canonical.clone());
-                        self.visible_modules
-                            .insert(local_name.clone(), canonical.clone());
-                        if local_name != canonical {
-                            self.module_aliases
-                                .insert(local_name.clone(), canonical.clone());
-                        }
                         if let Some(minfo) = self.modules.get(&canonical).cloned() {
-                            for tname in &minfo.exported_types {
-                                self.visible_extern_types
-                                    .insert(tname.clone(), tname.clone());
-                            }
-                            let mut direct_items = u.imports.clone().unwrap_or_default();
-                            if let Some(m) = single_member {
-                                direct_items.push(m);
-                            }
-                            for item_name in direct_items {
+                            if let Some(list) = &u.imports {
+                                // Selective braced import: `use pkg.{a, b}` (or `use pkg.{self, a}`)
+                                // Only binds the listed items — does NOT bind the module name unless `self` is listed.
+                                for item_name in list {
+                                    if item_name == "self" {
+                                        let local_name =
+                                            u.alias.clone().unwrap_or_else(|| canonical.clone());
+                                        self.visible_modules
+                                            .insert(local_name.clone(), canonical.clone());
+                                        if local_name != canonical {
+                                            self.module_aliases
+                                                .insert(local_name, canonical.clone());
+                                        }
+                                    } else if let Some(cinfo) = minfo.consts.get(item_name) {
+                                        self.consts
+                                            .insert(item_name.clone(), (cinfo.ty.clone(), None));
+                                    } else if let Some(finfo) = minfo.functions.get(item_name) {
+                                        self.extern_fns.insert(item_name.clone(), finfo.clone());
+                                    } else if minfo.exported_types.contains(item_name) {
+                                        self.visible_extern_types
+                                            .insert(item_name.clone(), item_name.clone());
+                                    } else {
+                                        self.diags.push(
+                                            Diagnostic::error(format!(
+                                                "module `{}` has no exported item `{item_name}`",
+                                                minfo.path.join(".")
+                                            ))
+                                            .with_code("E0202")
+                                            .with_label(item.span, "unknown imported item"),
+                                        );
+                                    }
+                                }
+                            } else if let Some(item_name) = single_member {
+                                // Single-item import: `use pkg.item` or `use pkg.item as alias`
+                                // Only binds the imported item — does NOT bind the module name.
+                                let local_item =
+                                    u.alias.clone().unwrap_or_else(|| item_name.clone());
                                 if let Some(cinfo) = minfo.consts.get(&item_name) {
                                     self.consts
-                                        .insert(item_name.clone(), (cinfo.ty.clone(), None));
+                                        .insert(local_item, (cinfo.ty.clone(), None));
                                 } else if let Some(finfo) = minfo.functions.get(&item_name) {
-                                    self.extern_fns.insert(item_name.clone(), finfo.clone());
+                                    self.extern_fns.insert(local_item, finfo.clone());
+                                } else if minfo.exported_types.contains(&item_name) {
+                                    self.visible_extern_types
+                                        .insert(local_item, item_name);
+                                } else {
+                                    self.diags.push(
+                                        Diagnostic::error(format!(
+                                            "module `{}` has no exported item `{item_name}`",
+                                            minfo.path.join(".")
+                                        ))
+                                        .with_code("E0202")
+                                        .with_label(item.span, "unknown imported item"),
+                                    );
+                                }
+                            } else {
+                                // Whole-module import: `use pkg` or `use pkg as alias`
+                                // Types remain module-scoped (`pkg.MyType` / `alias.MyType`);
+                                // use `use pkg.MyType` or `use pkg.{MyType}` to bring them into bare scope.
+                                let local_name =
+                                    u.alias.clone().unwrap_or_else(|| canonical.clone());
+                                self.visible_modules
+                                    .insert(local_name.clone(), canonical.clone());
+                                if local_name != canonical {
+                                    self.module_aliases
+                                        .insert(local_name, canonical.clone());
                                 }
                             }
                         }
@@ -1345,6 +1393,24 @@ impl TypeChecker {
                     } else if let Some(&sym) = self.enums.get(other) {
                         self.record_ref(sym, ty.span);
                         Ty::Enum(other.to_string())
+                    } else if let Some((mod_name, type_name)) = other.split_once('.') {
+                        if let Some(canonical) = self.visible_modules.get(mod_name).cloned() {
+                            if self
+                                .modules
+                                .get(&canonical)
+                                .is_some_and(|m| m.exported_types.iter().any(|t| t == type_name))
+                            {
+                                self.builtin_refs
+                                    .push((ty.span, format!("{canonical}.{type_name}")));
+                                return Ty::Handle(type_name.to_string());
+                            }
+                        }
+                        self.diags.push(
+                            Diagnostic::error(format!("unknown type `{other}`"))
+                                .with_code("E0208")
+                                .with_label(ty.span, "type not found in scope"),
+                        );
+                        Ty::Error
                     } else if let Some(canonical) = self.visible_extern_types.get(other).cloned() {
                         Ty::Handle(canonical)
                     } else {
@@ -1717,6 +1783,12 @@ impl TypeChecker {
                 if let Some(canonical) = self.visible_modules.get(name).cloned() {
                     self.builtin_refs.push((expr.span, format!("mod:{canonical}")));
                     return Ty::Handle(format!("mod:{canonical}"));
+                }
+                if let Some(canonical) = self.visible_extern_types.get(name).cloned() {
+                    return Ty::Handle(format!("type:{canonical}"));
+                }
+                if self.structs.contains_key(name) {
+                    return Ty::Handle(format!("type:{name}"));
                 }
                 if matches!(name.as_str(), "std" | "ad" | "print" | "println") {
                     self.builtin_refs.push((expr.span, format!("mod:{name}")));
@@ -2092,6 +2164,11 @@ impl TypeChecker {
                                     params: finfo.params.iter().map(|p| p.ty.clone()).collect(),
                                     ret: Box::new(finfo.ret.clone()),
                                 };
+                            }
+                            if minfo.exported_types.iter().any(|t| t == name) {
+                                self.builtin_refs
+                                    .push((*name_span, format!("{mod_name}.{name}")));
+                                return Ty::Handle(format!("type:{name}"));
                             }
                             self.diags.push(
                                 Diagnostic::error(format!(
@@ -3239,6 +3316,37 @@ impl TypeChecker {
                     );
                     return Ty::Error;
                 }
+                // Static/associated `impl` method calls on a type (`Counter.new(...)`, `counter.Counter.new(...)`)
+                if let Some(tname) = h.strip_prefix("type:") {
+                    if let Some(callable) = self
+                        .methods
+                        .get(tname)
+                        .and_then(|ms| ms.get(name))
+                        .cloned()
+                    {
+                        if !callable.is_static {
+                            self.diags.push(
+                                Diagnostic::error(format!(
+                                    "method `{tname}.{name}` takes `self` and cannot be called statically on type `{tname}`"
+                                ))
+                                .with_code("E0207")
+                                .with_label(*name_span, "requires an instance receiver"),
+                            );
+                            return Ty::Error;
+                        }
+                        let qualified = format!("{tname}.{name}");
+                        self.builtin_refs.push((*name_span, qualified.clone()));
+                        return self.check_callable_call(&qualified, &callable, args, &arg_tys, span);
+                    }
+                    self.diags.push(
+                        Diagnostic::error(format!(
+                            "type `{tname}` has no static method `{name}`"
+                        ))
+                        .with_code("E0207")
+                        .with_label(*name_span, "unknown static method"),
+                    );
+                    return Ty::Error;
+                }
             }
             // If struct has a callable field, invoke it
             if let Ty::Struct(ref sname) = receiver {
@@ -3260,7 +3368,9 @@ impl TypeChecker {
             }
             // Check package-defined or user-defined `impl` methods on any named type
             let recv_type_name: Option<&str> = match &receiver {
-                Ty::Handle(h) if !h.starts_with("mod:") => Some(h.as_str()),
+                Ty::Handle(h) if !h.starts_with("mod:") && !h.starts_with("type:") => {
+                    Some(h.as_str())
+                }
                 Ty::Struct(s) | Ty::Enum(s) => Some(s.as_str()),
                 _ => None,
             };
@@ -3271,6 +3381,16 @@ impl TypeChecker {
                     .and_then(|ms| ms.get(name))
                     .cloned()
                 {
+                    if callable.is_static {
+                        self.diags.push(
+                            Diagnostic::error(format!(
+                                "static method `{tname}.{name}` must be called on type `{tname}`, not on an instance"
+                            ))
+                            .with_code("E0207")
+                            .with_label(*name_span, "static method"),
+                        );
+                        return Ty::Error;
+                    }
                     let qualified = format!("{tname}.{name}");
                     self.builtin_refs.push((*name_span, qualified.clone()));
                     return self.check_callable_call(&qualified, &callable, args, &arg_tys, span);

@@ -76,6 +76,7 @@ impl TypeMemberDef {
             }
             MemberKind::Field | MemberKind::Constant => self.ret.to_string(),
             MemberKind::Module => format!("module {}", self.ret),
+            MemberKind::Type => format!("type {}", self.ret),
         }
     }
 
@@ -99,6 +100,7 @@ impl TypeMemberDef {
                 format!("const {}.{}: {}", self.type_name, self.name, self.ret)
             }
             MemberKind::Module => format!("module {}", self.ret),
+            MemberKind::Type => format!("extern type {}.{}", self.type_name, self.name),
         }
     }
 }
@@ -119,6 +121,7 @@ pub enum MemberKind {
     Field,
     Constant,
     Module,
+    Type,
 }
 
 /// Compiler-intrinsic modules only (everything else comes from `.sci` package files).
@@ -596,6 +599,14 @@ pub fn format_hover(key: &str, checked: &CheckedProgram) -> String {
                     _ => format!("```sciscript\n{head}\n```"),
                 };
             }
+            if m.exported_types.iter().any(|t| t == member) {
+                let head = format!("extern type {}.{}", m.name, member);
+                let doc = checked.extern_types.get(member).and_then(|et| et.doc.as_deref());
+                return match doc {
+                    Some(d) if !d.is_empty() => format!("```sciscript\n{head}\n```\n\n{d}"),
+                    _ => format!("```sciscript\n{head}\n```"),
+                };
+            }
         }
         // 2. Package / user `impl` method (`Figure.save`, `Axes.show`, ...)
         if let Some(c) = checked.lookup_method(prefix, member) {
@@ -667,6 +678,15 @@ pub fn module_members(module_name: &str, checked: &CheckedProgram) -> Vec<Member
                 kind: MemberKind::Constant,
             });
         }
+        for tname in &m.exported_types {
+            let doc = checked.extern_types.get(tname).and_then(|et| et.doc.clone());
+            out.push(MemberInfo {
+                name: tname.clone(),
+                detail: format!("extern type {}.{}", m.name, tname),
+                doc,
+                kind: MemberKind::Type,
+            });
+        }
         return out;
     }
 
@@ -706,6 +726,9 @@ pub fn type_members(ty: &Ty, checked: &CheckedProgram) -> Vec<MemberInfo> {
             }
             if let Some(methods) = checked.methods.get(sname) {
                 for (mname, m) in methods {
+                    if m.is_static {
+                        continue;
+                    }
                     out.push(MemberInfo {
                         name: mname.clone(),
                         detail: m.format_detail(),
@@ -719,6 +742,23 @@ pub fn type_members(ty: &Ty, checked: &CheckedProgram) -> Vec<MemberInfo> {
         Ty::Handle(h) if h.starts_with("mod:") => {
             let mod_name = h.strip_prefix("mod:").unwrap_or("");
             module_members(mod_name, checked)
+        }
+        Ty::Handle(h) if h.starts_with("type:") => {
+            let tname = h.strip_prefix("type:").unwrap_or("");
+            let mut out = Vec::new();
+            if let Some(methods) = checked.methods.get(tname) {
+                for (mname, m) in methods {
+                    if m.is_static {
+                        out.push(MemberInfo {
+                            name: mname.clone(),
+                            detail: m.format_detail(),
+                            doc: m.doc.clone(),
+                            kind: MemberKind::Function,
+                        });
+                    }
+                }
+            }
+            out
         }
         Ty::Handle(h) => {
             let mut out = Vec::new();
@@ -734,6 +774,9 @@ pub fn type_members(ty: &Ty, checked: &CheckedProgram) -> Vec<MemberInfo> {
             }
             if let Some(methods) = checked.methods.get(h) {
                 for (mname, m) in methods {
+                    if m.is_static {
+                        continue;
+                    }
                     out.push(MemberInfo {
                         name: mname.clone(),
                         detail: m.format_detail(),

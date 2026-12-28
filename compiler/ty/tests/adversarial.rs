@@ -846,6 +846,173 @@ fn main() {
 }
 
 #[test]
+fn strict_imports_enforced_consistently_for_stdlib() {
+    // 1. Unimported stdlib module is rejected (no implicit std.* prelude)
+    assert_errors(
+        r#"
+fn main() {
+    let f = plot.figure()
+}
+"#,
+        "E0202",
+    );
+    assert_errors(
+        r#"
+fn main() {
+    let g = consts.G_0
+}
+"#,
+        "E0202",
+    );
+    // Unimported stdlib extern type is rejected
+    assert_errors(
+        r#"
+fn accept(f: Figure) {}
+fn main() {}
+"#,
+        "E0208",
+    );
+
+    // 2. Selective braced import `use std.consts.{G_0}` does NOT bind `consts`
+    assert_errors(
+        r#"
+use std.consts.{G_0}
+fn main() {
+    let a = G_0
+    let b = consts.C
+}
+"#,
+        "E0202",
+    );
+
+    // 3. Single-item import `use std.plot.figure` does NOT bind `plot`
+    assert_errors(
+        r#"
+use std.plot.figure
+fn main() {
+    let f1 = figure()
+    let f2 = plot.figure()
+}
+"#,
+        "E0202",
+    );
+
+    // 4. Module alias `use std.consts as c` binds ONLY `c`, not `consts`
+    assert_errors(
+        r#"
+use std.consts as c
+fn main() {
+    let a = c.G_0
+    let b = consts.G_0
+}
+"#,
+        "E0202",
+    );
+
+    // 5. Unknown item in selective import is rejected
+    assert_errors(
+        r#"
+use std.consts.{NONEXISTENT}
+fn main() {}
+"#,
+        "E0202",
+    );
+    assert_errors(
+        r#"
+use std.plot.nonexistent_fn
+fn main() {}
+"#,
+        "E0202",
+    );
+
+    // 6. Whole-module import `use std.plot` scopes types under `plot.Figure`, NOT bare `Figure`
+    assert_errors(
+        r#"
+use std.plot
+fn inspect(f: Figure) {}
+fn main() {}
+"#,
+        "E0208",
+    );
+
+    // 7. Qualified module types (`plot.Figure`, aliased `plt.Figure`), `{self, ...}`,
+    //    single-item alias, and explicit selective type imports all work cleanly
+    assert_ok(
+        r#"
+use std.consts.{self, G_0}
+use std.plot as plt
+use std.plot.figure as make_fig
+use std.plot.{Axes}
+
+fn inspect_fig(f: plt.Figure) {}
+fn inspect_ax(a: Axes) {}
+
+fn main() {
+    let g1: float[m/s^2] = G_0
+    let c1: float[m/s] = consts.C
+    let f: plt.Figure = make_fig(title: "Strict")
+    let a: Axes = f.axes()
+    inspect_fig(f)
+    inspect_ax(a)
+}
+"#,
+    );
+}
+
+#[test]
+fn static_impl_methods_checked_for_structs_and_extern_types() {
+    // 1. Static method on user struct works via `Vec2.origin()`, instance method via `v.norm_sq()`
+    assert_ok(
+        r#"
+struct Vec2 { x: float, y: float }
+
+impl Vec2 {
+    pub fn origin() -> Self {
+        Vec2 { x: 0.0, y: 0.0 }
+    }
+    pub fn norm_sq(self) -> float {
+        self.x^2 + self.y^2
+    }
+}
+
+fn main() {
+    let o: Vec2 = Vec2.origin()
+    let d: float = o.norm_sq()
+}
+"#,
+    );
+
+    // 2. Calling a static method on an instance is rejected
+    assert_errors(
+        r#"
+struct Vec2 { x: float, y: float }
+impl Vec2 {
+    pub fn origin() -> Self { Vec2 { x: 0.0, y: 0.0 } }
+}
+fn main() {
+    let o = Vec2.origin()
+    let bad = o.origin()
+}
+"#,
+        "must be called on type",
+    );
+
+    // 3. Calling an instance method statically on a type is rejected
+    assert_errors(
+        r#"
+struct Vec2 { x: float, y: float }
+impl Vec2 {
+    pub fn norm_sq(self) -> float { self.x^2 + self.y^2 }
+}
+fn main() {
+    let bad = Vec2.norm_sq()
+}
+"#,
+        "cannot be called statically",
+    );
+}
+
+#[test]
 fn indexing_slicing_unary_casts_and_control_flow_conditions() {
     // Valid slices, 2D matrix indexing, unary ops, casts, bytes, complex, enums, traits
     assert_ok(

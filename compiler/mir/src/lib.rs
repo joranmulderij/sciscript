@@ -4,7 +4,7 @@
 use indexmap::IndexMap;
 use sciscript_ast::*;
 use sciscript_ty::{CheckedProgram, Ty};
-use sciscript_units::UnitScale;
+use sciscript_units::{UnitRegistry, UnitScale};
 
 /// Low-level erased MIR scalar/handle types (all physical units erased to raw `F64`!).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
@@ -141,6 +141,10 @@ struct LoweredFnSig {
     ret_ty: Ty,
     /// If `Some(sym)`, this is an `extern "C" fn` lowered directly to `MirInst::RuntimeCall`.
     extern_symbol: Option<String>,
+    /// Whether this signature originated from an external `.sci` package (so default expr spans belong to that package).
+    from_pkg: bool,
+    /// True for static/associated `impl` methods without a `self` receiver.
+    is_static: bool,
 }
 
 pub fn lower_program(prog: &Program, checked: &CheckedProgram) -> MirModule {
@@ -163,7 +167,11 @@ pub fn lower_program_with_packages(
         method_fns: IndexMap::new(),
         module_consts: IndexMap::new(),
         imported_fns: IndexMap::new(),
+        imported_consts: IndexMap::new(),
+        user_consts: IndexMap::new(),
         cur_pkg: None,
+        in_pkg_expr: false,
+        units: UnitRegistry::new(),
     };
 
     // 1. Register all package declarations (`extern fn`, `pub fn`, private `fn`, `impl` methods, `const`)
@@ -190,13 +198,15 @@ pub fn lower_program_with_packages(
                         param_tys,
                         ret_ty,
                         extern_symbol: Some(ef.symbol.clone()),
+                        from_pkg: true,
+                        is_static: false,
                     };
                     priv_map.insert(ef.name.clone(), sig.clone());
                     if item.is_pub {
                         ctx.pkg_fns.insert((pkg.name.clone(), ef.name.clone()), sig);
                     }
                 }
-                ItemKind::Fn(f) => {
+                ItemKind::Fn(f) if !item.attrs.iter().any(|a| a.name == "test") => {
                     let mir_name = format!("__pkg_{}__{}", pkg.name, f.name);
                     let (param_tys, ret_ty) = mod_info
                         .and_then(|m| m.functions.get(&f.name))
@@ -224,13 +234,15 @@ pub fn lower_program_with_packages(
                         param_tys,
                         ret_ty,
                         extern_symbol: None,
+                        from_pkg: true,
+                        is_static: false,
                     };
                     priv_map.insert(f.name.clone(), sig.clone());
                     if item.is_pub {
                         ctx.pkg_fns.insert((pkg.name.clone(), f.name.clone()), sig);
                     }
                 }
-                ItemKind::Const(c) if item.is_pub => {
+                ItemKind::Const(c) => {
                     let cty = mod_info
                         .and_then(|m| m.consts.get(&c.name))
                         .map(|ci| ci.ty.clone())
@@ -242,6 +254,7 @@ pub fn lower_program_with_packages(
                     if let TypeKind::Path { name: tname, .. } = &imp.target_ty.kind {
                         for m in &imp.methods {
                             let mir_name = format!("__method_{tname}__{}", m.name);
+                            let has_self = m.params.first().is_some_and(|p| p.name == "self");
                             let params_no_self: Vec<Param> = m
                                 .params
                                 .iter()
@@ -277,6 +290,8 @@ pub fn lower_program_with_packages(
                                     param_tys,
                                     ret_ty,
                                     extern_symbol: None,
+                                    from_pkg: true,
+                                    is_static: !has_self,
                                 },
                             );
                         }
@@ -292,23 +307,31 @@ pub fn lower_program_with_packages(
     for item in &prog.items {
         match &item.kind {
             ItemKind::Use(u) => {
-                // Match `use pkg.{f1, f2}` or `use pkg.f1`
+                // Match `use pkg.{f1, f2}` or `use pkg.f1` (with optional `as alias`)
                 for pkg in packages {
-                    let mut direct = Vec::new();
+                    let mut direct: Vec<(String, String)> = Vec::new();
                     if pkg.path == u.path {
                         if let Some(list) = &u.imports {
-                            direct.extend(list.iter().cloned());
+                            for item_name in list {
+                                if item_name != "self" {
+                                    direct.push((item_name.clone(), item_name.clone()));
+                                }
+                            }
                         }
                     } else if u.path.len() == pkg.path.len() + 1
                         && u.path[..pkg.path.len()] == pkg.path[..]
                     {
                         if let Some(last) = u.path.last() {
-                            direct.push(last.clone());
+                            let local = u.alias.clone().unwrap_or_else(|| last.clone());
+                            direct.push((last.clone(), local));
                         }
                     }
-                    for item_name in direct {
+                    for (item_name, local_name) in direct {
                         if let Some(sig) = ctx.pkg_fns.get(&(pkg.name.clone(), item_name.clone())).cloned() {
-                            ctx.imported_fns.insert(item_name, sig);
+                            ctx.imported_fns.insert(local_name.clone(), sig);
+                        }
+                        if let Some(cval) = ctx.module_consts.get(&(pkg.name.clone(), item_name)).cloned() {
+                            ctx.imported_consts.insert(local_name, cval);
                         }
                     }
                 }
@@ -339,6 +362,8 @@ pub fn lower_program_with_packages(
                         param_tys,
                         ret_ty,
                         extern_symbol: None,
+                        from_pkg: false,
+                        is_static: false,
                     },
                 );
             }
@@ -368,13 +393,21 @@ pub fn lower_program_with_packages(
                         param_tys,
                         ret_ty,
                         extern_symbol: Some(ef.symbol.clone()),
+                        from_pkg: false,
+                        is_static: false,
                     },
                 );
+            }
+            ItemKind::Const(c) => {
+                let cty = resolve_ast_ty_for_mir(&c.ty);
+                ctx.user_consts
+                    .insert(c.name.clone(), (c.value.clone(), cty));
             }
             ItemKind::Impl(imp) => {
                 if let TypeKind::Path { name: tname, .. } = &imp.target_ty.kind {
                     for m in &imp.methods {
                         let mir_name = format!("__method_{tname}__{}", m.name);
+                        let has_self = m.params.first().is_some_and(|p| p.name == "self");
                         let params_no_self: Vec<Param> = m
                             .params
                             .iter()
@@ -410,6 +443,8 @@ pub fn lower_program_with_packages(
                                 param_tys,
                                 ret_ty,
                                 extern_symbol: None,
+                                from_pkg: false,
+                                is_static: !has_self,
                             },
                         );
                     }
@@ -422,9 +457,10 @@ pub fn lower_program_with_packages(
     // 3. Lower package functions & impl methods into regular MIR functions
     for pkg in packages {
         ctx.cur_pkg = Some(pkg.name.clone());
+        ctx.in_pkg_expr = true;
         for item in &pkg.program.items {
             match &item.kind {
-                ItemKind::Fn(f) => {
+                ItemKind::Fn(f) if !item.attrs.iter().any(|a| a.name == "test") => {
                     let sig = ctx
                         .pkg_private_fns
                         .get(&pkg.name)
@@ -450,10 +486,15 @@ pub fn lower_program_with_packages(
                             if let Some(s) =
                                 ctx.method_fns.get(&(tname.clone(), m.name.clone())).cloned()
                             {
+                                let self_param = if s.is_static {
+                                    None
+                                } else {
+                                    Some(self_ty.clone())
+                                };
                                 let mir_fn = ctx.lower_fn_with_sig(
                                     m,
                                     &s.mir_name,
-                                    Some(self_ty.clone()),
+                                    self_param,
                                     &s.param_tys,
                                     &s.ret_ty,
                                     false,
@@ -469,6 +510,7 @@ pub fn lower_program_with_packages(
         }
     }
     ctx.cur_pkg = None;
+    ctx.in_pkg_expr = false;
 
     // 4. Lower every top-level user function & user impl method
     for item in &prog.items {
@@ -490,10 +532,15 @@ pub fn lower_program_with_packages(
                         if let Some(s) =
                             ctx.method_fns.get(&(tname.clone(), m.name.clone())).cloned()
                         {
+                            let self_param = if s.is_static {
+                                None
+                            } else {
+                                Some(self_ty.clone())
+                            };
                             let mir_fn = ctx.lower_fn_with_sig(
                                 m,
                                 &s.mir_name,
-                                Some(self_ty.clone()),
+                                self_param,
                                 &s.param_tys,
                                 &s.ret_ty,
                                 false,
@@ -563,7 +610,7 @@ fn resolve_ast_ty_for_mir(ty: &TypeExpr) -> Ty {
                     sciscript_ty::ShapeDim::Dynamic,
                 )
             }
-            other => Ty::Handle(other.to_string()),
+            other => Ty::Handle(other.rsplit('.').next().unwrap_or(other).to_string()),
         },
     }
 }
@@ -579,7 +626,11 @@ struct LowerCtx<'a> {
     method_fns: IndexMap<(String, String), LoweredFnSig>,
     module_consts: IndexMap<(String, String), (Expr, Ty)>,
     imported_fns: IndexMap<String, LoweredFnSig>,
+    imported_consts: IndexMap<String, (Expr, Ty)>,
+    user_consts: IndexMap<String, (Expr, Ty)>,
     cur_pkg: Option<String>,
+    in_pkg_expr: bool,
+    units: UnitRegistry,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -1084,6 +1135,32 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         Some((dst, Ty::float_dimless()))
                     }
                     _ => {
+                        // Package-local constant referenced inside a package function
+                        if let Some(pkg) = self.ctx.cur_pkg.clone() {
+                            if let Some((expr, cty)) = self
+                                .ctx
+                                .module_consts
+                                .get(&(pkg, name.clone()))
+                                .cloned()
+                            {
+                                let (val, _) = self.lower_expr(&expr)?;
+                                return Some((val, cty));
+                            }
+                        }
+                        // Top-level constant defined in the current file
+                        if let Some((expr, cty)) = self.ctx.user_consts.get(name).cloned() {
+                            let (val, _) = self.lower_expr(&expr)?;
+                            return Some((val, cty));
+                        }
+                        // Directly imported package constant (`use pkg.CONST` or `use pkg.{CONST}`)
+                        if let Some((expr, cty)) = self.ctx.imported_consts.get(name).cloned() {
+                            let prev = self.ctx.in_pkg_expr;
+                            self.ctx.in_pkg_expr = true;
+                            let res = self.lower_expr(&expr);
+                            self.ctx.in_pkg_expr = prev;
+                            let (val, _) = res?;
+                            return Some((val, cty));
+                        }
                         // Function passed as a first-class value (e.g. callback to `ode.solve`)
                         if let Some(sig) = self.ctx.user_fns.get(name).cloned() {
                             let dst = self.new_local(MirTy::Ptr);
@@ -1103,27 +1180,15 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     }
                 }
             }
-            ExprKind::UnitAttach { expr: inner, .. } => {
+            ExprKind::UnitAttach { expr: inner, unit } => {
                 let (val, ty) = self.lower_expr(inner)?;
-                let scale = self
-                    .ctx
-                    .checked
-                    .unit_scales
-                    .get(&(expr.span.start, expr.span.end))
-                    .copied()
-                    .unwrap_or(UnitScale::IDENTITY);
+                let scale = self.resolve_unit_scale(expr.span.start, expr.span.end, unit);
                 let scaled = self.apply_unit_scale(val, &ty, scale, false);
                 Some((scaled, inferred_ty))
             }
-            ExprKind::UnitConvert { expr: inner, .. } => {
+            ExprKind::UnitConvert { expr: inner, unit } => {
                 let (val, ty) = self.lower_expr(inner)?;
-                let scale = self
-                    .ctx
-                    .checked
-                    .unit_scales
-                    .get(&(expr.span.start, expr.span.end))
-                    .copied()
-                    .unwrap_or(UnitScale::IDENTITY);
+                let scale = self.resolve_unit_scale(expr.span.start, expr.span.end, unit);
                 let converted = self.apply_unit_scale(val, &ty, scale, true);
                 Some((converted, inferred_ty))
             }
@@ -1467,6 +1532,24 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 result_slot.map(|s| (s, inferred_ty))
             }
             _ => None,
+        }
+    }
+
+    fn resolve_unit_scale(&self, span_start: u32, span_end: u32, unit: &UnitExpr) -> UnitScale {
+        if self.ctx.in_pkg_expr {
+            self.ctx
+                .units
+                .resolve(unit)
+                .map(|u| u.scale)
+                .unwrap_or(UnitScale::IDENTITY)
+        } else {
+            self.ctx
+                .checked
+                .unit_scales
+                .get(&(span_start, span_end))
+                .copied()
+                .or_else(|| self.ctx.units.resolve(unit).ok().map(|u| u.scale))
+                .unwrap_or(UnitScale::IDENTITY)
         }
     }
 
@@ -2390,7 +2473,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     .get(&(canonical, name.to_string()))
                     .cloned()
                 {
-                    let (val, _) = self.lower_expr(&expr)?;
+                    let prev = self.ctx.in_pkg_expr;
+                    self.ctx.in_pkg_expr = true;
+                    let res = self.lower_expr(&expr);
+                    self.ctx.in_pkg_expr = prev;
+                    let (val, _) = res?;
                     return Some((val, cty));
                 }
             }
@@ -2724,6 +2811,39 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         return self.emit_sig_call(&sig, None, args, Some(inferred_ty));
                     }
                 }
+                // Static/associated `impl` method call on a bare type (`Counter.new(...)`)
+                if self.lookup_var(m).is_none() {
+                    if let Some(sig) = self
+                        .ctx
+                        .method_fns
+                        .get(&(m.clone(), name.clone()))
+                        .filter(|s| s.is_static)
+                        .cloned()
+                    {
+                        return self.emit_sig_call(&sig, None, args, Some(inferred_ty));
+                    }
+                }
+            }
+            // Static/associated `impl` method call on a module-qualified type (`counter.Counter.new(...)`)
+            if let ExprKind::Field {
+                target: inner_target,
+                name: tname,
+                ..
+            } = &target.kind
+            {
+                if let ExprKind::Ident(m) = &inner_target.kind {
+                    if self.ctx.checked.resolve_module(m).is_some() {
+                        if let Some(sig) = self
+                            .ctx
+                            .method_fns
+                            .get(&(tname.clone(), name.clone()))
+                            .filter(|s| s.is_static)
+                            .cloned()
+                        {
+                            return self.emit_sig_call(&sig, None, args, Some(inferred_ty));
+                        }
+                    }
+                }
             }
 
             // Receiver method calls
@@ -2829,14 +2949,23 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
 
         // Resolve each parameter slot: named arg -> positional arg -> parameter default expression
         for (idx, param) in sig.params.iter().enumerate() {
-            let expr_opt = args
+            let explicit = args
                 .iter()
                 .find(|a| a.name.as_deref() == Some(param.name.as_str()))
                 .map(|a| &a.value)
-                .or_else(|| args.get(idx).filter(|a| a.name.is_none()).map(|a| &a.value))
-                .or(param.default.as_ref());
+                .or_else(|| args.get(idx).filter(|a| a.name.is_none()).map(|a| &a.value));
+            let (expr_opt, is_pkg_default) = match explicit {
+                Some(e) => (Some(e), false),
+                None => (param.default.as_ref(), sig.from_pkg),
+            };
             if let Some(e) = expr_opt {
-                if let Some((mut loc, ty)) = self.lower_expr(e) {
+                let prev = self.ctx.in_pkg_expr;
+                if is_pkg_default {
+                    self.ctx.in_pkg_expr = true;
+                }
+                let lowered = self.lower_expr(e);
+                self.ctx.in_pkg_expr = prev;
+                if let Some((mut loc, ty)) = lowered {
                     if let Some(expected_ty) = sig.param_tys.get(idx) {
                         if matches!(expected_ty, Ty::Float(_) | Ty::DimFloat(_)) {
                             loc = self.ensure_f64(loc, &ty);

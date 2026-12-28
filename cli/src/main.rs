@@ -1,7 +1,11 @@
 //! `sciscript` — The SciScript compiler, JIT runner, AOT builder, test runner, REPL, and LSP CLI.
 
 use clap::{Parser, Subcommand};
-use sciscript_driver::{build_native_executable, check_source, compile_to_jit, run_source};
+use sciscript_driver::{
+    build_native_executable_with_packages_and_libs, check_source, check_source_with_packages,
+    compile_to_jit_with_packages_and_libs, load_package_spec, run_source,
+    run_source_with_packages_and_libs, stdlib_packages, PackageSource,
+};
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -20,7 +24,15 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Type-check, unit-check, and JIT-execute a `.sci` script natively
-    Run { file: PathBuf },
+    Run {
+        file: PathBuf,
+        /// Custom `.sci` package to load (`path/to/pkg.sci` or `mod.path=path/to/pkg.sci`)
+        #[arg(long = "pkg", value_name = "SPEC")]
+        packages: Vec<String>,
+        /// Compiled native shared library (`.dylib` / `.so`) exporting C-ABI package symbols
+        #[arg(long = "lib", value_name = "PATH")]
+        libs: Vec<PathBuf>,
+    },
     /// Compile a `.sci` script to a standalone native executable binary
     Build {
         file: PathBuf,
@@ -29,11 +41,30 @@ enum Commands {
         /// Path to `libsciscript_stdlib.a` (auto-detected from target/ if omitted)
         #[arg(long)]
         runtime: Option<PathBuf>,
+        /// Custom `.sci` package to load (`path/to/pkg.sci` or `mod.path=path/to/pkg.sci`)
+        #[arg(long = "pkg", value_name = "SPEC")]
+        packages: Vec<String>,
+        /// Compiled native library (`.a` static archive or `.dylib` / `.so`) to link
+        #[arg(long = "lib", value_name = "PATH")]
+        libs: Vec<PathBuf>,
     },
     /// Verify syntax, static types, SI physical units, and tensor shapes without running
-    Check { file: PathBuf },
+    Check {
+        file: PathBuf,
+        /// Custom `.sci` package to load (`path/to/pkg.sci` or `mod.path=path/to/pkg.sci`)
+        #[arg(long = "pkg", value_name = "SPEC")]
+        packages: Vec<String>,
+    },
     /// Discover and execute all `@test` functions natively via Cranelift JIT
-    Test { file: PathBuf },
+    Test {
+        file: PathBuf,
+        /// Custom `.sci` package to load (`path/to/pkg.sci` or `mod.path=path/to/pkg.sci`)
+        #[arg(long = "pkg", value_name = "SPEC")]
+        packages: Vec<String>,
+        /// Compiled native shared library (`.dylib` / `.so`) exporting C-ABI package symbols
+        #[arg(long = "lib", value_name = "PATH")]
+        libs: Vec<PathBuf>,
+    },
     /// Launch an interactive JIT REPL
     Repl,
     /// Start the Language Server Protocol (LSP) daemon over stdio
@@ -43,10 +74,22 @@ enum Commands {
     PlotViewer,
 }
 
+fn load_all_packages(specs: &[String]) -> Result<Vec<PackageSource>, String> {
+    let mut pkgs = stdlib_packages().to_vec();
+    for spec in specs {
+        pkgs.push(load_package_spec(spec)?);
+    }
+    Ok(pkgs)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Run { file } => {
+        Commands::Run {
+            file,
+            packages,
+            libs,
+        } => {
             let src = match std::fs::read_to_string(&file) {
                 Ok(s) => s,
                 Err(e) => {
@@ -54,7 +97,16 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            if let Err(err) = run_source(&file.display().to_string(), &src) {
+            let pkgs = match load_all_packages(&packages) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(err) =
+                run_source_with_packages_and_libs(&file.display().to_string(), &src, &pkgs, &libs)
+            {
                 eprintln!("{err}");
                 return ExitCode::FAILURE;
             }
@@ -64,11 +116,20 @@ fn main() -> ExitCode {
             file,
             output,
             runtime,
+            packages,
+            libs,
         } => {
             let src = match std::fs::read_to_string(&file) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("error: failed to read `{}`: {e}", file.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let pkgs = match load_all_packages(&packages) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
                     return ExitCode::FAILURE;
                 }
             };
@@ -81,7 +142,14 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::FAILURE;
             }
-            match build_native_executable(&file.display().to_string(), &src, &out_bin, &rt_lib) {
+            match build_native_executable_with_packages_and_libs(
+                &file.display().to_string(),
+                &src,
+                &out_bin,
+                &rt_lib,
+                &pkgs,
+                &libs,
+            ) {
                 Ok(path) => {
                     println!("Compiled native binary: {}", path.display());
                     ExitCode::SUCCESS
@@ -92,7 +160,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Commands::Check { file } => {
+        Commands::Check { file, packages } => {
             let src = match std::fs::read_to_string(&file) {
                 Ok(s) => s,
                 Err(e) => {
@@ -100,7 +168,14 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let res = check_source(&file.display().to_string(), &src);
+            let pkgs = match load_all_packages(&packages) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let res = check_source_with_packages(&file.display().to_string(), &src, &pkgs);
             if res.diags.has_errors() {
                 eprintln!("{}", res.diags.render_all(&res.sources));
                 return ExitCode::FAILURE;
@@ -111,7 +186,11 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Commands::Test { file } => {
+        Commands::Test {
+            file,
+            packages,
+            libs,
+        } => {
             let src = match std::fs::read_to_string(&file) {
                 Ok(s) => s,
                 Err(e) => {
@@ -119,7 +198,19 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let jit = match compile_to_jit(&file.display().to_string(), &src) {
+            let pkgs = match load_all_packages(&packages) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let jit = match compile_to_jit_with_packages_and_libs(
+                &file.display().to_string(),
+                &src,
+                &pkgs,
+                &libs,
+            ) {
                 Ok(j) => j,
                 Err(err) => {
                     eprintln!("{err}");

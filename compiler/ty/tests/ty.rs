@@ -102,7 +102,7 @@ fn rhs(t: float[s], y: Vec<float, 2>) -> Vec<float, 2> {
 }
 
 fn main() {
-    let sol: OdeSolution = ode.solve(rhs, y0: [0.25, 0.0], t_span: (0.0 [s], 6.0 [s]))?
+    let sol: ode.OdeSolution = ode.solve(rhs, y0: [0.25, 0.0], t_span: (0.0 [s], 6.0 [s]))?
     let ts: Vec<float[s], ?> = sol.t
     let xs: Vec<float, ?> = sol.y[0]
     let x_end: float = xs[-1]

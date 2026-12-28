@@ -174,6 +174,43 @@ fn all_stdlib_abi_symbols_exist_in_runtime_or_stdlib() {
     }
 }
 
+fn packages_for_sci_file(path: &Path, stdlib_pkgs: &[PackageSource]) -> Vec<PackageSource> {
+    let mut pkgs = stdlib_pkgs.to_vec();
+    if let Some(parent) = path.parent() {
+        let is_pkg_example = parent
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            == Some("packages");
+        if is_pkg_example {
+            if let Some(dir_name) = parent.file_name().and_then(|n| n.to_str()) {
+                let sibling_pkg = parent.join(format!("{dir_name}.sci"));
+                if sibling_pkg.exists() && sibling_pkg != path {
+                    let src = std::fs::read_to_string(&sibling_pkg).unwrap_or_else(|e| {
+                        panic!("failed to read sibling package `{}`: {e}", sibling_pkg.display())
+                    });
+                    let mut sm = SourceMap::new();
+                    let fid = sm.add_file(sibling_pkg.display().to_string(), &src);
+                    let (program, diags) = parse(fid, &src);
+                    assert!(
+                        !diags.has_errors(),
+                        "parse errors in custom package `{}`:\n{}",
+                        sibling_pkg.display(),
+                        diags.render_all(&sm)
+                    );
+                    pkgs.push(PackageSource {
+                        path: vec![dir_name.to_string()],
+                        name: dir_name.to_string(),
+                        doc: None,
+                        program,
+                    });
+                }
+            }
+        }
+    }
+    pkgs
+}
+
 #[test]
 fn all_example_sci_files_pass_static_analysis() {
     let examples_dir = workspace_root().join("examples");
@@ -192,7 +229,8 @@ fn all_example_sci_files_pass_static_analysis() {
         let mut sm = SourceMap::new();
         let fid = sm.add_file(path.display().to_string(), &src);
         let (prog, mut diags) = parse(fid, &src);
-        let (_, ty_diags) = check_with_packages(&prog, &stdlib_pkgs);
+        let pkgs = packages_for_sci_file(path, &stdlib_pkgs);
+        let (_, ty_diags) = check_with_packages(&prog, &pkgs);
         diags.extend(ty_diags);
         assert!(
             !diags.has_errors(),
@@ -221,7 +259,8 @@ fn every_sci_file_in_workspace_passes_static_analysis() {
         let (_, ty_diags) = if path.starts_with(&stdlib_dir) {
             check(&prog)
         } else {
-            check_with_packages(&prog, &stdlib_pkgs)
+            let pkgs = packages_for_sci_file(path, &stdlib_pkgs);
+            check_with_packages(&prog, &pkgs)
         };
         diags.extend(ty_diags);
         assert!(

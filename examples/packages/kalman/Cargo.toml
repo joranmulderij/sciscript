@@ -1,0 +1,20 @@
+# Standalone Rust crate providing the native C-ABI implementation for `kalman.sci`.
+# Declaring an empty `[workspace]` table keeps this example independent from the
+# parent SciScript workspace so you can build it directly with:
+#
+#   cargo build --manifest-path examples/packages/kalman/Cargo.toml --release
+#
+# This emits both:
+#   - `libkalman_native.a`     (static archive for `sciscript build --lib ...`)
+#   - `libkalman_native.dylib` / `.so` (shared library for `sciscript run --lib ...`)
+
+[workspace]
+
+[package]
+name = "kalman-native"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "kalman_native"
+crate-type = ["staticlib", "cdylib"]

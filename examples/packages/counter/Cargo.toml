@@ -1,0 +1,10 @@
+[workspace]
+
+[package]
+name = "counter-native"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "counter_native"
+crate-type = ["staticlib", "cdylib"]

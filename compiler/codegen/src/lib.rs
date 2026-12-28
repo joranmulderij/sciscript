@@ -92,9 +92,9 @@ pub fn compile_jit(mir: &MirModule) -> Result<CompiledJit, String> {
 
 /// Compile a `MirModule` to executable in-memory native machine code via Cranelift JIT,
 /// registering `extra_symbols` (e.g., from `sciscript-stdlib` or custom packages) alongside core runtime symbols.
-pub fn compile_jit_with_symbols(
+pub fn compile_jit_with_symbols<'a>(
     mir: &MirModule,
-    extra_symbols: &[(&'static str, *const u8)],
+    extra_symbols: &[(&'a str, *const u8)],
 ) -> Result<CompiledJit, String> {
     let mut flag_builder = settings::builder();
     flag_builder
