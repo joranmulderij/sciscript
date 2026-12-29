@@ -1629,7 +1629,7 @@ fn import_statement_autocomplete_covers_std_local_dirs_packages_braces_and_live_
     // 2. `use std.` -> all stdlib modules including `ad`, `ode`, `plot`, `linalg`, `consts`
     srv.update_doc(test_uri.clone(), "use std.\nfn main() {}\n".into());
     let std_lbls = labels(&srv, &test_uri, 0, 8);
-    for expected in ["ad", "ode", "plot", "linalg", "signal", "stats", "rng", "consts", "parallel"] {
+    for expected in ["ad", "ode", "optimization", "plot", "linalg", "signal", "stats", "rng", "consts", "parallel"] {
         assert!(std_lbls.contains(&expected.into()), "`use std.` missing `{expected}`: {std_lbls:?}");
     }
 

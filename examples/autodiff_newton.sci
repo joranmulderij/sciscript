@@ -1,5 +1,6 @@
 // Newton-Raphson Root Finding Powered by Compiler-Native Forward-Mode Autodiff
 
+use std.ad
 use std.rng
 
 /// Docstring

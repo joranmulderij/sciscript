@@ -50,6 +50,7 @@ fn strain_energy() -> float[J] {
 #[test]
 fn jit_forward_mode_autodiff_exact() {
     let src = r#"
+use std.ad
 fn f(x: float) -> float {
     x^3 * sin(x) + exp(-0.5 * x)
 }
@@ -72,6 +73,7 @@ fn df_at(x: float) -> float {
 #[test]
 fn jit_autodiff_preserves_units() {
     let src = r#"
+use std.ad
 fn trajectory(t: float[s]) -> float[m] {
     let v0 = 20.0 [m/s]
     let g  = 9.81 [m/s^2]
@@ -205,6 +207,7 @@ fn static_errors_rejected_before_codegen() {
 #[test]
 fn jit_at_test_runner_passes() {
     let src = r#"
+use std.ad
 fn square(x: float) -> float = x^2
 
 @test
@@ -235,6 +238,7 @@ fn aot_builds_and_runs_standalone_native_binary() {
     let rt_lib = ensure_fresh_rt_lib();
 
     let src = r#"
+use std.ad
 fn poly(x: float) -> float = x^2 + 3.0 * x + 1.0
 
 fn main() {
@@ -746,6 +750,7 @@ fn main() {
 #[test]
 fn aot_forward_mode_autodiff_and_units() {
     let src = r#"
+use std.ad
 fn trajectory(t: float[s]) -> float[m] {
     let v0 = 20.0 [m/s]
     let g  = 9.81 [m/s^2]
@@ -1270,6 +1275,7 @@ fn main() {
 #[test]
 fn jit_and_aot_forward_mode_autodiff_all_rules() {
     let src = r#"
+use std.ad
 fn f_tan(x: float) -> float = tan(x)
 fn f_quot(x: float) -> float = (x^2 + 1.0) / (x + 2.0)
 fn f_exp_pow(x: float) -> float = 2.0^x + x^x
@@ -1504,6 +1510,7 @@ fn main() {
 #[test]
 fn jit_and_aot_broadcast_math_scalar_compound_assign_interp_and_ad_var_copy() {
     let src = r#"
+use std.ad
 fn poly_with_var(x: float) -> float {
     var y = -cos(x)
     y += x * 2.0
@@ -2141,6 +2148,7 @@ fn run() -> int {
 #[test]
 fn jit_and_aot_int_float_interop_end_to_end() {
     let src = r#"
+use std.ad
 use std.stats
 
 const SCALE: float = 5
@@ -2488,6 +2496,7 @@ fn autodiff_errors_for_non_differentiable_and_succeeds_for_valid_control_flow() 
         (
             "extern_target",
             r#"
+use std.ad
 @link_name("sci_floor")
 extern "C" fn raw_floor(x: float) -> float
 fn main() { print(ad.deriv(raw_floor, 1.5)) }
@@ -2496,6 +2505,7 @@ fn main() { print(ad.deriv(raw_floor, 1.5)) }
         (
             "fn_param_target",
             r#"
+use std.ad
 fn deriv_of(f: fn(float) -> float, x: float) -> float = ad.deriv(f, x)
 fn sq(x: float) -> float = x * x
 fn main() { print(deriv_of(sq, 2.0)) }
@@ -2504,21 +2514,15 @@ fn main() { print(deriv_of(sq, 2.0)) }
         (
             "floor_on_x",
             r#"
+use std.ad
 fn f(x: float) -> float = floor(x)
 fn main() { print(ad.deriv(f, 1.5)) }
 "#,
         ),
         (
-            "helper_call_on_x",
-            r#"
-fn helper(u: float) -> float = u * u
-fn f(x: float) -> float = helper(x)
-fn main() { print(ad.deriv(f, 2.0)) }
-"#,
-        ),
-        (
             "rem_on_x",
             r#"
+use std.ad
 fn f(x: float) -> float = x % 2.0
 fn main() { print(ad.deriv(f, 3.5)) }
 "#,
@@ -2526,15 +2530,9 @@ fn main() { print(ad.deriv(f, 3.5)) }
         (
             "cast_to_int",
             r#"
+use std.ad
 fn f(x: float) -> float = (x as int) as float
 fn main() { print(ad.deriv(f, 3.5)) }
-"#,
-        ),
-        (
-            "ad_grad_unimplemented",
-            r#"
-fn g(v: Vec<float, 2>) -> float = dot(v, v)
-fn main() { let _ = ad.grad(g, [1.0, 2.0]) }
 "#,
         ),
     ];
@@ -2553,6 +2551,7 @@ fn main() { let _ = ad.grad(g, [1.0, 2.0]) }
 
     // Valid differentiable functions (loops, branches, constants, inactive floor/helper, pipe)
     let valid_src = r#"
+use std.ad
 fn helper(u: float) -> float = u * u
 
 fn loop_acc(x: float) -> float {
@@ -2602,6 +2601,252 @@ fn d_piped(x: float) -> float = ad.deriv(piped, x)
     let got_piped = jit.call_f64_1("d_piped", x).unwrap();
     let exp_piped = -x.sin().sin() * x.cos();
     assert!((got_piped - exp_piped).abs() < 1e-12, "{got_piped} vs {exp_piped}");
+}
+
+#[test]
+fn autodiff_interprocedural_aggregates_linalg_grad_and_stop_grad() {
+    let src = r#"
+use std.ad
+struct Beam {
+    pub w: float
+    pub h: float
+}
+
+enum CrossSection {
+    Rect(w: float, h: float)
+    Area(a: float)
+}
+
+impl Beam {
+    pub fn inertia(self) -> float {
+        self.w * self.h^3 / 12.0
+    }
+}
+
+fn helper_sq(u: float) -> float = u * u
+
+fn struct_enum_comp(x: float) -> float {
+    let b = Beam { w: 2.0 * x, h: x + 1.0 }
+    let sec = CrossSection.Rect(w: b.w, h: b.h)
+    let area = match sec {
+        CrossSection.Rect(w, h) => w * h
+        CrossSection.Area(a) => a
+    }
+    let vals = [for i in 1..=3 { helper_sq(x) * (i as float) }]
+    b.inertia() + area + sum(vals)
+}
+
+// Differentiate through a dense linear solve `A(x) \ rhs(x)`:
+// A(x) = [[x + 2, 1], [1, 2x + 3]], rhs(x) = [x^2, 3x + 1]
+fn linear_solve_fn(x: float) -> float {
+    let A = [x + 2.0, 1.0; 1.0, 2.0 * x + 3.0]
+    let b = [x * x, 3.0 * x + 1.0]
+    let sol = A \ b
+    dot(sol, sol)
+}
+
+// Implicit Newton differentiation via `ad.stop_grad`: solve u^3 + u - x = 0 for u(x)
+// Exact derivative: du/dx = 1 / (3*u^2 + 1)
+fn implicit_cube_root(x: float) -> float {
+    let x0 = ad.stop_grad(x)
+    var u = 1.0
+    for _ in 0..12 {
+        let r = u^3 + u - x0
+        let J = 3.0 * u * u + 1.0
+        u = u - r / J
+    }
+    let r_sens = u^3 + u - x
+    let J_const = ad.stop_grad(3.0 * u * u + 1.0)
+    u - r_sens / J_const
+}
+
+fn multi_param_obj(p: Vec<float, 3>) -> float {
+    let A = [p[0] + 3.0, p[1]; p[1], p[2] + 4.0]
+    let b = [p[0] * p[2], p[1] + 2.0]
+    let u = A \ b
+    dot(u, b) + hypot(p[0], p[1]) + atan2(p[1], p[2])
+}
+
+fn d_struct_enum_comp(x: float) -> float = ad.deriv(struct_enum_comp, x)
+fn d_linear_solve(x: float) -> float = ad.deriv(linear_solve_fn, x)
+fn d_implicit(x: float) -> float = ad.deriv(implicit_cube_root, x)
+
+fn test_all() -> float {
+    // 1. value_and_deriv
+    let (v1, dv1) = ad.value_and_deriv(linear_solve_fn, 1.5)
+    let h = 1e-6
+    let fd1 = (linear_solve_fn(1.5 + h) - linear_solve_fn(1.5 - h)) / (2.0 * h)
+    assert abs(v1 - linear_solve_fn(1.5)) < 1e-12, "value_and_deriv primal mismatch"
+    assert abs(dv1 - fd1) < 1e-7, "linear_solve_fn deriv mismatch"
+
+    // 2. struct + enum + method + comprehension
+    let dv2 = d_struct_enum_comp(2.0)
+    let fd2 = (struct_enum_comp(2.0 + h) - struct_enum_comp(2.0 - h)) / (2.0 * h)
+    assert abs(dv2 - fd2) < 1e-6, "struct_enum_comp deriv mismatch"
+
+    // 3. implicit differentiation via ad.stop_grad
+    let u_val = implicit_cube_root(10.0)
+    let du_ad = d_implicit(10.0)
+    let du_exact = 1.0 / (3.0 * u_val * u_val + 1.0)
+    assert abs(du_ad - du_exact) < 1e-12, "implicit stop_grad deriv mismatch"
+
+    // 4. ad.grad & ad.value_and_grad
+    let p: Vec<float, 3> = [1.2, 0.7, 2.3]
+    let g = ad.grad(multi_param_obj, p)
+    let (v3, vg) = ad.value_and_grad(multi_param_obj, p)
+    assert abs(v3 - multi_param_obj(p)) < 1e-12, "value_and_grad primal mismatch"
+    for i in 0..3 {
+        var pp = copy(p)
+        var pm = copy(p)
+        pp[i] += h
+        pm[i] -= h
+        let fd = (multi_param_obj(pp) - multi_param_obj(pm)) / (2.0 * h)
+        assert abs(g[i] - fd) < 1e-6, "ad.grad component mismatch"
+        assert abs(vg[i] - g[i]) < 1e-12, "ad.value_and_grad grad mismatch"
+    }
+    0.0
+}
+"#;
+    let jit = compile_to_jit("ad_general_e2e.sci", src)
+        .expect("general AD e2e program should compile");
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    let res = jit.call_f64("test_all").unwrap();
+    assert_eq!(res, 0.0);
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "general AD execution must have zero RC leaks"
+    );
+}
+
+#[test]
+fn std_optimization_slsqp_e2e_jit_and_zero_leaks() {
+    let src = r#"
+use std.ad
+use std.optimization
+use std.optimization.{Objective, Constraint, SlsqpOptions}
+
+// 1. Unconstrained quadratic (both FD and ad.grad)
+fn quad_obj(x: Vec<float, ?>) -> float {
+    (x[0] - 3.0)^2 + 4.0 * (x[1] + 2.0)^2 + 5.0
+}
+fn quad_grad(x: Vec<float, ?>) -> Vec<float, ?> = ad.grad(quad_obj, x)
+
+// 2. Nonlinear inequality-constrained problem (engineering convention g(x) <= 0):
+//    min (x0 - 2)^2 + (x1 - 2)^2
+//    s.t. x0^2 + x1^2 - 2 <= 0  (unit-ish circle of radius sqrt(2))
+//         x0 - 0.5 <= 0
+//    Exact optimum: x0 = 0.5, x1 = sqrt(1.75)
+fn circle_obj(x: Vec<float, ?>) -> float {
+    (x[0] - 2.0)^2 + (x[1] - 2.0)^2
+}
+fn circle_grad(x: Vec<float, ?>) -> Vec<float, ?> = ad.grad(circle_obj, x)
+
+fn con_circle(x: Vec<float, ?>) -> float = x[0]^2 + x[1]^2 - 2.0
+fn con_circle_grad(x: Vec<float, ?>) -> Vec<float, ?> = ad.grad(con_circle, x)
+fn con_halfspace(x: Vec<float, ?>) -> float = x[0] - 0.5
+
+// 3. Equality + inequality constrained problem:
+//    min -(x0 + x1)  s.t.  x0^2 + x1^2 - 1 == 0  and  x0 - 0.6 <= 0
+//    Exact optimum: (0.6, 0.8), fun = -1.4
+fn lin_obj(x: Vec<float, ?>) -> float = -(x[0] + x[1])
+fn lin_grad(x: Vec<float, ?>) -> Vec<float, ?> = ad.grad(lin_obj, x)
+fn unit_circle_eq(x: Vec<float, ?>) -> float = x[0]^2 + x[1]^2 - 1.0
+fn unit_circle_eq_grad(x: Vec<float, ?>) -> Vec<float, ?> = ad.grad(unit_circle_eq, x)
+fn x0_cap(x: Vec<float, ?>) -> float = x[0] - 0.6
+
+// 4. Infeasible constraints: x0 <= -1 and x0 >= 1
+fn c_le_neg1(x: Vec<float, ?>) -> float = x[0] + 1.0
+fn c_ge_pos1(x: Vec<float, ?>) -> float = 1.0 - x[0]
+
+fn run_tests() -> float {
+    // Default args (FD, unconstrained)
+    let r1 = optimization.slsqp(Objective.new(quad_obj), [0.0, 0.0])
+    assert r1.success, "unconstrained FD failed"
+    assert abs(r1.x[0] - 3.0) < 1e-4 && abs(r1.x[1] + 2.0) < 1e-4, "unconstrained FD x mismatch"
+    assert abs(r1.fun - 5.0) < 1e-6, "unconstrained FD fun mismatch"
+
+    // With ad.grad analytical gradient
+    let r2 = optimization.slsqp(
+        Objective { func: quad_obj, grad: Some(quad_grad) },
+        [0.0, 0.0],
+        options: SlsqpOptions { ftol: 1e-10, xtol: 1e-10, max_iter: 100 },
+    )
+    assert r2.success, "unconstrained AD failed"
+    assert abs(r2.x[0] - 3.0) < 1e-6 && abs(r2.x[1] + 2.0) < 1e-6, "unconstrained AD x mismatch"
+    assert r2.nfev < r1.nfev, "analytical gradient should use fewer evals than FD"
+
+    // Multiple inequality constraints (mixing analytical ad.grad + FD Constraint.new)
+    let r3 = optimization.slsqp(
+        Objective { func: circle_obj, grad: Some(circle_grad) },
+        [0.0, 0.0],
+        bounds: [(-5.0, 5.0), (-5.0, 5.0)],
+        ineq: [
+            Constraint { func: con_circle, grad: Some(con_circle_grad) },
+            Constraint.new(con_halfspace),
+        ],
+        options: SlsqpOptions { ftol: 1e-9, xtol: 1e-9, max_iter: 100 },
+    )
+    assert r3.success, "ineq problem failed"
+    assert abs(r3.x[0] - 0.5) < 1e-4, "ineq x0 mismatch"
+    assert abs(r3.x[1] - sqrt(1.75)) < 1e-4, "ineq x1 mismatch"
+
+    // Combined equality + inequality constraints
+    let r4 = optimization.slsqp(
+        Objective { func: lin_obj, grad: Some(lin_grad) },
+        [0.5, 0.5],
+        bounds: [(0.0, 2.0), (0.0, 2.0)],
+        ineq: [Constraint.new(x0_cap)],
+        eq: [Constraint { func: unit_circle_eq, grad: Some(unit_circle_eq_grad), tol: 1e-7 }],
+        options: SlsqpOptions { ftol: 1e-9, xtol: 1e-9, max_iter: 200 },
+    )
+    assert r4.success, "eq+ineq problem failed"
+    assert abs(r4.x[0] - 0.6) < 1e-3 && abs(r4.x[1] - 0.8) < 1e-3, "eq+ineq x mismatch"
+    assert abs(r4.fun + 1.4) < 1e-3, "eq+ineq fun mismatch"
+
+    // Infeasible problem cleanly reports success == false
+    let r5 = optimization.slsqp(
+        Objective { func: quad_obj },
+        [0.0, 0.0],
+        ineq: [Constraint.new(c_le_neg1), Constraint.new(c_ge_pos1)],
+    )
+    assert !r5.success, "infeasible problem must report success == false"
+
+    // Inverted bounds cleanly reports success == false
+    let r6 = optimization.slsqp(
+        Objective.new(quad_obj),
+        [0.0, 0.0],
+        bounds: [(5.0, 1.0), (0.0, 10.0)],
+    )
+    assert !r6.success, "inverted bounds must report success == false"
+
+    // Auto-AD constructors: Objective.with_ad & Constraint.with_ad (no manual grad wrappers needed!)
+    let r7 = optimization.slsqp(
+        Objective.with_ad(circle_obj),
+        [0.1, 0.5],
+        bounds: [(-5.0, 5.0), (-5.0, 5.0)],
+        ineq: [
+            Constraint.with_ad(con_circle),
+            Constraint.with_ad(con_halfspace, tol: 1e-8),
+        ],
+        options: SlsqpOptions { ftol: 1e-9, xtol: 1e-9, max_iter: 100 },
+    )
+    assert r7.success, "with_ad constructors failed"
+    assert abs(r7.x[0] - 0.5) < 1e-4 && abs(r7.x[1] - sqrt(1.75)) < 1e-4, "with_ad x mismatch"
+
+    0.0
+}
+"#;
+    let jit = compile_to_jit("std_optimization_slsqp.sci", src)
+        .expect("std.optimization SLSQP e2e should compile");
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    let res = jit.call_f64("run_tests").unwrap();
+    assert_eq!(res, 0.0);
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "std.optimization SLSQP execution must have zero RC leaks"
+    );
 }
 
 #[test]
@@ -2733,6 +2978,7 @@ fn main() {
 #[test]
 fn jit_and_aot_phase1_inline_ops_and_phase2_fused_broadcasts() {
     let src = r#"
+use std.ad
 struct Particle {
     pub x: float
     pub id: int
@@ -3434,6 +3680,7 @@ fn main() {
 #[test]
 fn jit_and_aot_inlined_mir_ops_fused_reductions_ad_and_zero_leaks() {
     let src = r#"
+use std.ad
 struct Node {
     tag: str,
     vals: Vec<float, ?>,

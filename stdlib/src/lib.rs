@@ -7,6 +7,7 @@
 
 pub use sciscript_linalg;
 pub use sciscript_ode;
+pub use sciscript_optimization;
 pub use sciscript_plot;
 pub use sciscript_rt;
 pub use sciscript_signal;
@@ -15,6 +16,7 @@ pub use sciscript_signal;
 pub const STDLIB_SOURCES: &[(&[&str], &str)] = &[
     (&["std", "consts"], include_str!("../consts/consts.sci")),
     (&["std", "ode"], include_str!("../ode/ode.sci")),
+    (&["std", "optimization"], include_str!("../optimization/optimization.sci")),
     (&["std", "parallel"], include_str!("../parallel/parallel.sci")),
     (&["std", "plot"], include_str!("../plot/plot.sci")),
     (&["std", "signal"], include_str!("../signal/signal.sci")),
@@ -31,6 +33,7 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
     let mut syms = Vec::new();
     syms.extend(sciscript_linalg::jit_symbols());
     syms.extend(sciscript_ode::jit_symbols());
+    syms.extend(sciscript_optimization::jit_symbols());
     syms.extend(sciscript_signal::jit_symbols());
     syms.extend(sciscript_plot::jit_symbols());
     syms

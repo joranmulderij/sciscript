@@ -28,6 +28,16 @@ thread_local! {
     static DEEPCOPY_MEMO: RefCell<Option<HashMap<usize, *mut RcHeader>>> = const { RefCell::new(None) };
 }
 
+mod ad;
+pub use ad::*;
+
+pub const RC_KIND_EXTERN: u8 = 0;
+pub const RC_KIND_VEC: u8 = 1;
+pub const RC_KIND_MAT: u8 = 2;
+pub const RC_KIND_STR: u8 = 3;
+pub const RC_KIND_TUPLE: u8 = 4;
+pub const RC_KIND_OBJ_VEC: u8 = 5;
+
 /// Intrusive header placed at offset 0 of every RC-managed runtime heap object.
 #[repr(C)]
 pub struct RcHeader {
@@ -35,17 +45,19 @@ pub struct RcHeader {
     drop_fn: DropFn,
     copy_fn: CopyFn,
     deepcopy_fn: CopyFn,
+    pub(crate) kind: u8,
 }
 
 impl RcHeader {
     #[inline]
-    pub fn new(drop_fn: DropFn, copy_fn: CopyFn, deepcopy_fn: CopyFn) -> Self {
+    pub fn new(drop_fn: DropFn, copy_fn: CopyFn, deepcopy_fn: CopyFn, kind: u8) -> Self {
         LIVE_OBJECTS.with(|c| c.set(c.get() + 1));
         Self {
             count: 1,
             drop_fn,
             copy_fn,
             deepcopy_fn,
+            kind,
         }
     }
 }
@@ -200,7 +212,7 @@ pub extern "C" fn sci_extern_wrap(raw: *mut u8, drop_fn: *const u8) -> *mut SciE
         Some(unsafe { std::mem::transmute::<*const u8, ExternDropFn>(drop_fn) })
     };
     Box::into_raw(Box::new(SciExtern {
-        hdr: RcHeader::new(sci_extern_drop, sci_extern_copy, sci_extern_copy),
+        hdr: RcHeader::new(sci_extern_drop, sci_extern_copy, sci_extern_copy, RC_KIND_EXTERN),
         raw,
         extern_drop,
     }))
@@ -268,7 +280,7 @@ impl SciVec {
         let len = md.len();
         let cap = md.capacity();
         Box::into_raw(Box::new(SciVec {
-            hdr: RcHeader::new(sci_vec_drop, sci_vec_copy_hdr, sci_vec_copy_hdr),
+            hdr: RcHeader::new(sci_vec_drop, sci_vec_copy_hdr, sci_vec_copy_hdr, RC_KIND_VEC),
             ptr,
             len,
             cap,
@@ -358,7 +370,7 @@ impl SciMat {
         let ptr = md.as_mut_ptr();
         let cap = md.capacity();
         Box::into_raw(Box::new(SciMat {
-            hdr: RcHeader::new(sci_mat_drop, sci_mat_copy_hdr, sci_mat_copy_hdr),
+            hdr: RcHeader::new(sci_mat_drop, sci_mat_copy_hdr, sci_mat_copy_hdr, RC_KIND_MAT),
             ptr,
             rows,
             cols,
@@ -440,7 +452,7 @@ unsafe extern "C" fn sci_str_copy_hdr(hdr: *mut RcHeader) -> *mut RcHeader {
 impl SciStr {
     pub fn from_string(data: String) -> *mut Self {
         Box::into_raw(Box::new(Self {
-            hdr: RcHeader::new(sci_str_drop, sci_str_copy_hdr, sci_str_copy_hdr),
+            hdr: RcHeader::new(sci_str_drop, sci_str_copy_hdr, sci_str_copy_hdr, RC_KIND_STR),
             data,
         }))
     }
@@ -587,7 +599,7 @@ impl SciTuple {
         let len = md.len();
         let slots_cap = md.capacity();
         Box::into_raw(Box::new(SciTuple {
-            hdr: RcHeader::new(sci_tuple_drop, sci_tuple_copy_hdr, sci_tuple_deepcopy_hdr),
+            hdr: RcHeader::new(sci_tuple_drop, sci_tuple_copy_hdr, sci_tuple_deepcopy_hdr, RC_KIND_TUPLE),
             slots_ptr,
             len,
             slots_cap,
@@ -3238,7 +3250,7 @@ impl SciObjVec {
         let len = md.len();
         let cap = md.capacity();
         Box::into_raw(Box::new(Self {
-            hdr: RcHeader::new(sci_obj_vec_drop, sci_obj_vec_copy_hdr, sci_obj_vec_deepcopy_hdr),
+            hdr: RcHeader::new(sci_obj_vec_drop, sci_obj_vec_copy_hdr, sci_obj_vec_deepcopy_hdr, RC_KIND_OBJ_VEC),
             ptr,
             len,
             cap,
@@ -3903,7 +3915,7 @@ pub extern "C" fn sci_rt_run_exit_hooks() {
 
 /// Core runtime symbols registered in Cranelift JIT (stdlib packages add their own via `sciscript-stdlib`).
 pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
-    vec![
+    let mut syms = vec![
         ("sci_retain", sci_retain as *const u8),
         ("sci_release", sci_release as *const u8),
         ("sci_oob_error", sci_oob_error as *const u8),
@@ -4102,5 +4114,7 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_str_from_str_vec", sci_str_from_str_vec as *const u8),
         ("sci_print_obj_vec", sci_print_obj_vec as *const u8),
         ("sci_str_from_obj_vec", sci_str_from_obj_vec as *const u8),
-    ]
+    ];
+    syms.extend(ad::ad_jit_symbols());
+    syms
 }

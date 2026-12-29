@@ -333,6 +333,198 @@ pub extern "C-unwind" fn sci_mat_inv(a: *mut SciMat) -> *mut SciMat {
     }
 }
 
+// ============================================================================
+// Forward-Mode AD (JVP) C ABI Exports for Dense Linear Algebra
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_ad_vec_dot(
+    a: *mut SciVec,
+    da: *mut SciVec,
+    b: *mut SciVec,
+    db: *mut SciVec,
+) -> f64 {
+    if a.is_null() || b.is_null() || (da.is_null() && db.is_null()) {
+        return 0.0;
+    }
+    let sa = unsafe { (*a).as_slice() };
+    let sb = unsafe { (*b).as_slice() };
+    let mut res = 0.0;
+    if !da.is_null() {
+        res += dot(unsafe { (*da).as_slice() }, sb);
+    }
+    if !db.is_null() {
+        res += dot(sa, unsafe { (*db).as_slice() });
+    }
+    res
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_ad_vec_norm(a: *mut SciVec, da: *mut SciVec) -> f64 {
+    if a.is_null() || da.is_null() {
+        return 0.0;
+    }
+    let sa = unsafe { (*a).as_slice() };
+    let n = norm(sa);
+    if n == 0.0 {
+        return 0.0;
+    }
+    dot(sa, unsafe { (*da).as_slice() }) / n
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_ad_mat_transpose(dm: *mut SciMat) -> *mut SciMat {
+    if dm.is_null() {
+        return std::ptr::null_mut();
+    }
+    sci_mat_transpose(dm)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_ad_mat_mul_vec(
+    m: *mut SciMat,
+    dm: *mut SciMat,
+    v: *mut SciVec,
+    dv: *mut SciVec,
+) -> *mut SciVec {
+    if m.is_null() || v.is_null() || (dm.is_null() && dv.is_null()) {
+        return std::ptr::null_mut();
+    }
+    let mm = unsafe { &*m };
+    let sv = unsafe { (*v).as_slice() };
+    let mut out = vec![0.0; mm.rows];
+    if !dm.is_null() {
+        let mdm = unsafe { &*dm };
+        let t1 = mat_mul_vec(mdm.rows, mdm.cols, mdm.as_slice(), sv);
+        for i in 0..out.len() {
+            out[i] += t1[i];
+        }
+    }
+    if !dv.is_null() {
+        let sdv = unsafe { (*dv).as_slice() };
+        let t2 = mat_mul_vec(mm.rows, mm.cols, mm.as_slice(), sdv);
+        for i in 0..out.len() {
+            out[i] += t2[i];
+        }
+    }
+    SciVec::from_vec(out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_ad_mat_mul_mat(
+    a: *mut SciMat,
+    da: *mut SciMat,
+    b: *mut SciMat,
+    db: *mut SciMat,
+) -> *mut SciMat {
+    if a.is_null() || b.is_null() || (da.is_null() && db.is_null()) {
+        return std::ptr::null_mut();
+    }
+    let ma = unsafe { &*a };
+    let mb = unsafe { &*b };
+    let mut out = vec![0.0; ma.rows * mb.cols];
+    if !da.is_null() {
+        let mda = unsafe { &*da };
+        let t1 = mat_mul_mat(mda.rows, mda.cols, mda.as_slice(), mb.rows, mb.cols, mb.as_slice());
+        for i in 0..out.len() {
+            out[i] += t1[i];
+        }
+    }
+    if !db.is_null() {
+        let mdb = unsafe { &*db };
+        let t2 = mat_mul_mat(ma.rows, ma.cols, ma.as_slice(), mdb.rows, mdb.cols, mdb.as_slice());
+        for i in 0..out.len() {
+            out[i] += t2[i];
+        }
+    }
+    SciMat::from_col_major(ma.rows, mb.cols, out)
+}
+
+/// Forward-mode derivative of `x = A \ b`:
+/// solves `A * dx = db - dA * x` reusing the already-computed primal solution `x`.
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_ad_mat_solve(
+    a: *mut SciMat,
+    da: *mut SciMat,
+    b: *mut SciVec,
+    db: *mut SciVec,
+    x: *mut SciVec,
+) -> *mut SciVec {
+    if a.is_null() || b.is_null() || x.is_null() || (da.is_null() && db.is_null()) {
+        return std::ptr::null_mut();
+    }
+    let ma = unsafe { &*a };
+    let n = ma.rows;
+    let mut rhs = if db.is_null() {
+        vec![0.0; n]
+    } else {
+        unsafe { (*db).as_slice().to_vec() }
+    };
+    if !da.is_null() {
+        let mda = unsafe { &*da };
+        let sx = unsafe { (*x).as_slice() };
+        let da_x = mat_mul_vec(mda.rows, mda.cols, mda.as_slice(), sx);
+        for i in 0..n {
+            rhs[i] -= da_x[i];
+        }
+    }
+    match solve_lu(n, ma.as_slice(), &rhs) {
+        Ok(dx) => SciVec::from_vec(dx),
+        Err(msg) => {
+            sci_runtime_error(&format!("linear solve tangent failed: {msg}"));
+            SciVec::from_vec(vec![0.0; n])
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_ad_mat_trace(da: *mut SciMat) -> f64 {
+    if da.is_null() {
+        return 0.0;
+    }
+    sci_mat_trace(da)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_ad_mat_det(a: *mut SciMat, da: *mut SciMat) -> f64 {
+    if a.is_null() || da.is_null() {
+        return 0.0;
+    }
+    let ma = unsafe { &*a };
+    let mda = unsafe { &*da };
+    let n = ma.rows;
+    if n == 0 || ma.rows != ma.cols {
+        return 0.0;
+    }
+    let Ok(d) = det(n, ma.as_slice()) else {
+        return 0.0;
+    };
+    let Ok(a_inv) = inv(n, ma.as_slice()) else {
+        return 0.0;
+    };
+    let prod = mat_mul_mat(n, n, &a_inv, n, n, mda.as_slice());
+    let tr = trace(n, n, &prod).unwrap_or(0.0);
+    d * tr
+}
+
+/// Forward-mode derivative of `inv(A)` reusing the already-computed primal `a_inv`:
+/// `d(A^{-1}) = -A^{-1} * dA * A^{-1}`.
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_ad_mat_inv(a_inv: *mut SciMat, da: *mut SciMat) -> *mut SciMat {
+    if a_inv.is_null() || da.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mi = unsafe { &*a_inv };
+    let mda = unsafe { &*da };
+    let n = mi.rows;
+    let tmp = mat_mul_mat(n, n, mi.as_slice(), n, n, mda.as_slice());
+    let mut out = mat_mul_mat(n, n, &tmp, n, n, mi.as_slice());
+    for v in &mut out {
+        *v = -*v;
+    }
+    SciMat::from_col_major(n, n, out)
+}
+
 pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
     vec![
         ("sci_vec_dot", sci_vec_dot as *const u8),
@@ -344,5 +536,14 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_mat_trace", sci_mat_trace as *const u8),
         ("sci_mat_det", sci_mat_det as *const u8),
         ("sci_mat_inv", sci_mat_inv as *const u8),
+        ("sci_ad_vec_dot", sci_ad_vec_dot as *const u8),
+        ("sci_ad_vec_norm", sci_ad_vec_norm as *const u8),
+        ("sci_ad_mat_transpose", sci_ad_mat_transpose as *const u8),
+        ("sci_ad_mat_mul_vec", sci_ad_mat_mul_vec as *const u8),
+        ("sci_ad_mat_mul_mat", sci_ad_mat_mul_mat as *const u8),
+        ("sci_ad_mat_solve", sci_ad_mat_solve as *const u8),
+        ("sci_ad_mat_trace", sci_ad_mat_trace as *const u8),
+        ("sci_ad_mat_det", sci_ad_mat_det as *const u8),
+        ("sci_ad_mat_inv", sci_ad_mat_inv as *const u8),
     ]
 }

@@ -1177,6 +1177,7 @@ fn broadcast_matrices_builtins_and_autodiff_validation() {
     // Valid scalar-op-vec, mat-op-mat broadcast, cross, ones/zeros/linspace, ad.deriv/ad.grad
     assert_ok(
         r#"
+use std.ad
 fn f(x: float) -> float = sin(x)
 fn g(v: Vec<float, 2>) -> float = dot(v, v)
 fn main() {
@@ -1224,8 +1225,8 @@ fn main() {
     assert_errors("fn main() { let _ = sum(42) }", "Vec");
     assert_errors("fn main() { let _ = dot([1.0, 2.0], [1.0, 2.0, 3.0]) }", "shape");
     // ad.deriv / ad.grad error validation
-    assert_errors("fn main() { let _ = ad.deriv(123, 1.0) }", "function");
-    assert_errors("fn f(x: float) -> float = x\nfn main() { let _ = ad.deriv(f) }", "argument");
+    assert_errors("use std.ad\nfn main() { let _ = ad.deriv(123, 1.0) }", "function");
+    assert_errors("use std.ad\nfn f(x: float) -> float = x\nfn main() { let _ = ad.deriv(f) }", "argument");
 }
 
 #[test]
@@ -1802,6 +1803,7 @@ fn autodiff_rejects_non_differentiable_targets_and_bodies() {
     // 1. Extern function passed directly to ad.deriv
     assert_errors(
         r#"
+use std.ad
 @link_name("sci_floor")
 extern "C" fn raw_floor(x: float) -> float
 
@@ -1815,6 +1817,7 @@ fn main() {
     // 2. Function-typed parameter passed to ad.deriv
     assert_errors(
         r#"
+use std.ad
 fn apply(f: fn(float) -> float, x: float) -> float {
     ad.deriv(f, x)
 }
@@ -1825,6 +1828,7 @@ fn apply(f: fn(float) -> float, x: float) -> float {
     // 3. Local variable aliasing a top-level function
     assert_errors(
         r#"
+use std.ad
 fn sq(x: float) -> float = x * x
 fn main() {
     let g = sq
@@ -1837,6 +1841,7 @@ fn main() {
     // 4. Inline closure passed to ad.deriv
     assert_errors(
         r#"
+use std.ad
 fn main() {
     let _ = ad.deriv(|x: float| -> float { x * x }, 2.0)
 }
@@ -1847,6 +1852,7 @@ fn main() {
     // 5. Wrong parameter count or non-scalar parameter/return types
     assert_errors(
         r#"
+use std.ad
 fn two(x: float, y: float) -> float = x + y
 fn main() { let _ = ad.deriv(two, 1.0) }
 "#,
@@ -1854,6 +1860,7 @@ fn main() { let _ = ad.deriv(two, 1.0) }
     );
     assert_errors(
         r#"
+use std.ad
 fn zero() -> float = 1.0
 fn main() { let _ = ad.deriv(zero, 1.0) }
 "#,
@@ -1861,6 +1868,7 @@ fn main() { let _ = ad.deriv(zero, 1.0) }
     );
     assert_errors(
         r#"
+use std.ad
 fn takes_vec(v: Vec<float, 2>) -> float = dot(v, v)
 fn main() { let _ = ad.deriv(takes_vec, [1.0, 2.0]) }
 "#,
@@ -1868,6 +1876,7 @@ fn main() { let _ = ad.deriv(takes_vec, [1.0, 2.0]) }
     );
     assert_errors(
         r#"
+use std.ad
 fn ret_int(x: float) -> int = 1
 fn main() { let _ = ad.deriv(ret_int, 1.0) }
 "#,
@@ -1875,6 +1884,7 @@ fn main() { let _ = ad.deriv(ret_int, 1.0) }
     );
     assert_errors(
         r#"
+use std.ad
 fn ret_void(x: float) {}
 fn main() { let _ = ad.deriv(ret_void, 1.0) }
 "#,
@@ -1882,6 +1892,7 @@ fn main() { let _ = ad.deriv(ret_void, 1.0) }
     );
     assert_errors(
         r#"
+use std.ad
 fn gen_id<T>(x: float) -> float = x
 fn main() { let _ = ad.deriv(gen_id, 1.0) }
 "#,
@@ -1891,6 +1902,7 @@ fn main() { let _ = ad.deriv(gen_id, 1.0) }
     // 6. Non-differentiable builtins (floor, ceil, round) on active x
     assert_errors(
         r#"
+use std.ad
 fn f(x: float) -> float = floor(x)
 fn main() { let _ = ad.deriv(f, 1.5) }
 "#,
@@ -1898,6 +1910,7 @@ fn main() { let _ = ad.deriv(f, 1.5) }
     );
     assert_errors(
         r#"
+use std.ad
 fn f(x: float) -> float = ceil(x) + 1.0
 fn main() { let _ = ad.deriv(f, 1.5) }
 "#,
@@ -1905,6 +1918,7 @@ fn main() { let _ = ad.deriv(f, 1.5) }
     );
     assert_errors(
         r#"
+use std.ad
 fn f(x: float) -> float = round(x)
 fn main() { let _ = ad.deriv(f, 1.5) }
 "#,
@@ -1914,6 +1928,7 @@ fn main() { let _ = ad.deriv(f, 1.5) }
     // 7. Extern function called inside f with active x
     assert_errors(
         r#"
+use std.ad
 @link_name("sci_floor")
 extern "C" fn raw_floor(x: float) -> float
 fn f(x: float) -> float = raw_floor(x) * 2.0
@@ -1922,19 +1937,20 @@ fn main() { let _ = ad.deriv(f, 1.5) }
         "E0211",
     );
 
-    // 8. Helper user function called with active x
-    assert_errors(
+    // 8. Helper user function, structs, container mutation, and comprehensions are now differentiable!
+    assert_ok(
         r#"
+use std.ad
 fn helper(u: float) -> float = u * u
 fn f(x: float) -> float = helper(x)
 fn main() { let _ = ad.deriv(f, 2.0) }
 "#,
-        "E0211",
     );
 
     // 9. Remainder operator `%` and cast to `int` on active x
     assert_errors(
         r#"
+use std.ad
 fn f(x: float) -> float = x % 2.0
 fn main() { let _ = ad.deriv(f, 3.5) }
 "#,
@@ -1942,6 +1958,7 @@ fn main() { let _ = ad.deriv(f, 3.5) }
     );
     assert_errors(
         r#"
+use std.ad
 fn f(x: float) -> float {
     let n = x as int
     return n as float
@@ -1954,6 +1971,7 @@ fn main() { let _ = ad.deriv(f, 3.5) }
     // 10. Pipe into non-differentiable builtin
     assert_errors(
         r#"
+use std.ad
 fn f(x: float) -> float = x |> floor
 fn main() { let _ = ad.deriv(f, 1.5) }
 "#,
@@ -1963,6 +1981,7 @@ fn main() { let _ = ad.deriv(f, 1.5) }
     // 11. Loop-carried indirect activity into a non-differentiable call
     assert_errors(
         r#"
+use std.ad
 fn f(x: float) -> float {
     var a = 0.0
     var b = 0.0
@@ -1977,9 +1996,10 @@ fn main() { let _ = ad.deriv(f, 1.5) }
         "E0211",
     );
 
-    // 12. Composite values & container mutation with active x
-    assert_errors(
+    // 12. Composite values & container mutation with active x are now differentiable!
+    assert_ok(
         r#"
+use std.ad
 struct Boxed { v: float }
 fn f(x: float) -> float {
     let b = Boxed { v: x }
@@ -1987,10 +2007,10 @@ fn f(x: float) -> float {
 }
 fn main() { let _ = ad.deriv(f, 1.0) }
 "#,
-        "E0211",
     );
-    assert_errors(
+    assert_ok(
         r#"
+use std.ad
 fn f(x: float) -> float {
     var v = [0.0]
     v[0] = x
@@ -1998,16 +2018,26 @@ fn f(x: float) -> float {
 }
 fn main() { let _ = ad.deriv(f, 1.0) }
 "#,
-        "E0211",
+    );
+    assert_ok(
+        r#"
+use std.ad
+fn g(v: Vec<float, 2>) -> float = dot(v, v)
+fn main() {
+    let _ = ad.grad(g, [1.0, 2.0])
+    let _ = ad.value_and_grad(g, [1.0, 2.0])
+    let _ = ad.stop_grad([1.0, 2.0])
+}
+"#,
     );
 
     // 13. ad.grad arity and non-function validation
     assert_errors(
-        "fn main() { let _ = ad.grad(123, [1.0]) }",
+        "use std.ad\nfn main() { let _ = ad.grad(123, [1.0]) }",
         "function",
     );
     assert_errors(
-        "fn g(v: Vec<float, 2>) -> float = dot(v, v)\nfn main() { let _ = ad.grad(g) }",
+        "use std.ad\nfn g(v: Vec<float, 2>) -> float = dot(v, v)\nfn main() { let _ = ad.grad(g) }",
         "argument",
     );
 
@@ -2015,6 +2045,7 @@ fn main() { let _ = ad.deriv(f, 1.0) }
     // forward references, loops, branches, constants, inactive floor/helper calls, print, pipe
     assert_ok(
         r#"
+use std.ad
 fn main() {
     let _ = ad.deriv(loop_fn, 0.5)
     let _ = ad.deriv(branch_fn, 0.5)
@@ -2148,17 +2179,23 @@ fn main() {
         "inside a loop",
     );
 
-    // `ad.deriv` still rejects comprehensions that depend on the differentiation variable
+    // `ad` is not in the implicit prelude and must be imported via `use std.ad`
     assert_errors(
+        "fn sq(x: float) -> float = x * x\nfn main() { let _ = ad.deriv(sq, 2.0) }",
+        "E0202",
+    );
+
+    // `ad.deriv` now supports comprehensions that depend on the differentiation variable
+    assert_ok(
         r#"
-fn bad_comp(x: float) -> float {
+use std.ad
+fn good_comp(x: float) -> float {
     let v = [for i in 0..3 { x * (i as float) }]
     sum(v)
 }
 fn main() {
-    let _ = ad.deriv(bad_comp, 1.0)
+    let _ = ad.deriv(good_comp, 1.0)
 }
 "#,
-        "comprehensions with dependent values",
     );
 }

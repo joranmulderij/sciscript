@@ -3,6 +3,9 @@
 // Run with:
 //   sciscript test examples/nonlinear_fem/nonlinear_fem_test.sci
 
+use std.ad
+use std.optimization
+use std.optimization.{Objective, Constraint, SlsqpOptions}
 use elements.util
 use elements.elements.{ElementBehavior}
 use model.{Model, Node, Element}
@@ -328,4 +331,131 @@ fn test_global_residual_jacobian_finite_difference() {
             assert_rel_close(J[row, col], fd, 1e-5, 1e-5, "global Jacobian FD mismatch")
         }
     }
+}
+
+fn ad_cantilever_model(w: float, ht: float, span: float, load_y: float) -> Model {
+    let E = 210.0e9
+    let G = E / (2.0 * (1.0 + 0.3))
+    let beam = ElementBehavior.RectFlexBeam(
+        E: E,
+        G: G,
+        width: w,
+        height: ht,
+        density: 7850.0,
+    )
+    Model.new(
+        [
+            Node.new(0.0, 0.0, fix_pos: true, fix_rot: true, label: "root"),
+            Node.new(span, 0.0, fy: load_y, label: "tip"),
+        ],
+        [
+            Element.by_label("root", "tip", beam, nbeams: 4),
+        ],
+    )
+}
+
+fn ad_cantilever_tip_y(params: Vec<float, 4>) -> float {
+    let m = ad_cantilever_model(params[0], params[1], params[2], params[3])
+    let fem = Solver.new(m)
+    let out = fem.solve(SolverOptions {
+        max_iterations: 15,
+        tolerance: 1.0e-10,
+        load_steps: 6,
+        silent: true,
+    })
+    out.last_step().get_node_by_label("tip").y
+}
+
+fn ad_cantilever_root_stress(params: Vec<float, 2>) -> float {
+    let m = ad_cantilever_model(params[0], params[1], 1.0, -500.0)
+    let fem = Solver.new(m)
+    let out = fem.solve(SolverOptions {
+        max_iterations: 15,
+        tolerance: 1.0e-10,
+        load_steps: 6,
+        silent: true,
+    })
+    out.last_step().elements[0].get_stress_at(0.0)
+}
+
+fn ad_cantilever_mass_wrt_h(ht: float) -> float {
+    ad_cantilever_model(0.02, ht, 1.0, -500.0).mass()
+}
+
+@test
+fn test_ad_analytical_gradients_vs_finite_differences() {
+    // 1. Model.mass derivative via ad.deriv & ad.value_and_deriv
+    let (mass_val, dmass_dh) = ad.value_and_deriv(ad_cantilever_mass_wrt_h, 0.015)
+    assert_close(mass_val, 7850.0 * 0.02 * 0.015 * 1.0, 1e-12, "mass primal")
+    assert_close(dmass_dh, 7850.0 * 0.02 * 1.0, 1e-12, "dmass/dh exact")
+
+    // 2. Nonlinear large-deflection cantilever tip_y gradient wrt [width, height, span, load_y]
+    let p4: Vec<float, 4> = [0.02, 0.012, 1.0, -500.0]
+    let (ty_val, g_ty) = ad.value_and_grad(ad_cantilever_tip_y, p4)
+    assert_close(ty_val, ad_cantilever_tip_y(p4), 1e-12, "tip_y primal")
+
+    let steps: Vec<float, 4> = [1e-6, 1e-6, 1e-5, 1e-3]
+    for i in 0..4 {
+        var pp = copy(p4)
+        var pm = copy(p4)
+        pp[i] += steps[i]
+        pm[i] -= steps[i]
+        let fd = (ad_cantilever_tip_y(pp) - ad_cantilever_tip_y(pm)) / (2.0 * steps[i])
+        assert_rel_close(g_ty[i], fd, 1e-5, 1e-7, "tip_y grad vs FD")
+    }
+
+    // 3. Nonlinear root von Mises stress gradient wrt [width, height]
+    let p2: Vec<float, 2> = [0.02, 0.015]
+    let g_vm = ad.grad(ad_cantilever_root_stress, p2)
+    let h = 1e-6
+    for i in 0..2 {
+        var pp = copy(p2)
+        var pm = copy(p2)
+        pp[i] += h
+        pm[i] -= h
+        let fd = (ad_cantilever_root_stress(pp) - ad_cantilever_root_stress(pm)) / (2.0 * h)
+        assert_rel_close(g_vm[i], fd, 1e-5, 1e-2, "root von Mises stress grad vs FD")
+    }
+}
+
+fn opt_beam_mass_mm(x: Vec<float, ?>) -> float {
+    ad_cantilever_model(x[0] * 1.0e-3, x[1] * 1.0e-3, 1.0, -500.0).mass()
+}
+fn opt_beam_mass_grad_mm(x: Vec<float, ?>) -> Vec<float, ?> = ad.grad(opt_beam_mass_mm, x)
+
+fn opt_beam_defl_con_mm(x: Vec<float, ?>) -> float {
+    let m = ad_cantilever_model(x[0] * 1.0e-3, x[1] * 1.0e-3, 1.0, -500.0)
+    let fem = Solver.new(m)
+    let out = fem.solve(SolverOptions { max_iterations: 15, tolerance: 1.0e-9, load_steps: 5, silent: true })
+    (-out.last_step().get_node_by_label("tip").y) / 0.10 - 1.0
+}
+fn opt_beam_defl_grad_mm(x: Vec<float, ?>) -> Vec<float, ?> = ad.grad(opt_beam_defl_con_mm, x)
+
+fn opt_beam_stress_con_mm(x: Vec<float, ?>) -> float {
+    let m = ad_cantilever_model(x[0] * 1.0e-3, x[1] * 1.0e-3, 1.0, -500.0)
+    let fem = Solver.new(m)
+    let out = fem.solve(SolverOptions { max_iterations: 15, tolerance: 1.0e-9, load_steps: 5, silent: true })
+    out.last_step().elements[0].get_stress_at(0.0) / 250.0e6 - 1.0
+}
+fn opt_beam_stress_grad_mm(x: Vec<float, ?>) -> Vec<float, ?> = ad.grad(opt_beam_stress_con_mm, x)
+
+@test
+fn test_slsqp_nonlinear_fem_mass_optimization() {
+    let res = optimization.slsqp(
+        Objective { func: opt_beam_mass_mm, grad: Some(opt_beam_mass_grad_mm) },
+        [25.0, 25.0],
+        bounds: [(8.0, 100.0), (8.0, 100.0)],
+        ineq: [
+            Constraint { func: opt_beam_defl_con_mm, grad: Some(opt_beam_defl_grad_mm) },
+            Constraint { func: opt_beam_stress_con_mm, grad: Some(opt_beam_stress_grad_mm) },
+        ],
+        options: SlsqpOptions { ftol: 1.0e-8, xtol: 1.0e-8, max_iter: 100 },
+    )
+    assert res.success, "SLSQP nonlinear FEM optimization failed"
+    // Optimal width hits lower bound 8 mm; stress constraint is active at 250 MPa; deflection stays well below 100 mm
+    assert_close(res.x[0], 8.0, 1e-3, "optimal width should hit lower bound 8 mm")
+    assert opt_beam_defl_con_mm(res.x) <= 1e-5, "deflection constraint violated"
+    assert opt_beam_stress_con_mm(res.x) <= 1e-5, "stress constraint violated"
+    assert abs(opt_beam_stress_con_mm(res.x)) < 1e-4, "stress constraint should be active at optimum"
+    assert res.fun < 2.5, "optimized mass should be below 2.5 kg"
 }

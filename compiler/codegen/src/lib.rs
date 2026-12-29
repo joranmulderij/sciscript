@@ -672,7 +672,7 @@ fn emit_inst<M: Module>(
             let v = builder.ins().iconst(ptr_ty, 0);
             def_v(builder, *dst, v);
         }
-        MirInst::Copy { dst, src } => {
+        MirInst::Copy { dst, src } | MirInst::StopGrad { dst, src } => {
             let v = use_v(builder, *src);
             def_v(builder, *dst, v);
         }

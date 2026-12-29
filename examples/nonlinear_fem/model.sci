@@ -134,4 +134,16 @@ impl Model {
     pub fn get_node_by_label(self, label: str) -> Node {
         self.nodes[self.resolve_node_index(NodeRef.Label(label))]
     }
+
+    /// Returns the total mass of all elements in the model.
+    pub fn mass(self) -> float {
+        var total = 0.0
+        for el in self.elements {
+            let n1 = self.nodes[self.resolve_node_index(el.node1)]
+            let n2 = self.nodes[self.resolve_node_index(el.node2)]
+            let L0 = hypot(n2.x - n1.x, n2.y - n1.y)
+            total = total + el.properties.mass(L0)
+        }
+        total
+    }
 }

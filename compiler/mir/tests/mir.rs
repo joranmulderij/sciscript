@@ -133,6 +133,7 @@ fn work(k: int) -> float {
 fn synthesizes_forward_ad_for_unary_binary_pow_and_rt_math() {
     let mir = lower_src(
         r#"
+use std.ad
 fn combo(x: float) -> float {
     tan(x) + abs(x) + 2.0^x + tanh(x) + atan(x) + log10(x) + log2(x) + sinh(x) + cosh(x)
 }
@@ -369,8 +370,9 @@ fn main() {
 
 #[test]
 fn mir_ad_checked_rejects_unlowerable_and_non_differentiable_ir() {
-    // 1. `ad.grad` type-checks in `ty`, but MIR must emit an error diagnostic instead of silently dropping it.
+    // 1. `ad.grad` lowers cleanly and synthesizes both `g__jvp` and `g__grad`
     let src = r#"
+use std.ad
 fn g(v: Vec<float, 2>) -> float = dot(v, v)
 fn main() {
     let _ = ad.grad(g, [1.0, 2.0])
@@ -380,11 +382,13 @@ fn main() {
     assert!(!p_diags.has_errors());
     let (checked, t_diags) = sciscript_ty::check(&prog);
     assert!(!t_diags.has_errors());
-    let (_mir, mir_diags) = lower_program_checked(&prog, &checked);
+    let (mir, mir_diags) = lower_program_checked(&prog, &checked);
     assert!(
-        mir_diags.has_errors(),
-        "expected MIR diagnostic for unsupported `ad.grad`"
+        !mir_diags.has_errors(),
+        "expected `ad.grad` to lower cleanly, got diagnostics: {mir_diags:?}"
     );
+    assert!(mir.functions.iter().any(|f| f.name == "g__jvp"));
+    assert!(mir.functions.iter().any(|f| f.name == "g__grad"));
 
     // 2. `synthesize_forward_ad_checked` rejects wrong arity / non-F64 signature
     let bad_arity = MirFunction {
@@ -530,6 +534,7 @@ fn main() {
 fn phase1_inlines_vec_mat_struct_and_enum_ops_and_supports_inactive_ad_reads() {
     let mir = lower_src(
         r#"
+use std.ad
 struct Cfg {
     pub k: float
     pub n: int

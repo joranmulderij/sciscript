@@ -1,10 +1,16 @@
 // Domain-specific math helpers for the nonlinear FEM solver.
 
 /// Wraps an angle in radians into `[-PI, PI)` matching Python's `(a + pi) % (2*pi) - pi`.
+/// Written without `floor` so forward-mode AD preserves the exact local derivative `da/dangle = 1`.
 pub fn wrap_angle(angle: float) -> float {
-    let shifted = angle + PI
-    let turns = floor(shifted / TAU)
-    (shifted - turns * TAU) - PI
+    var a = angle
+    while a >= PI {
+        a -= TAU
+    }
+    while a < -PI {
+        a += TAU
+    }
+    a
 }
 
 /// One Newton-Raphson polishing pass on a real root of `a*y^3 + b*y^2 + c*y + d = 0`.

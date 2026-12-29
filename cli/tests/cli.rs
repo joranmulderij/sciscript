@@ -66,7 +66,7 @@ fn cli_run_valid_and_error_scripts() {
     let bad = dir.join("err.sci");
     std::fs::write(
         &good,
-        "fn sq(x: float) -> float = x^2\nfn main() { print(\"d=${ad.deriv(sq, 5.0):.1f}\") }\n",
+        "use std.ad\nfn sq(x: float) -> float = x^2\nfn main() { print(\"d=${ad.deriv(sq, 5.0):.1f}\") }\n",
     )
     .unwrap();
     std::fs::write(&bad, "fn main() { let x = 1 + \"bad\" }\n").unwrap();

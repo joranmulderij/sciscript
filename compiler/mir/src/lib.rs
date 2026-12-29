@@ -1,6 +1,9 @@
 //! Mid-level Intermediate Representation (MIR), physical unit erasure,
 //! and compiler-native Forward-Mode Automatic Differentiation (dual numbers).
 
+mod ad;
+pub use ad::{AdRequestKind, synthesize_forward_ad_checked};
+
 use std::collections::HashSet;
 
 use indexmap::IndexMap;
@@ -118,6 +121,8 @@ pub enum MirInst {
     ConstBool { dst: LocalId, val: bool },
     ConstNull { dst: LocalId },
     Copy { dst: LocalId, src: LocalId },
+    /// Identity in primal execution; zeroes tangent in Forward-Mode AD (`ad.stop_grad`).
+    StopGrad { dst: LocalId, src: LocalId },
     Retain { src: LocalId },
     Release { src: LocalId },
     Unary { dst: LocalId, op: MirUnaryOp, src: LocalId },
@@ -899,32 +904,9 @@ pub fn lower_program_with_packages_checked(
         }
     }
 
-    // 5. Run Forward-Mode Automatic Differentiation MIR pass for every requested `ad.deriv(fn)`!
+    // 5. Run interprocedural Forward-Mode Automatic Differentiation MIR pass for every AD request!
     let ad_reqs = std::mem::take(&mut ctx.ad_requests);
-    for (target_fn, jvp_name, call_span) in ad_reqs {
-        if let Some(orig) = ctx.functions.iter().find(|f| f.name == target_fn).cloned() {
-            match synthesize_forward_ad_checked(&orig, &jvp_name) {
-                Ok(jvp_fn) => ctx.functions.push(jvp_fn),
-                Err(reason) => {
-                    ctx.diags.push(
-                        Diagnostic::error(format!(
-                            "cannot synthesize analytical derivative for `{target_fn}`: {reason}"
-                        ))
-                        .with_code("E0211")
-                        .with_label(call_span, "non-differentiable target"),
-                    );
-                }
-            }
-        } else {
-            ctx.diags.push(
-                Diagnostic::error(format!(
-                    "cannot synthesize analytical derivative for `{target_fn}`: function body is not available in MIR"
-                ))
-                .with_code("E0211")
-                .with_label(call_span, "no MIR body available for `ad.deriv`"),
-            );
-        }
-    }
+    ad::run_ad_pass(&mut ctx.functions, ad_reqs, &mut ctx.diags);
 
     // 6. Insert deterministic reference counting (`Retain` / `Release`) across all MIR functions.
     for func in &mut ctx.functions {
@@ -1038,7 +1020,7 @@ struct LowerCtx<'a> {
     checked: &'a CheckedProgram,
     strings: Vec<String>,
     functions: Vec<MirFunction>,
-    ad_requests: Vec<(String, String, Span)>,
+    ad_requests: Vec<(AdRequestKind, String, String, Span)>,
     diags: DiagBag,
     user_fns: IndexMap<String, LoweredFnSig>,
     pkg_fns: IndexMap<(String, String), LoweredFnSig>,
@@ -1064,13 +1046,22 @@ impl<'a> LowerCtx<'a> {
         id
     }
 
-    fn request_jvp(&mut self, fn_name: &str, span: Span) -> String {
-        let jvp_name = format!("{fn_name}__jvp");
-        if !self.ad_requests.iter().any(|(_, j, _)| j == &jvp_name) {
+    fn request_ad(&mut self, kind: AdRequestKind, fn_name: &str, span: Span) -> String {
+        let out_name = match kind {
+            AdRequestKind::Deriv => format!("{fn_name}__jvp"),
+            AdRequestKind::ValueAndDeriv => format!("{fn_name}__jvp_pair"),
+            AdRequestKind::Grad => format!("{fn_name}__grad"),
+            AdRequestKind::ValueAndGrad => format!("{fn_name}__value_and_grad"),
+        };
+        if !self
+            .ad_requests
+            .iter()
+            .any(|(k, _, out, _)| *k == kind && out == &out_name)
+        {
             self.ad_requests
-                .push((fn_name.to_string(), jvp_name.clone(), span));
+                .push((kind, fn_name.to_string(), out_name.clone(), span));
         }
-        jvp_name
+        out_name
     }
 
     fn extern_drop_sym(&self, ty: &Ty) -> Option<String> {
@@ -1696,6 +1687,115 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 .get(&(span.start, span.end))
                 .cloned()
         }
+    }
+
+    fn try_lower_opt_with_ad(
+        &mut self,
+        tname: &str,
+        method_name: &str,
+        args: &[CallArg],
+        span: Span,
+        inferred_ty: &Ty,
+    ) -> Option<(LocalId, Ty)> {
+        if method_name != "with_ad" || !matches!(tname, "Objective" | "Constraint") {
+            return None;
+        }
+        let func_arg = args
+            .iter()
+            .find(|a| a.name.as_deref() == Some("func"))
+            .or_else(|| args.first())?;
+        let ExprKind::Ident(fn_name) = &func_arg.value.kind else {
+            return None;
+        };
+
+        let grad_name = self
+            .ctx
+            .request_ad(AdRequestKind::Grad, fn_name, span);
+
+        let func_ptr = self.new_local(MirTy::RawPtr);
+        self.emit(MirInst::FnAddr {
+            dst: func_ptr,
+            name: fn_name.clone(),
+        });
+        let grad_ptr = self.new_local(MirTy::RawPtr);
+        self.emit(MirInst::FnAddr {
+            dst: grad_ptr,
+            name: grad_name,
+        });
+
+        // Build `Some(grad_ptr)` as 2-slot SciTuple `[1i64, grad_ptr]`
+        let two = self.new_local(MirTy::I64);
+        self.emit(MirInst::ConstInt { dst: two, val: 2 });
+        let grad_opt = self.new_local(MirTy::Ptr);
+        self.emit(MirInst::RuntimeCall {
+            dst: Some(grad_opt),
+            symbol: "sci_tuple_new".into(),
+            args: vec![two],
+            ret_ty: MirTy::Ptr,
+        });
+        let one = self.new_local(MirTy::I64);
+        self.emit(MirInst::ConstInt { dst: one, val: 1 });
+        self.emit(MirInst::TupleSetScalar {
+            tup: grad_opt,
+            idx: 0,
+            val: one,
+            ty: MirTy::I64,
+        });
+        self.emit(MirInst::TupleSetScalar {
+            tup: grad_opt,
+            idx: 1,
+            val: grad_ptr,
+            ty: MirTy::RawPtr,
+        });
+
+        let n_slots = if tname == "Objective" { 2 } else { 3 };
+        let len_loc = self.new_local(MirTy::I64);
+        self.emit(MirInst::ConstInt {
+            dst: len_loc,
+            val: n_slots,
+        });
+        let obj = self.new_local(MirTy::Ptr);
+        self.emit(MirInst::RuntimeCall {
+            dst: Some(obj),
+            symbol: "sci_tuple_new".into(),
+            args: vec![len_loc],
+            ret_ty: MirTy::Ptr,
+        });
+        self.emit(MirInst::TupleSetScalar {
+            tup: obj,
+            idx: 0,
+            val: func_ptr,
+            ty: MirTy::RawPtr,
+        });
+        self.emit(MirInst::RuntimeCall {
+            dst: None,
+            symbol: "sci_tuple_set_ptr".into(),
+            args: vec![obj, one, grad_opt],
+            ret_ty: MirTy::Void,
+        });
+
+        if tname == "Constraint" {
+            let tol_arg = args
+                .iter()
+                .find(|a| a.name.as_deref() == Some("tol"))
+                .or_else(|| args.get(1));
+            let tol_val = if let Some(ta) = tol_arg {
+                let (v, vt) = self.lower_expr(&ta.value)?;
+                self.ensure_f64(v, &vt)
+            } else {
+                let d = self.new_local(MirTy::F64);
+                self.emit(MirInst::ConstFloat { dst: d, val: 1e-8 });
+                d
+            };
+            self.emit(MirInst::TupleSetScalar {
+                tup: obj,
+                idx: 2,
+                val: tol_val,
+                ty: MirTy::F64,
+            });
+        }
+
+        Some((obj, inferred_ty.clone()))
     }
 
     fn resolve_mod_canonical(&self, name: &str) -> Option<String> {
@@ -6691,45 +6791,147 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             }
         }
 
-        // Module & method calls (`ad.deriv`, `<pkg>.<fn>`, `<recv>.<method>`)
+        // Module & method calls (`ad.*`, `<pkg>.<fn>`, `<recv>.<method>`)
         if let ExprKind::Field { target, name, .. } = &callee.kind {
             if let ExprKind::Ident(m) = &target.kind {
-                // Compiler-intrinsic `ad.deriv(f, x)` -> invokes synthesized `f__jvp(x, 1.0)`
-                if m == "ad" && name == "deriv" {
-                    if args.len() == 2 {
-                        if let ExprKind::Ident(fn_name) = &args[0].value.kind {
-                            let jvp_name = self.ctx.request_jvp(fn_name, callee.span);
-                            let (x, xt) = self.lower_expr(&args[1].value)?;
-                            let xf = self.ensure_f64(x, &xt);
-                            let one = self.new_local(MirTy::F64);
-                            self.emit(MirInst::ConstFloat { dst: one, val: 1.0 });
-                            let dst = self.new_local(MirTy::F64);
-                            self.emit(MirInst::Call {
-                                dst: Some(dst),
-                                callee: jvp_name,
-                                args: vec![xf, one],
-                            });
-                            return Some((dst, inferred_ty));
+                let is_ad_mod =
+                    m == "ad" || self.resolve_mod_canonical(m).as_deref() == Some("ad");
+                if is_ad_mod {
+                    match name.as_str() {
+                        // `ad.stop_grad(x)`: identity in primal, zeroes tangent in AD
+                        "stop_grad" => {
+                            if args.len() == 1 {
+                                let (val, vt) = self.lower_expr(&args[0].value)?;
+                                let mty = self.locals[val.0 as usize];
+                                if mty == MirTy::Void {
+                                    return None;
+                                }
+                                let dst = self.new_local(mty);
+                                self.emit(MirInst::StopGrad { dst, src: val });
+                                return Some((dst, vt));
+                            }
+                            return None;
                         }
+                        // `ad.deriv(f, x)` -> invokes synthesized `f__jvp(x, 1.0)`
+                        "deriv" => {
+                            if args.len() == 2 {
+                                if let ExprKind::Ident(fn_name) = &args[0].value.kind {
+                                    let jvp_name = self.ctx.request_ad(
+                                        AdRequestKind::Deriv,
+                                        fn_name,
+                                        callee.span,
+                                    );
+                                    let (x, xt) = self.lower_expr(&args[1].value)?;
+                                    let xf = self.ensure_f64(x, &xt);
+                                    let one = self.new_local(MirTy::F64);
+                                    self.emit(MirInst::ConstFloat { dst: one, val: 1.0 });
+                                    let dst = self.new_local(MirTy::F64);
+                                    self.emit(MirInst::Call {
+                                        dst: Some(dst),
+                                        callee: jvp_name,
+                                        args: vec![xf, one],
+                                    });
+                                    return Some((dst, inferred_ty));
+                                }
+                            }
+                            self.ctx.diags.push(
+                                Diagnostic::error(
+                                    "cannot lower `ad.deriv`: target must be the name of a top-level SciScript function",
+                                )
+                                .with_code("E0211")
+                                .with_label(callee.span, "unsupported `ad.deriv` target"),
+                            );
+                            return None;
+                        }
+                        // `ad.value_and_deriv(f, x)` -> invokes synthesized `f__jvp_pair(x, 1.0)`
+                        "value_and_deriv" => {
+                            if args.len() == 2 {
+                                if let ExprKind::Ident(fn_name) = &args[0].value.kind {
+                                    let jvp_name = self.ctx.request_ad(
+                                        AdRequestKind::ValueAndDeriv,
+                                        fn_name,
+                                        callee.span,
+                                    );
+                                    let (x, xt) = self.lower_expr(&args[1].value)?;
+                                    let xf = self.ensure_f64(x, &xt);
+                                    let one = self.new_local(MirTy::F64);
+                                    self.emit(MirInst::ConstFloat { dst: one, val: 1.0 });
+                                    let dst = self.new_local(MirTy::Ptr);
+                                    self.emit(MirInst::Call {
+                                        dst: Some(dst),
+                                        callee: jvp_name,
+                                        args: vec![xf, one],
+                                    });
+                                    return Some((dst, inferred_ty));
+                                }
+                            }
+                            self.ctx.diags.push(
+                                Diagnostic::error(
+                                    "cannot lower `ad.value_and_deriv`: target must be the name of a top-level SciScript function",
+                                )
+                                .with_code("E0211")
+                                .with_label(callee.span, "unsupported `ad.value_and_deriv` target"),
+                            );
+                            return None;
+                        }
+                        // `ad.grad(f, x)` -> invokes synthesized `f__grad(x)`
+                        "grad" => {
+                            if args.len() == 2 {
+                                if let ExprKind::Ident(fn_name) = &args[0].value.kind {
+                                    let grad_name = self.ctx.request_ad(
+                                        AdRequestKind::Grad,
+                                        fn_name,
+                                        callee.span,
+                                    );
+                                    let (x, _) = self.lower_expr(&args[1].value)?;
+                                    let dst = self.new_local(MirTy::Ptr);
+                                    self.emit(MirInst::Call {
+                                        dst: Some(dst),
+                                        callee: grad_name,
+                                        args: vec![x],
+                                    });
+                                    return Some((dst, inferred_ty));
+                                }
+                            }
+                            self.ctx.diags.push(
+                                Diagnostic::error(
+                                    "cannot lower `ad.grad`: target must be the name of a top-level SciScript function",
+                                )
+                                .with_code("E0211")
+                                .with_label(callee.span, "unsupported `ad.grad` target"),
+                            );
+                            return None;
+                        }
+                        // `ad.value_and_grad(f, x)` -> invokes synthesized `f__value_and_grad(x)`
+                        "value_and_grad" => {
+                            if args.len() == 2 {
+                                if let ExprKind::Ident(fn_name) = &args[0].value.kind {
+                                    let vg_name = self.ctx.request_ad(
+                                        AdRequestKind::ValueAndGrad,
+                                        fn_name,
+                                        callee.span,
+                                    );
+                                    let (x, _) = self.lower_expr(&args[1].value)?;
+                                    let dst = self.new_local(MirTy::Ptr);
+                                    self.emit(MirInst::Call {
+                                        dst: Some(dst),
+                                        callee: vg_name,
+                                        args: vec![x],
+                                    });
+                                    return Some((dst, inferred_ty));
+                                }
+                            }
+                            self.ctx.diags.push(
+                                Diagnostic::error(
+                                    "cannot lower `ad.value_and_grad`: target must be the name of a top-level SciScript function",
+                                )
+                                .with_code("E0211")
+                                .with_label(callee.span, "unsupported `ad.value_and_grad` target"),
+                            );
+                            return None;
+                        }
+                        _ => {}
                     }
-                    self.ctx.diags.push(
-                        Diagnostic::error(
-                            "cannot lower `ad.deriv`: target must be the name of a top-level SciScript function",
-                        )
-                        .with_code("E0211")
-                        .with_label(callee.span, "unsupported `ad.deriv` target"),
-                    );
-                    return None;
-                }
-                if m == "ad" && name == "grad" {
-                    self.ctx.diags.push(
-                        Diagnostic::error(
-                            "`ad.grad` is not yet supported in MIR/codegen; use `ad.deriv` for scalar derivatives",
-                        )
-                        .with_code("E0211")
-                        .with_label(callee.span, "`ad.grad` cannot be lowered yet"),
-                    );
-                    return None;
                 }
                 // Generic package module function call (loaded from `.sci` package files)
                 if let Some(canonical) = self.resolve_mod_canonical(m) {
@@ -6744,6 +6946,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 }
                 // Static/associated `impl` method call on a bare type (`Counter.new(...)`)
                 if self.lookup_var(m).is_none() {
+                    if let Some(res) =
+                        self.try_lower_opt_with_ad(m, name, args, callee.span, &inferred_ty)
+                    {
+                        return Some(res);
+                    }
                     if let Some(sig) = self
                         .ctx
                         .method_fns
@@ -6764,6 +6971,15 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             {
                 if let ExprKind::Ident(m) = &inner_target.kind {
                     if self.resolve_mod_canonical(m).is_some() {
+                        if let Some(res) = self.try_lower_opt_with_ad(
+                            tname,
+                            name,
+                            args,
+                            callee.span,
+                            &inferred_ty,
+                        ) {
+                            return Some(res);
+                        }
                         if let Some(sig) = self
                             .ctx
                             .method_fns
@@ -9205,722 +9421,6 @@ pub fn synthesize_forward_ad(orig: &MirFunction, jvp_name: &str) -> MirFunction 
 /// Fallible version of [`synthesize_forward_ad`] that returns an error whenever
 /// `orig` has an unsupported signature or contains an active operation without
 /// an analytical derivative rule.
-pub fn synthesize_forward_ad_checked(
-    orig: &MirFunction,
-    jvp_name: &str,
-) -> Result<MirFunction, String> {
-    if orig.params.len() != 1 {
-        return Err(format!(
-            "expected 1 parameter, found {}",
-            orig.params.len()
-        ));
-    }
-    let (p0, p0_ty) = orig.params[0];
-    if p0_ty != MirTy::F64 {
-        return Err(format!(
-            "parameter must be scalar float (`F64`), found `{p0_ty:?}`"
-        ));
-    }
-    if orig.ret_ty != MirTy::F64 {
-        return Err(format!(
-            "return type must be scalar float (`F64`), found `{:?}`",
-            orig.ret_ty
-        ));
-    }
-
-    // Compute the set of locals that depend on `p0` (fixed-point across CFG/loops).
-    let mut active: HashSet<LocalId> = HashSet::new();
-    active.insert(p0);
-    loop {
-        let before = active.len();
-        for blk in &orig.blocks {
-            for inst in &blk.insts {
-                // Comparisons produce `Bool` and control branching rather than carrying tangents.
-                if let MirInst::Binary { op, .. } = inst {
-                    if matches!(
-                        op,
-                        MirBinOp::IEq
-                            | MirBinOp::INe
-                            | MirBinOp::ILt
-                            | MirBinOp::ILe
-                            | MirBinOp::IGt
-                            | MirBinOp::IGe
-                            | MirBinOp::FEq
-                            | MirBinOp::FNe
-                            | MirBinOp::FLt
-                            | MirBinOp::FLe
-                            | MirBinOp::FGt
-                            | MirBinOp::FGe
-                            | MirBinOp::And
-                            | MirBinOp::Or
-                    ) {
-                        continue;
-                    }
-                }
-                let mut uses_active = false;
-                for_each_use(inst, |u| {
-                    if active.contains(&u) {
-                        uses_active = true;
-                    }
-                });
-                if uses_active {
-                    if let Some(dst) = inst_dst(inst) {
-                        active.insert(dst);
-                    }
-                }
-            }
-        }
-        if active.len() == before {
-            break;
-        }
-    }
-
-    let mut locals = orig.locals.clone();
-    // Map each F64 primal LocalId -> its shadow tangent LocalId (F64)
-    let mut tangent_of: IndexMap<LocalId, LocalId> = IndexMap::new();
-    for (idx, &ty) in orig.locals.iter().enumerate() {
-        if ty == MirTy::F64 {
-            let d_id = LocalId(locals.len() as u32);
-            locals.push(MirTy::F64);
-            tangent_of.insert(LocalId(idx as u32), d_id);
-        }
-    }
-
-    let mut params = orig.params.clone();
-    // Append tangent parameter `dx` paired with param 0
-    let dp0 = tangent_of[&p0];
-    params.push((dp0, MirTy::F64));
-
-    let alloc = |locals: &mut Vec<MirTy>, ty: MirTy| -> LocalId {
-        let id = LocalId(locals.len() as u32);
-        locals.push(ty);
-        id
-    };
-
-    let mut new_blocks = Vec::with_capacity(orig.blocks.len());
-    for blk in &orig.blocks {
-        let mut insts = Vec::new();
-        for inst in &blk.insts {
-            // Emit primal instruction
-            insts.push(inst.clone());
-
-            // Emit tangent propagation rule for active F64 instructions
-            match inst {
-                MirInst::ConstFloat { dst, .. } => {
-                    if let Some(&ddst) = tangent_of.get(dst) {
-                        insts.push(MirInst::ConstFloat {
-                            dst: ddst,
-                            val: 0.0,
-                        });
-                    }
-                }
-                MirInst::Copy { dst, src } => {
-                    if let (Some(&ddst), Some(&dsrc)) = (tangent_of.get(dst), tangent_of.get(src)) {
-                        insts.push(MirInst::Copy {
-                            dst: ddst,
-                            src: dsrc,
-                        });
-                    }
-                }
-                MirInst::Unary { dst, op, src } => {
-                    if *op == MirUnaryOp::F2I && active.contains(src) {
-                        return Err(
-                            "converting a dependent float to `int` has no analytical derivative"
-                                .to_string(),
-                        );
-                    }
-                    if let Some(&ddst) = tangent_of.get(dst) {
-                        if let Some(&dsrc) = tangent_of.get(src) {
-                            match op {
-                                MirUnaryOp::FNeg => {
-                                    insts.push(MirInst::Unary {
-                                        dst: ddst,
-                                        op: MirUnaryOp::FNeg,
-                                        src: dsrc,
-                                    });
-                                }
-                                MirUnaryOp::Sin => {
-                                    // d(sin(u)) = cos(u) * du
-                                    let c = alloc(&mut locals, MirTy::F64);
-                                    insts.push(MirInst::Unary {
-                                        dst: c,
-                                        op: MirUnaryOp::Cos,
-                                        src: *src,
-                                    });
-                                    insts.push(MirInst::Binary {
-                                        dst: ddst,
-                                        op: MirBinOp::FMul,
-                                        lhs: c,
-                                        rhs: dsrc,
-                                    });
-                                }
-                                MirUnaryOp::Cos => {
-                                    // d(cos(u)) = -sin(u) * du
-                                    let s = alloc(&mut locals, MirTy::F64);
-                                    let ns = alloc(&mut locals, MirTy::F64);
-                                    insts.push(MirInst::Unary {
-                                        dst: s,
-                                        op: MirUnaryOp::Sin,
-                                        src: *src,
-                                    });
-                                    insts.push(MirInst::Unary {
-                                        dst: ns,
-                                        op: MirUnaryOp::FNeg,
-                                        src: s,
-                                    });
-                                    insts.push(MirInst::Binary {
-                                        dst: ddst,
-                                        op: MirBinOp::FMul,
-                                        lhs: ns,
-                                        rhs: dsrc,
-                                    });
-                                }
-                                MirUnaryOp::Exp => {
-                                    // d(exp(u)) = exp(u) * du (reusing primal `dst`!)
-                                    insts.push(MirInst::Binary {
-                                        dst: ddst,
-                                        op: MirBinOp::FMul,
-                                        lhs: *dst,
-                                        rhs: dsrc,
-                                    });
-                                }
-                                MirUnaryOp::Ln => {
-                                    // d(ln(u)) = du / u
-                                    insts.push(MirInst::Binary {
-                                        dst: ddst,
-                                        op: MirBinOp::FDiv,
-                                        lhs: dsrc,
-                                        rhs: *src,
-                                    });
-                                }
-                                MirUnaryOp::Sqrt => {
-                                    // d(sqrt(u)) = du / (2 * sqrt(u))
-                                    let two = alloc(&mut locals, MirTy::F64);
-                                    let denom = alloc(&mut locals, MirTy::F64);
-                                    insts.push(MirInst::ConstFloat { dst: two, val: 2.0 });
-                                    insts.push(MirInst::Binary {
-                                        dst: denom,
-                                        op: MirBinOp::FMul,
-                                        lhs: two,
-                                        rhs: *dst,
-                                    });
-                                    insts.push(MirInst::Binary {
-                                        dst: ddst,
-                                        op: MirBinOp::FDiv,
-                                        lhs: dsrc,
-                                        rhs: denom,
-                                    });
-                                }
-                                MirUnaryOp::Tan => {
-                                    // d(tan(u)) = du / cos(u)^2
-                                    let c = alloc(&mut locals, MirTy::F64);
-                                    let c2 = alloc(&mut locals, MirTy::F64);
-                                    insts.push(MirInst::Unary {
-                                        dst: c,
-                                        op: MirUnaryOp::Cos,
-                                        src: *src,
-                                    });
-                                    insts.push(MirInst::Binary {
-                                        dst: c2,
-                                        op: MirBinOp::FMul,
-                                        lhs: c,
-                                        rhs: c,
-                                    });
-                                    insts.push(MirInst::Binary {
-                                        dst: ddst,
-                                        op: MirBinOp::FDiv,
-                                        lhs: dsrc,
-                                        rhs: c2,
-                                    });
-                                }
-                                MirUnaryOp::Abs => {
-                                    // Branchless d(|u|) = u > 0 ? du : (u < 0 ? -du : 0.0)
-                                    let zero = alloc(&mut locals, MirTy::F64);
-                                    insts.push(MirInst::ConstFloat { dst: zero, val: 0.0 });
-                                    let neg_du = alloc(&mut locals, MirTy::F64);
-                                    insts.push(MirInst::Unary {
-                                        dst: neg_du,
-                                        op: MirUnaryOp::FNeg,
-                                        src: dsrc,
-                                    });
-                                    let is_lt = alloc(&mut locals, MirTy::Bool);
-                                    insts.push(MirInst::Binary {
-                                        dst: is_lt,
-                                        op: MirBinOp::FLt,
-                                        lhs: *src,
-                                        rhs: zero,
-                                    });
-                                    let s1 = alloc(&mut locals, MirTy::F64);
-                                    insts.push(MirInst::Select {
-                                        dst: s1,
-                                        cond: is_lt,
-                                        then_val: neg_du,
-                                        else_val: zero,
-                                    });
-                                    let is_gt = alloc(&mut locals, MirTy::Bool);
-                                    insts.push(MirInst::Binary {
-                                        dst: is_gt,
-                                        op: MirBinOp::FGt,
-                                        lhs: *src,
-                                        rhs: zero,
-                                    });
-                                    insts.push(MirInst::Select {
-                                        dst: ddst,
-                                        cond: is_gt,
-                                        then_val: dsrc,
-                                        else_val: s1,
-                                    });
-                                }
-                                _ => {
-                                    if active.contains(src) {
-                                        return Err(format!(
-                                            "unary operation `{op:?}` has no analytical derivative"
-                                        ));
-                                    }
-                                    insts.push(MirInst::ConstFloat {
-                                        dst: ddst,
-                                        val: 0.0,
-                                    });
-                                }
-                            }
-                        } else {
-                            // Conversion from non-float (e.g. `I2F`, `B2F`) has zero derivative.
-                            insts.push(MirInst::ConstFloat {
-                                dst: ddst,
-                                val: 0.0,
-                            });
-                        }
-                    }
-                }
-                MirInst::Binary { dst, op, lhs, rhs } => {
-                    if let (Some(&ddst), Some(&dl), Some(&dr)) = (
-                        tangent_of.get(dst),
-                        tangent_of.get(lhs),
-                        tangent_of.get(rhs),
-                    ) {
-                        match op {
-                            MirBinOp::FAdd => {
-                                insts.push(MirInst::Binary {
-                                    dst: ddst,
-                                    op: MirBinOp::FAdd,
-                                    lhs: dl,
-                                    rhs: dr,
-                                });
-                            }
-                            MirBinOp::FSub => {
-                                insts.push(MirInst::Binary {
-                                    dst: ddst,
-                                    op: MirBinOp::FSub,
-                                    lhs: dl,
-                                    rhs: dr,
-                                });
-                            }
-                            MirBinOp::FMul => {
-                                // d(u*v) = u*dv + du*v
-                                let t1 = alloc(&mut locals, MirTy::F64);
-                                let t2 = alloc(&mut locals, MirTy::F64);
-                                insts.push(MirInst::Binary {
-                                    dst: t1,
-                                    op: MirBinOp::FMul,
-                                    lhs: *lhs,
-                                    rhs: dr,
-                                });
-                                insts.push(MirInst::Binary {
-                                    dst: t2,
-                                    op: MirBinOp::FMul,
-                                    lhs: dl,
-                                    rhs: *rhs,
-                                });
-                                insts.push(MirInst::Binary {
-                                    dst: ddst,
-                                    op: MirBinOp::FAdd,
-                                    lhs: t1,
-                                    rhs: t2,
-                                });
-                            }
-                            MirBinOp::FDiv => {
-                                // d(u/v) = (du*v - u*dv) / (v*v)
-                                let t1 = alloc(&mut locals, MirTy::F64);
-                                let t2 = alloc(&mut locals, MirTy::F64);
-                                let num = alloc(&mut locals, MirTy::F64);
-                                let den = alloc(&mut locals, MirTy::F64);
-                                insts.push(MirInst::Binary {
-                                    dst: t1,
-                                    op: MirBinOp::FMul,
-                                    lhs: dl,
-                                    rhs: *rhs,
-                                });
-                                insts.push(MirInst::Binary {
-                                    dst: t2,
-                                    op: MirBinOp::FMul,
-                                    lhs: *lhs,
-                                    rhs: dr,
-                                });
-                                insts.push(MirInst::Binary {
-                                    dst: num,
-                                    op: MirBinOp::FSub,
-                                    lhs: t1,
-                                    rhs: t2,
-                                });
-                                insts.push(MirInst::Binary {
-                                    dst: den,
-                                    op: MirBinOp::FMul,
-                                    lhs: *rhs,
-                                    rhs: *rhs,
-                                });
-                                insts.push(MirInst::Binary {
-                                    dst: ddst,
-                                    op: MirBinOp::FDiv,
-                                    lhs: num,
-                                    rhs: den,
-                                });
-                            }
-                            MirBinOp::FPow => {
-                                // d(u^v) = v * u^(v-1) * du + u^v * ln(u) * dv (NaN-safe when dv == 0)
-                                insts.push(MirInst::RuntimeCall {
-                                    dst: Some(ddst),
-                                    symbol: "sci_ad_pow_deriv".into(),
-                                    args: vec![*lhs, dl, *rhs, dr],
-                                    ret_ty: MirTy::F64,
-                                });
-                            }
-                            MirBinOp::FMin => {
-                                let lt = alloc(&mut locals, MirTy::Bool);
-                                insts.push(MirInst::Binary {
-                                    dst: lt,
-                                    op: MirBinOp::FLt,
-                                    lhs: *lhs,
-                                    rhs: *rhs,
-                                });
-                                insts.push(MirInst::Select {
-                                    dst: ddst,
-                                    cond: lt,
-                                    then_val: dl,
-                                    else_val: dr,
-                                });
-                            }
-                            MirBinOp::FMax => {
-                                let gt = alloc(&mut locals, MirTy::Bool);
-                                insts.push(MirInst::Binary {
-                                    dst: gt,
-                                    op: MirBinOp::FGt,
-                                    lhs: *lhs,
-                                    rhs: *rhs,
-                                });
-                                insts.push(MirInst::Select {
-                                    dst: ddst,
-                                    cond: gt,
-                                    then_val: dl,
-                                    else_val: dr,
-                                });
-                            }
-                            _ => {
-                                if active.contains(lhs) || active.contains(rhs) {
-                                    return Err(format!(
-                                        "binary operation `{op:?}` has no analytical derivative"
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-                MirInst::RuntimeCall {
-                    dst: Some(dst),
-                    symbol,
-                    args,
-                    ..
-                } if args.len() == 1 => {
-                    let u = args[0];
-                    if let (Some(&ddst), Some(&du)) = (tangent_of.get(dst), tangent_of.get(&u)) {
-                        match symbol.as_str() {
-                            "sci_sinh" => {
-                                // d(sinh(u)) = cosh(u) * du
-                                let c = alloc(&mut locals, MirTy::F64);
-                                insts.push(MirInst::RuntimeCall {
-                                    dst: Some(c),
-                                    symbol: "sci_cosh".into(),
-                                    args: vec![u],
-                                    ret_ty: MirTy::F64,
-                                });
-                                insts.push(MirInst::Binary {
-                                    dst: ddst,
-                                    op: MirBinOp::FMul,
-                                    lhs: c,
-                                    rhs: du,
-                                });
-                            }
-                            "sci_cosh" => {
-                                // d(cosh(u)) = sinh(u) * du
-                                let s = alloc(&mut locals, MirTy::F64);
-                                insts.push(MirInst::RuntimeCall {
-                                    dst: Some(s),
-                                    symbol: "sci_sinh".into(),
-                                    args: vec![u],
-                                    ret_ty: MirTy::F64,
-                                });
-                                insts.push(MirInst::Binary {
-                                    dst: ddst,
-                                    op: MirBinOp::FMul,
-                                    lhs: s,
-                                    rhs: du,
-                                });
-                            }
-                            "sci_tanh" => {
-                                // d(tanh(u)) = (1 - tanh(u)^2) * du
-                                let one = alloc(&mut locals, MirTy::F64);
-                                let t2 = alloc(&mut locals, MirTy::F64);
-                                let sech2 = alloc(&mut locals, MirTy::F64);
-                                insts.push(MirInst::ConstFloat { dst: one, val: 1.0 });
-                                insts.push(MirInst::Binary {
-                                    dst: t2,
-                                    op: MirBinOp::FMul,
-                                    lhs: *dst,
-                                    rhs: *dst,
-                                });
-                                insts.push(MirInst::Binary {
-                                    dst: sech2,
-                                    op: MirBinOp::FSub,
-                                    lhs: one,
-                                    rhs: t2,
-                                });
-                                insts.push(MirInst::Binary {
-                                    dst: ddst,
-                                    op: MirBinOp::FMul,
-                                    lhs: sech2,
-                                    rhs: du,
-                                });
-                            }
-                            "sci_atan" => {
-                                // d(atan(u)) = du / (1 + u^2)
-                                let one = alloc(&mut locals, MirTy::F64);
-                                let u2 = alloc(&mut locals, MirTy::F64);
-                                let denom = alloc(&mut locals, MirTy::F64);
-                                insts.push(MirInst::ConstFloat { dst: one, val: 1.0 });
-                                insts.push(MirInst::Binary {
-                                    dst: u2,
-                                    op: MirBinOp::FMul,
-                                    lhs: u,
-                                    rhs: u,
-                                });
-                                insts.push(MirInst::Binary {
-                                    dst: denom,
-                                    op: MirBinOp::FAdd,
-                                    lhs: one,
-                                    rhs: u2,
-                                });
-                                insts.push(MirInst::Binary {
-                                    dst: ddst,
-                                    op: MirBinOp::FDiv,
-                                    lhs: du,
-                                    rhs: denom,
-                                });
-                            }
-                            "sci_asin" | "sci_acos" => {
-                                // d(asin(u)) = du / sqrt(1 - u^2); d(acos(u)) = -du / sqrt(1 - u^2)
-                                let one = alloc(&mut locals, MirTy::F64);
-                                let u2 = alloc(&mut locals, MirTy::F64);
-                                let diff = alloc(&mut locals, MirTy::F64);
-                                let denom = alloc(&mut locals, MirTy::F64);
-                                insts.push(MirInst::ConstFloat { dst: one, val: 1.0 });
-                                insts.push(MirInst::Binary {
-                                    dst: u2,
-                                    op: MirBinOp::FMul,
-                                    lhs: u,
-                                    rhs: u,
-                                });
-                                insts.push(MirInst::Binary {
-                                    dst: diff,
-                                    op: MirBinOp::FSub,
-                                    lhs: one,
-                                    rhs: u2,
-                                });
-                                insts.push(MirInst::Unary {
-                                    dst: denom,
-                                    op: MirUnaryOp::Sqrt,
-                                    src: diff,
-                                });
-                                let q = alloc(&mut locals, MirTy::F64);
-                                insts.push(MirInst::Binary {
-                                    dst: q,
-                                    op: MirBinOp::FDiv,
-                                    lhs: du,
-                                    rhs: denom,
-                                });
-                                if symbol == "sci_acos" {
-                                    insts.push(MirInst::Unary {
-                                        dst: ddst,
-                                        op: MirUnaryOp::FNeg,
-                                        src: q,
-                                    });
-                                } else {
-                                    insts.push(MirInst::Copy { dst: ddst, src: q });
-                                }
-                            }
-                            "sci_log10" | "sci_log2" => {
-                                // d(log_b(u)) = du / (u * ln(b))
-                                let ln_b = alloc(&mut locals, MirTy::F64);
-                                let denom = alloc(&mut locals, MirTy::F64);
-                                insts.push(MirInst::ConstFloat {
-                                    dst: ln_b,
-                                    val: if symbol == "sci_log10" {
-                                        std::f64::consts::LN_10
-                                    } else {
-                                        std::f64::consts::LN_2
-                                    },
-                                });
-                                insts.push(MirInst::Binary {
-                                    dst: denom,
-                                    op: MirBinOp::FMul,
-                                    lhs: u,
-                                    rhs: ln_b,
-                                });
-                                insts.push(MirInst::Binary {
-                                    dst: ddst,
-                                    op: MirBinOp::FDiv,
-                                    lhs: du,
-                                    rhs: denom,
-                                });
-                            }
-                            _ => {
-                                if active.contains(&u) {
-                                    return Err(format!(
-                                        "runtime function `{symbol}` has no analytical derivative"
-                                    ));
-                                }
-                            }
-                        }
-                    } else if active.contains(&u)
-                        && !symbol.starts_with("sci_print_")
-                        && !symbol.starts_with("sci_fmt_")
-                        && symbol != "sci_assert"
-                    {
-                        return Err(format!(
-                            "runtime function `{symbol}` has no analytical derivative"
-                        ));
-                    }
-                }
-                MirInst::RuntimeCall {
-                    dst, symbol, args, ..
-                } => {
-                    if args.iter().any(|a| active.contains(a))
-                        && !symbol.starts_with("sci_print_")
-                        && !symbol.starts_with("sci_fmt_")
-                        && symbol != "sci_assert"
-                        && (dst.is_some()
-                            || symbol.contains("_set")
-                            || symbol.contains("_push")
-                            || symbol.contains("_store"))
-                    {
-                        return Err(format!(
-                            "runtime function `{symbol}` has no analytical derivative"
-                        ));
-                    }
-                }
-                MirInst::RuntimeCallWithStr {
-                    dst: Some(dst),
-                    symbol,
-                    prefix_args,
-                    ..
-                } => {
-                    if tangent_of.contains_key(dst)
-                        && prefix_args.iter().any(|a| active.contains(a))
-                    {
-                        return Err(format!(
-                            "runtime function `{symbol}` has no analytical derivative"
-                        ));
-                    }
-                }
-                MirInst::Call {
-                    dst: Some(_),
-                    callee,
-                    args,
-                } => {
-                    if args.iter().any(|a| active.contains(a)) {
-                        return Err(format!(
-                            "call to `{callee}` with a dependent argument has no analytical derivative"
-                        ));
-                    }
-                }
-                MirInst::VecGet { dst, vec, idx } => {
-                    if let Some(&ddst) = tangent_of.get(dst) {
-                        if active.contains(vec) || active.contains(idx) {
-                            return Err("indexing a dependent vector has no analytical derivative".into());
-                        }
-                        insts.push(MirInst::ConstFloat { dst: ddst, val: 0.0 });
-                    }
-                }
-                MirInst::MatGet { dst, mat, row, col } => {
-                    if let Some(&ddst) = tangent_of.get(dst) {
-                        if active.contains(mat) || active.contains(row) || active.contains(col) {
-                            return Err("indexing a dependent matrix has no analytical derivative".into());
-                        }
-                        insts.push(MirInst::ConstFloat { dst: ddst, val: 0.0 });
-                    }
-                }
-                MirInst::Select {
-                    dst,
-                    cond,
-                    then_val,
-                    else_val,
-                } => {
-                    if let Some(&ddst) = tangent_of.get(dst) {
-                        let dt = tangent_of.get(then_val).copied().unwrap_or_else(|| {
-                            let z = alloc(&mut locals, MirTy::F64);
-                            insts.push(MirInst::ConstFloat { dst: z, val: 0.0 });
-                            z
-                        });
-                        let de = tangent_of.get(else_val).copied().unwrap_or_else(|| {
-                            let z = alloc(&mut locals, MirTy::F64);
-                            insts.push(MirInst::ConstFloat { dst: z, val: 0.0 });
-                            z
-                        });
-                        insts.push(MirInst::Select {
-                            dst: ddst,
-                            cond: *cond,
-                            then_val: dt,
-                            else_val: de,
-                        });
-                    }
-                }
-                MirInst::TupleGetScalar { dst, tup, .. } => {
-                    if let Some(&ddst) = tangent_of.get(dst) {
-                        if active.contains(tup) {
-                            return Err("reading a dependent struct/tuple field has no analytical derivative".into());
-                        }
-                        insts.push(MirInst::ConstFloat { dst: ddst, val: 0.0 });
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        // Return the tangent of the return value!
-        let term = match &blk.term {
-            MirTerm::Return(Some(rv)) => {
-                let drv = tangent_of.get(rv).copied().unwrap_or(*rv);
-                MirTerm::Return(Some(drv))
-            }
-            other => other.clone(),
-        };
-
-        new_blocks.push(MirBlock {
-            id: blk.id,
-            insts,
-            term,
-        });
-    }
-
-    Ok(MirFunction {
-        name: jvp_name.to_string(),
-        params,
-        ret_ty: MirTy::F64,
-        locals,
-        blocks: new_blocks,
-        is_exported: false,
-        is_test: false,
-    })
-}
-
 // ============================================================================
 // Deterministic Reference-Counting Insertion MIR Pass
 // ============================================================================
@@ -9932,6 +9432,7 @@ fn inst_dst(inst: &MirInst) -> Option<LocalId> {
         | MirInst::ConstBool { dst, .. }
         | MirInst::ConstNull { dst }
         | MirInst::Copy { dst, .. }
+        | MirInst::StopGrad { dst, .. }
         | MirInst::Unary { dst, .. }
         | MirInst::Binary { dst, .. }
         | MirInst::FnAddr { dst, .. }
@@ -9962,6 +9463,7 @@ fn inst_dst(inst: &MirInst) -> Option<LocalId> {
 fn for_each_use(inst: &MirInst, mut f: impl FnMut(LocalId)) {
     match inst {
         MirInst::Copy { src, .. }
+        | MirInst::StopGrad { src, .. }
         | MirInst::Retain { src }
         | MirInst::Release { src }
         | MirInst::Unary { src, .. } => f(*src),
@@ -10171,7 +9673,15 @@ pub fn insert_rc_pass(func: &mut MirFunction) {
 
         for (i_idx, inst) in blk.insts.drain(..).enumerate() {
             match inst {
-                MirInst::Copy { dst, src } if owned_set.contains(&dst) => {
+                MirInst::ConstNull { dst } if owned_set.contains(&dst) => {
+                    if !guaranteed_null_before_def(dst) {
+                        new_insts.push(MirInst::Release { src: dst });
+                    }
+                    new_insts.push(MirInst::ConstNull { dst });
+                }
+                MirInst::Copy { dst, src } | MirInst::StopGrad { dst, src }
+                    if owned_set.contains(&dst) =>
+                {
                     if can_move_at(src, dst, b_idx, i_idx) {
                         if !guaranteed_null_before_def(dst) {
                             new_insts.push(MirInst::Release { src: dst });

@@ -3,6 +3,7 @@
 // Solves the mixed equilibrium / constitutive / compatibility system in state vector
 // `p = [x_f, epsilon_f, sigma_p, sigma_f]` over incremental load steps `mu in (0, 1]`.
 
+use std.ad
 use elements.elements.{ElementBehavior}
 use model.{Model, Node}
 use output.{SolverOutput, StepOutput, NodeOutput, ElementOutput}
@@ -86,8 +87,8 @@ impl Solver {
                 let frac = k / el.nbeams
                 let mid_idx = new_nodes.len()
                 new_nodes.push(Node {
-                    x: node1.x + (node2.x - node1.x) * frac,
-                    y: node1.y + (node2.y - node1.y) * frac,
+                        x: node1.x + (node2.x - node1.x) * frac,
+                        y: node1.y + (node2.y - node1.y) * frac,
                 })
                 node_labels.push(None)
                 node_ids.push(None)
@@ -149,8 +150,8 @@ impl Solver {
             let n2 = new_nodes[n2idx]
 
             edofs.push([
-                3 * n1idx, 3 * n1idx + 1, 3 * n1idx + 2,
-                3 * n2idx, 3 * n2idx + 1, 3 * n2idx + 2,
+                    3 * n1idx, 3 * n1idx + 1, 3 * n1idx + 2,
+                    3 * n2idx, 3 * n2idx + 1, 3 * n2idx + 2,
             ])
             let dx0 = n2.x - n1.x
             let dy0 = n2.y - n1.y
@@ -242,33 +243,33 @@ impl Solver {
         let x = self.get_full_x(x_f)
 
         let element_outputs = [for i in 0..self.ne {
-            let s0 = self.e_epsilon_start[i]
-            let s1 = s0 + self.e_epsilon_len[i]
-            let n1idx = self.enodes1[i]
-            let n2idx = self.enodes2[i]
-            ElementOutput {
-                node1: n1idx,
-                node2: n2idx,
-                dx: x[3 * n2idx] - x[3 * n1idx],
-                dy: x[3 * n2idx + 1] - x[3 * n1idx + 1],
-                phi_p: x[3 * n1idx + 2],
-                phi_q: x[3 * n2idx + 2],
-                L0: self.L0[i],
-                beta0: self.beta0[i],
-                epsilon: epsilon[s0..s1],
-                sigma: sigma[s0..s1],
-                section: self.element_behaviors[i].section(),
-            }
+                let s0 = self.e_epsilon_start[i]
+                let s1 = s0 + self.e_epsilon_len[i]
+                let n1idx = self.enodes1[i]
+                let n2idx = self.enodes2[i]
+                ElementOutput {
+                    node1: n1idx,
+                    node2: n2idx,
+                    dx: x[3 * n2idx] - x[3 * n1idx],
+                    dy: x[3 * n2idx + 1] - x[3 * n1idx + 1],
+                    phi_p: x[3 * n1idx + 2],
+                    phi_q: x[3 * n2idx + 2],
+                    L0: self.L0[i],
+                    beta0: self.beta0[i],
+                    epsilon: epsilon[s0..s1],
+                    sigma: sigma[s0..s1],
+                    section: self.element_behaviors[i].section(),
+                }
         }]
 
         let node_outputs = [for i in 0..self.nnodes {
-            NodeOutput {
-                x: x[3 * i],
-                y: x[3 * i + 1],
-                rotation: x[3 * i + 2],
-                label: self.node_labels[i],
-                node_id: self.node_ids[i],
-            }
+                NodeOutput {
+                    x: x[3 * i],
+                    y: x[3 * i + 1],
+                    rotation: x[3 * i + 2],
+                    label: self.node_labels[i],
+                    node_id: self.node_ids[i],
+                }
         }]
 
         StepOutput {
@@ -302,15 +303,55 @@ impl Solver {
         mu: float,
         options: SolverOptions,
     ) -> (Vec<float, ?>, int) {
+        // Run Newton-Raphson in detached primal mode (zero AD overhead during iterations),
+        // then attach the exact implicit analytical tangent:
+        //   dp*/dtheta = -J(p*, theta)^(-1) * (dr/dtheta)(p*, theta)
+        let (p_star, its, J_star) = ad.stop_grad(self).solve_step_primal(
+            ad.stop_grad(p_init),
+            ad.stop_grad(mu),
+            options,
+        )
+        let r_sens = self.compute_residual_vector(p_star, mu)
+        (p_star + J_star \ (-r_sens), its)
+    }
+
+    fn solve_step_primal(
+        self,
+        p_init: Vec<float, ?>,
+        mu: float,
+        options: SolverOptions,
+    ) -> (Vec<float, ?>, int, Mat<float, ?, ?>) {
         var p = copy(p_init)
         for it in 1..=options.max_iterations {
             let (r, J) = self.compute_residuals(p, mu)
             if norm(r) < options.tolerance {
-                return (p, it)
+                return (p, it, J)
             }
             p += J \ (-r)
         }
         panic("Max iterations exceeded in Newton loop")
+    }
+
+    /// Computes only the residual vector `r(p, mu)` (used for implicit sensitivity).
+    fn compute_residual_vector(
+        self,
+        p: Vec<float, ?>,
+        mu: float,
+    ) -> Vec<float, ?> {
+        let (x_f, epsilon_f, sigma_p, sigma_f) = self.unpack_p(p)
+        let sigma = self.get_full_sigma(sigma_p, sigma_f)
+        let x = self.get_full_x(x_f)
+
+        let (D, Dx) = self.assemble_D_matrices(x)
+        let Dxf = Dx[.., self.fidx]
+        let ff = mu * self.forces[self.fidx]
+
+        concat([
+                Dxf.T * sigma - ff,
+                self.Sff * epsilon_f - sigma_f,
+                D[self.epidx],
+                D[self.efidx] - epsilon_f,
+        ])
     }
 
     /// Computes residual vector `r` and exact analytical tangent Jacobian `J`
@@ -335,10 +376,10 @@ impl Solver {
 
         // Equilibrium, free-strain constitutive law, and prescribed/free compatibility
         let r = concat([
-            Dxf.T * sigma - ff,
-            self.Sff * epsilon_f - sigma_f,
-            D[self.epidx],
-            D[self.efidx] - epsilon_f,
+                Dxf.T * sigma - ff,
+                self.Sff * epsilon_f - sigma_f,
+                D[self.epidx],
+                D[self.efidx] - epsilon_f,
         ])
 
         let nf = self.nf

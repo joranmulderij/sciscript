@@ -10,6 +10,7 @@ crate-type = ["rlib", "staticlib"]
 sciscript-rt.workspace = true
 sciscript-linalg.workspace = true
 sciscript-ode.workspace = true
+sciscript-optimization.workspace = true
 sciscript-signal.workspace = true
 sciscript-plot.workspace = true
 
