@@ -1,9 +1,22 @@
 use packages.counter
 use fkj
 
+struct A {
+    pub a: float
+    pub b: float = 2
+}
+
 fn main() {
     var a = [1.0]
     function(a)
+    print(a)
+
+    let c = counter.Counter.new()
+    c.increment()
+    print(c.value)
+    print(c)
+
+    let a = A { a: 2 }
     print(a)
 }
 

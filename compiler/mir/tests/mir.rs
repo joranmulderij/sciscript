@@ -257,3 +257,47 @@ fn dup(a: Vec<float, ?>, x: int) -> (Vec<float, ?>, Vec<float, ?>, int) {
     assert_eq!(syms.iter().filter(|&&s| s == "sci_copy").count(), 1);
     assert_eq!(syms.iter().filter(|&&s| s == "sci_deepcopy").count(), 1);
 }
+
+#[test]
+fn print_and_interp_never_fall_back_to_f64_for_non_float_types() {
+    let mir = lower_src(
+        r#"
+struct Pair {
+    a: int
+    b: bool
+}
+
+fn id(x: int) -> int = x
+
+fn main() {
+    let p = Pair { a: 1, b: true }
+    let t = (2, "ok")
+    let u = ()
+    print(p)
+    print(t)
+    print(u)
+    print(id)
+    let _ = "${p}|${t}|${u}|${id}"
+}
+"#,
+    );
+    let main_fn = mir.functions.iter().find(|f| f.name == "main").unwrap();
+    let syms: Vec<&str> = main_fn
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .filter_map(|i| match i {
+            MirInst::RuntimeCall { symbol, .. } => Some(symbol.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !syms.contains(&"sci_print_f64") && !syms.contains(&"sci_str_from_f64"),
+        "non-float types must never fall back to f64 print/str helpers, got: {syms:?}"
+    );
+    assert!(syms.contains(&"sci_print_i64"));
+    assert!(syms.contains(&"sci_print_bool"));
+    assert!(syms.contains(&"sci_print_sci_str"));
+    assert!(syms.contains(&"sci_str_from_i64"));
+    assert!(syms.contains(&"sci_str_from_bool"));
+}

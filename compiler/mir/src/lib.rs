@@ -4021,10 +4021,137 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         (prec, sci_mode)
     }
 
+    const MAX_PRINT_DEPTH: usize = 16;
+
+    fn emit_print_str(&mut self, s: &str) {
+        let id = self.ctx.intern_str(s.to_owned());
+        self.emit(MirInst::PrintStr { str_id: id });
+    }
+
+    fn emit_str_lit(&mut self, s: &str) -> LocalId {
+        let str_id = self.ctx.intern_str(s.to_owned());
+        let dst = self.new_local(MirTy::Ptr);
+        self.emit(MirInst::RuntimeCallWithStr {
+            dst: Some(dst),
+            symbol: "sci_str_new".into(),
+            prefix_args: vec![],
+            str_id,
+            ret_ty: MirTy::Ptr,
+        });
+        dst
+    }
+
+    fn emit_str_concat(&mut self, a: LocalId, b: LocalId) -> LocalId {
+        let dst = self.new_local(MirTy::Ptr);
+        self.emit(MirInst::RuntimeCall {
+            dst: Some(dst),
+            symbol: "sci_str_concat".into(),
+            args: vec![a, b],
+            ret_ty: MirTy::Ptr,
+        });
+        dst
+    }
+
+    fn load_tuple_slot(&mut self, ptr: LocalId, idx: usize, slot_ty: &Ty) -> LocalId {
+        let iloc = self.new_local(MirTy::I64);
+        self.emit(MirInst::ConstInt {
+            dst: iloc,
+            val: idx as i64,
+        });
+        let mty = self.ctx.mir_ty_of(slot_ty);
+        if mty == MirTy::Void {
+            return iloc;
+        }
+        let get_sym = match mty {
+            MirTy::F64 => "sci_tuple_get_f64",
+            MirTy::I64 => "sci_tuple_get_i64",
+            MirTy::Bool => "sci_tuple_get_bool",
+            MirTy::RawPtr => "sci_tuple_get_raw_ptr",
+            _ => "sci_tuple_get_ptr",
+        };
+        let dst = self.new_local(mty);
+        self.emit(MirInst::RuntimeCall {
+            dst: Some(dst),
+            symbol: get_sym.into(),
+            args: vec![ptr, iloc],
+            ret_ty: mty,
+        });
+        dst
+    }
+
+    fn load_extern_getter(
+        &mut self,
+        handle_ptr: LocalId,
+        handle_ty: &Ty,
+        sym: &str,
+        field_ty: &Ty,
+    ) -> LocalId {
+        let raw_obj = if self.ctx.extern_drop_sym(handle_ty).is_some() {
+            self.emit_extern_unwrap(handle_ptr, false)
+        } else {
+            handle_ptr
+        };
+        if let Some(ret_drop) = self.ctx.extern_drop_sym(field_ty) {
+            let raw_dst = self.new_local(MirTy::RawPtr);
+            self.emit(MirInst::RuntimeCall {
+                dst: Some(raw_dst),
+                symbol: sym.to_owned(),
+                args: vec![raw_obj],
+                ret_ty: MirTy::RawPtr,
+            });
+            return self.emit_extern_wrap(raw_dst, &ret_drop);
+        }
+        let ret_mty = self.ctx.mir_ty_of(field_ty);
+        let dst = self.new_local(ret_mty);
+        self.emit(MirInst::RuntimeCall {
+            dst: Some(dst),
+            symbol: sym.to_owned(),
+            args: vec![raw_obj],
+            ret_ty: ret_mty,
+        });
+        dst
+    }
+
+    fn lookup_to_str_method(&self, type_name: &str) -> Option<String> {
+        let sig = self
+            .ctx
+            .method_fns
+            .get(&(type_name.to_owned(), "to_str".to_owned()))?;
+        if !sig.is_static
+            && sig.param_tys.is_empty()
+            && sig.ret_ty == Ty::Str
+            && sig.mir_name != self.name
+        {
+            Some(sig.mir_name.clone())
+        } else {
+            None
+        }
+    }
+
     fn lower_val_to_str(&mut self, val: LocalId, ty: &Ty, fmt_spec: Option<&str>) -> LocalId {
+        self.lower_val_to_str_inner(val, ty, fmt_spec, false, 0)
+    }
+
+    fn lower_val_to_str_inner(
+        &mut self,
+        val: LocalId,
+        ty: &Ty,
+        fmt_spec: Option<&str>,
+        in_container: bool,
+        depth: usize,
+    ) -> LocalId {
         let mty = self.locals[val.0 as usize];
         match ty {
-            Ty::Str => val,
+            Ty::Str => {
+                if in_container {
+                    let q1 = self.emit_str_lit("\"");
+                    let mid = self.emit_str_concat(q1, val);
+                    let q2 = self.emit_str_lit("\"");
+                    self.emit_str_concat(mid, q2)
+                } else {
+                    val
+                }
+            }
             Ty::Int => {
                 if let Some(spec) = fmt_spec {
                     let fval = self.ensure_f64(val, ty);
@@ -4061,6 +4188,36 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         dst: Some(dst),
                         symbol: "sci_str_from_i64".into(),
                         args: vec![ival],
+                        ret_ty: MirTy::Ptr,
+                    });
+                    dst
+                }
+            }
+            Ty::Float(_) | Ty::DimFloat(_) => {
+                let fval = self.ensure_f64(val, ty);
+                if let Some(spec) = fmt_spec {
+                    let (prec, sci_mode) = Self::parse_float_fmt_spec(spec);
+                    let pl = self.new_local(MirTy::I64);
+                    let sl = self.new_local(MirTy::I64);
+                    self.emit(MirInst::ConstInt { dst: pl, val: prec });
+                    self.emit(MirInst::ConstInt {
+                        dst: sl,
+                        val: sci_mode,
+                    });
+                    let dst = self.new_local(MirTy::Ptr);
+                    self.emit(MirInst::RuntimeCall {
+                        dst: Some(dst),
+                        symbol: "sci_str_from_f64_fmt".into(),
+                        args: vec![fval, pl, sl],
+                        ret_ty: MirTy::Ptr,
+                    });
+                    dst
+                } else {
+                    let dst = self.new_local(MirTy::Ptr);
+                    self.emit(MirInst::RuntimeCall {
+                        dst: Some(dst),
+                        symbol: "sci_str_from_f64".into(),
+                        args: vec![fval],
                         ret_ty: MirTy::Ptr,
                     });
                     dst
@@ -4103,49 +4260,188 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 });
                 dst
             }
-            _ => {
-                let fval = self.ensure_f64(val, ty);
-                if let Some(spec) = fmt_spec {
-                    let (prec, sci_mode) = Self::parse_float_fmt_spec(spec);
-                    let pl = self.new_local(MirTy::I64);
-                    let sl = self.new_local(MirTy::I64);
-                    self.emit(MirInst::ConstInt { dst: pl, val: prec });
-                    self.emit(MirInst::ConstInt {
-                        dst: sl,
-                        val: sci_mode,
-                    });
+            Ty::Unit => self.emit_str_lit("()"),
+            Ty::Struct(sname) => {
+                if let Some(callee) = self.lookup_to_str_method(sname) {
                     let dst = self.new_local(MirTy::Ptr);
-                    self.emit(MirInst::RuntimeCall {
+                    self.emit(MirInst::Call {
                         dst: Some(dst),
-                        symbol: "sci_str_from_f64_fmt".into(),
-                        args: vec![fval, pl, sl],
-                        ret_ty: MirTy::Ptr,
+                        callee,
+                        args: vec![val],
                     });
-                    dst
-                } else {
+                    return dst;
+                }
+                if depth >= Self::MAX_PRINT_DEPTH {
+                    return self.emit_str_lit(&format!("{sname} {{ ... }}"));
+                }
+                let fields: Vec<(String, Ty)> = self
+                    .ctx
+                    .checked
+                    .structs
+                    .get(sname)
+                    .map(|info| {
+                        info.fields
+                            .iter()
+                            .map(|(k, t)| (k.clone(), t.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if fields.is_empty() {
+                    return self.emit_str_lit(&format!("{sname} {{}}"));
+                }
+                let mut acc = self.emit_str_lit(&format!("{sname} {{ "));
+                for (idx, (fname, fty)) in fields.iter().enumerate() {
+                    let prefix = if idx == 0 {
+                        format!("{fname}: ")
+                    } else {
+                        format!(", {fname}: ")
+                    };
+                    let p_loc = self.emit_str_lit(&prefix);
+                    acc = self.emit_str_concat(acc, p_loc);
+                    let fval = self.load_tuple_slot(val, idx, fty);
+                    let fstr = self.lower_val_to_str_inner(fval, fty, None, true, depth + 1);
+                    acc = self.emit_str_concat(acc, fstr);
+                }
+                let close = self.emit_str_lit(" }");
+                self.emit_str_concat(acc, close)
+            }
+            Ty::Tuple(elems) => {
+                if elems.is_empty() {
+                    return self.emit_str_lit("()");
+                }
+                if depth >= Self::MAX_PRINT_DEPTH {
+                    return self.emit_str_lit("(...)");
+                }
+                let mut acc = self.emit_str_lit("(");
+                for (idx, ety) in elems.iter().enumerate() {
+                    if idx > 0 {
+                        let sep = self.emit_str_lit(", ");
+                        acc = self.emit_str_concat(acc, sep);
+                    }
+                    let eval = self.load_tuple_slot(val, idx, ety);
+                    let estr = self.lower_val_to_str_inner(eval, ety, None, true, depth + 1);
+                    acc = self.emit_str_concat(acc, estr);
+                }
+                let close = self.emit_str_lit(if elems.len() == 1 { ",)" } else { ")" });
+                self.emit_str_concat(acc, close)
+            }
+            Ty::Handle(hname) => {
+                if let Some(callee) = self.lookup_to_str_method(hname) {
+                    let dst = self.new_local(MirTy::Ptr);
+                    self.emit(MirInst::Call {
+                        dst: Some(dst),
+                        callee,
+                        args: vec![val],
+                    });
+                    return dst;
+                }
+                if depth >= Self::MAX_PRINT_DEPTH {
+                    return self.emit_str_lit(&format!("<{hname}>"));
+                }
+                let getters: Vec<(String, String, Ty)> = self
+                    .ctx
+                    .checked
+                    .extern_types
+                    .get(hname)
+                    .map(|info| {
+                        info.fields
+                            .iter()
+                            .filter_map(|(k, f)| {
+                                f.getter_sym
+                                    .as_ref()
+                                    .map(|sym| (k.clone(), sym.clone(), f.ty.clone()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if getters.is_empty() {
+                    return self.emit_str_lit(&format!("<{hname}>"));
+                }
+                let mut acc = self.emit_str_lit(&format!("<{hname} {{ "));
+                for (idx, (fname, sym, fty)) in getters.iter().enumerate() {
+                    let prefix = if idx == 0 {
+                        format!("{fname}: ")
+                    } else {
+                        format!(", {fname}: ")
+                    };
+                    let p_loc = self.emit_str_lit(&prefix);
+                    acc = self.emit_str_concat(acc, p_loc);
+                    let fval = self.load_extern_getter(val, ty, sym, fty);
+                    let fstr = self.lower_val_to_str_inner(fval, fty, None, true, depth + 1);
+                    acc = self.emit_str_concat(acc, fstr);
+                }
+                let close = self.emit_str_lit(" }>");
+                self.emit_str_concat(acc, close)
+            }
+            Ty::Fn { .. } => self.emit_str_lit("<fn>"),
+            Ty::Enum(ename) => self.emit_str_lit(&format!("<{ename}>")),
+            Ty::Complex(_) => self.emit_str_lit("<complex>"),
+            Ty::Bytes => self.emit_str_lit("<bytes>"),
+            Ty::TypeParam(_) => match mty {
+                MirTy::F64 => {
                     let dst = self.new_local(MirTy::Ptr);
                     self.emit(MirInst::RuntimeCall {
                         dst: Some(dst),
                         symbol: "sci_str_from_f64".into(),
-                        args: vec![fval],
+                        args: vec![val],
                         ret_ty: MirTy::Ptr,
                     });
                     dst
                 }
-            }
+                MirTy::I64 => {
+                    let dst = self.new_local(MirTy::Ptr);
+                    self.emit(MirInst::RuntimeCall {
+                        dst: Some(dst),
+                        symbol: "sci_str_from_i64".into(),
+                        args: vec![val],
+                        ret_ty: MirTy::Ptr,
+                    });
+                    dst
+                }
+                MirTy::Bool => {
+                    let dst = self.new_local(MirTy::Ptr);
+                    self.emit(MirInst::RuntimeCall {
+                        dst: Some(dst),
+                        symbol: "sci_str_from_bool".into(),
+                        args: vec![val],
+                        ret_ty: MirTy::Ptr,
+                    });
+                    dst
+                }
+                MirTy::Void => self.emit_str_lit("()"),
+                MirTy::Ptr | MirTy::RawPtr => self.emit_str_lit("<value>"),
+            },
+            Ty::Error => self.emit_str_lit(""),
         }
     }
 
     fn emit_print_val(&mut self, val: LocalId, ty: &Ty, fmt_spec: Option<&str>) {
+        self.emit_print_val_inner(val, ty, fmt_spec, false, 0);
+    }
+
+    fn emit_print_val_inner(
+        &mut self,
+        val: LocalId,
+        ty: &Ty,
+        fmt_spec: Option<&str>,
+        in_container: bool,
+        depth: usize,
+    ) {
         let mty = self.locals[val.0 as usize];
         match ty {
             Ty::Str => {
+                if in_container {
+                    self.emit_print_str("\"");
+                }
                 self.emit(MirInst::RuntimeCall {
                     dst: None,
                     symbol: "sci_print_sci_str".into(),
                     args: vec![val],
                     ret_ty: MirTy::Void,
                 });
+                if in_container {
+                    self.emit_print_str("\"");
+                }
             }
             Ty::Int => {
                 if let Some(spec) = fmt_spec {
@@ -4184,6 +4480,32 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     });
                 }
             }
+            Ty::Float(_) | Ty::DimFloat(_) => {
+                let fval = self.ensure_f64(val, ty);
+                if let Some(spec) = fmt_spec {
+                    let (prec, sci_mode) = Self::parse_float_fmt_spec(spec);
+                    let pl = self.new_local(MirTy::I64);
+                    let sl = self.new_local(MirTy::I64);
+                    self.emit(MirInst::ConstInt { dst: pl, val: prec });
+                    self.emit(MirInst::ConstInt {
+                        dst: sl,
+                        val: sci_mode,
+                    });
+                    self.emit(MirInst::RuntimeCall {
+                        dst: None,
+                        symbol: "sci_print_f64_fmt".into(),
+                        args: vec![fval, pl, sl],
+                        ret_ty: MirTy::Void,
+                    });
+                } else {
+                    self.emit(MirInst::RuntimeCall {
+                        dst: None,
+                        symbol: "sci_print_f64".into(),
+                        args: vec![fval],
+                        ret_ty: MirTy::Void,
+                    });
+                }
+            }
             Ty::Bool => {
                 self.emit(MirInst::RuntimeCall {
                     dst: None,
@@ -4215,32 +4537,157 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     ret_ty: MirTy::Void,
                 });
             }
-            _ => {
-                let fval = self.ensure_f64(val, ty);
-                if let Some(spec) = fmt_spec {
-                    let (prec, sci_mode) = Self::parse_float_fmt_spec(spec);
-                    let pl = self.new_local(MirTy::I64);
-                    let sl = self.new_local(MirTy::I64);
-                    self.emit(MirInst::ConstInt { dst: pl, val: prec });
-                    self.emit(MirInst::ConstInt {
-                        dst: sl,
-                        val: sci_mode,
+            Ty::Unit => self.emit_print_str("()"),
+            Ty::Struct(sname) => {
+                if let Some(callee) = self.lookup_to_str_method(sname) {
+                    let s_loc = self.new_local(MirTy::Ptr);
+                    self.emit(MirInst::Call {
+                        dst: Some(s_loc),
+                        callee,
+                        args: vec![val],
                     });
                     self.emit(MirInst::RuntimeCall {
                         dst: None,
-                        symbol: "sci_print_f64_fmt".into(),
-                        args: vec![fval, pl, sl],
+                        symbol: "sci_print_sci_str".into(),
+                        args: vec![s_loc],
                         ret_ty: MirTy::Void,
                     });
-                } else {
+                    return;
+                }
+                if depth >= Self::MAX_PRINT_DEPTH {
+                    self.emit_print_str(&format!("{sname} {{ ... }}"));
+                    return;
+                }
+                let fields: Vec<(String, Ty)> = self
+                    .ctx
+                    .checked
+                    .structs
+                    .get(sname)
+                    .map(|info| {
+                        info.fields
+                            .iter()
+                            .map(|(k, t)| (k.clone(), t.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if fields.is_empty() {
+                    self.emit_print_str(&format!("{sname} {{}}"));
+                    return;
+                }
+                self.emit_print_str(&format!("{sname} {{ "));
+                for (idx, (fname, fty)) in fields.iter().enumerate() {
+                    if idx > 0 {
+                        self.emit_print_str(", ");
+                    }
+                    self.emit_print_str(&format!("{fname}: "));
+                    let fval = self.load_tuple_slot(val, idx, fty);
+                    self.emit_print_val_inner(fval, fty, None, true, depth + 1);
+                }
+                self.emit_print_str(" }");
+            }
+            Ty::Tuple(elems) => {
+                if elems.is_empty() {
+                    self.emit_print_str("()");
+                    return;
+                }
+                if depth >= Self::MAX_PRINT_DEPTH {
+                    self.emit_print_str("(...)");
+                    return;
+                }
+                self.emit_print_str("(");
+                for (idx, ety) in elems.iter().enumerate() {
+                    if idx > 0 {
+                        self.emit_print_str(", ");
+                    }
+                    let eval = self.load_tuple_slot(val, idx, ety);
+                    self.emit_print_val_inner(eval, ety, None, true, depth + 1);
+                }
+                self.emit_print_str(if elems.len() == 1 { ",)" } else { ")" });
+            }
+            Ty::Handle(hname) => {
+                if let Some(callee) = self.lookup_to_str_method(hname) {
+                    let s_loc = self.new_local(MirTy::Ptr);
+                    self.emit(MirInst::Call {
+                        dst: Some(s_loc),
+                        callee,
+                        args: vec![val],
+                    });
+                    self.emit(MirInst::RuntimeCall {
+                        dst: None,
+                        symbol: "sci_print_sci_str".into(),
+                        args: vec![s_loc],
+                        ret_ty: MirTy::Void,
+                    });
+                    return;
+                }
+                if depth >= Self::MAX_PRINT_DEPTH {
+                    self.emit_print_str(&format!("<{hname}>"));
+                    return;
+                }
+                let getters: Vec<(String, String, Ty)> = self
+                    .ctx
+                    .checked
+                    .extern_types
+                    .get(hname)
+                    .map(|info| {
+                        info.fields
+                            .iter()
+                            .filter_map(|(k, f)| {
+                                f.getter_sym
+                                    .as_ref()
+                                    .map(|sym| (k.clone(), sym.clone(), f.ty.clone()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if getters.is_empty() {
+                    self.emit_print_str(&format!("<{hname}>"));
+                    return;
+                }
+                self.emit_print_str(&format!("<{hname} {{ "));
+                for (idx, (fname, sym, fty)) in getters.iter().enumerate() {
+                    if idx > 0 {
+                        self.emit_print_str(", ");
+                    }
+                    self.emit_print_str(&format!("{fname}: "));
+                    let fval = self.load_extern_getter(val, ty, sym, fty);
+                    self.emit_print_val_inner(fval, fty, None, true, depth + 1);
+                }
+                self.emit_print_str(" }>");
+            }
+            Ty::Fn { .. } => self.emit_print_str("<fn>"),
+            Ty::Enum(ename) => self.emit_print_str(&format!("<{ename}>")),
+            Ty::Complex(_) => self.emit_print_str("<complex>"),
+            Ty::Bytes => self.emit_print_str("<bytes>"),
+            Ty::TypeParam(_) => match mty {
+                MirTy::F64 => {
                     self.emit(MirInst::RuntimeCall {
                         dst: None,
                         symbol: "sci_print_f64".into(),
-                        args: vec![fval],
+                        args: vec![val],
                         ret_ty: MirTy::Void,
                     });
                 }
-            }
+                MirTy::I64 => {
+                    self.emit(MirInst::RuntimeCall {
+                        dst: None,
+                        symbol: "sci_print_i64".into(),
+                        args: vec![val],
+                        ret_ty: MirTy::Void,
+                    });
+                }
+                MirTy::Bool => {
+                    self.emit(MirInst::RuntimeCall {
+                        dst: None,
+                        symbol: "sci_print_bool".into(),
+                        args: vec![val],
+                        ret_ty: MirTy::Void,
+                    });
+                }
+                MirTy::Void => self.emit_print_str("()"),
+                MirTy::Ptr | MirTy::RawPtr => self.emit_print_str("<value>"),
+            },
+            Ty::Error => {}
         }
     }
 }

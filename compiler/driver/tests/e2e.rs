@@ -2289,3 +2289,195 @@ fn main() {
         format!("{expected:.1}")
     );
 }
+
+#[test]
+fn print_and_interp_structs_tuples_units_and_fns() {
+    let src = r#"
+struct Empty {}
+
+struct Inner {
+    tag: str
+    ok: bool
+}
+
+struct Outer {
+    n: int
+    len: float[m]
+    inner: Inner
+    pair: (int, str)
+    v: Vec<float, 2>
+}
+
+struct Custom {
+    x: int
+}
+
+impl Custom {
+    pub fn to_str(self) -> str {
+        "Custom(${self.x})"
+    }
+}
+
+struct SelfWrap {
+    k: int
+}
+
+impl SelfWrap {
+    pub fn to_str(self) -> str {
+        "wrap:${self}"
+    }
+}
+
+fn helper(x: int) -> int = x + 1
+
+fn run_checks() -> int {
+    let e = Empty {}
+    let o = Outer {
+        n: 7,
+        len: 2.5 [m],
+        inner: Inner { tag: "hi", ok: true },
+        pair: (3, "ok"),
+        v: [1.0, 2.0]
+    }
+    let c = Custom { x: 42 }
+    let sw = SelfWrap { k: 9 }
+    let t = ((1, 2), false)
+    let u = ()
+
+    assert "${e}" == "Empty {}"
+    assert "${o}" == "Outer { n: 7, len: 2.5, inner: Inner { tag: \"hi\", ok: true }, pair: (3, \"ok\"), v: [1.0000, 2.0000] }"
+    assert "${c}" == "Custom(42)"
+    assert "${sw}" == "wrap:SelfWrap { k: 9 }"
+    assert "${t}" == "((1, 2), false)"
+    assert "${u}" == "()"
+    assert "${helper}" == "<fn>"
+    1
+}
+
+fn main() {
+    let e = Empty {}
+    let o = Outer {
+        n: 7,
+        len: 2.5 [m],
+        inner: Inner { tag: "hi", ok: true },
+        pair: (3, "ok"),
+        v: [1.0, 2.0]
+    }
+    let c = Custom { x: 42 }
+    let sw = SelfWrap { k: 9 }
+    let t = ((1, 2), false)
+    let u = ()
+
+    print(3.5)
+    print(e)
+    print(o)
+    print(c)
+    print(sw)
+    print(t)
+    print(u)
+    print(helper)
+    print("interp:${c}|${e}|${u}|${helper}")
+}
+"#;
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    let jit = compile_to_jit("print_structs.sci", src).expect("should compile");
+    assert_eq!(jit.call_i64("run_checks").unwrap(), 1);
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "expected zero leaked RC objects after struct/tuple/to_str stringification"
+    );
+
+    let out = compile_and_run_aot("print_structs", src, None, &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "3.5",
+            "Empty {}",
+            "Outer { n: 7, len: 2.5, inner: Inner { tag: \"hi\", ok: true }, pair: (3, \"ok\"), v: [1.0000, 2.0000] }",
+            "Custom(42)",
+            "wrap:SelfWrap { k: 9 }",
+            "((1, 2), false)",
+            "()",
+            "<fn>",
+            "interp:Custom(42)|Empty {}|()|<fn>",
+        ]
+    );
+}
+
+#[test]
+fn print_and_interp_extern_handles_with_and_without_getters() {
+    let src = r#"
+use std.rng
+use std.plot
+use std.ode
+
+fn zero_rhs(t: float[s], y: Vec<float, 1>) -> Vec<float, 1> {
+    [0.0]
+}
+
+fn check_interp() -> int {
+    let r = rng.new(seed: 1)
+    let fig = plot.figure(title: "t")
+    let sol = ode.solve(zero_rhs, y0: [1.0], t_span: (0.0 [s], 0.0 [s]))
+
+    assert "${r}" == "<Rng>"
+    assert "${fig}" == "<Figure>"
+    assert "${sol}" == "<OdeSolution { t: [0.0000] }>"
+    1
+}
+
+fn main() {
+    let r = rng.new(seed: 1)
+    let fig = plot.figure(title: "t")
+    let sol = ode.solve(zero_rhs, y0: [1.0], t_span: (0.0 [s], 0.0 [s]))
+
+    // Mix float printing and extern handle printing in the same function
+    // (regression test for sci_print_f64 I64-vs-F64 signature clash).
+    print(1.25)
+    print(r)
+    print(fig)
+    print(sol)
+    print("mix:${r}|${fig}|${sol}")
+}
+"#;
+    let jit = compile_to_jit("print_externs.sci", src).expect("should compile");
+    assert_eq!(jit.call_i64("check_interp").unwrap(), 1);
+
+    let out = compile_and_run_aot("print_externs", src, None, &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "1.25",
+            "<Rng>",
+            "<Figure>",
+            "<OdeSolution { t: [0.0000] }>",
+            "mix:<Rng>|<Figure>|<OdeSolution { t: [0.0000] }>",
+        ]
+    );
+}
+
+#[test]
+fn print_and_interp_native_extern_counter_package() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let virtual_entry = workspace_root.join("examples/packages/counter/_print_test.sci");
+
+    let src = r#"
+use counter
+
+fn main() {
+    let c = counter.Counter.new(start: 10)
+    let _ = c.increment(by: 5)
+    print(2.5)
+    print(c)
+    assert "${c}" == "<Counter { value: 15 }>"
+}
+"#;
+    run_source(&virtual_entry.display().to_string(), src)
+        .expect("printing and interpolating native extern Counter should succeed");
+}
