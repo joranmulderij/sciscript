@@ -305,6 +305,20 @@ impl SciVec {
         self.len = md.len();
         self.cap = md.capacity();
     }
+
+    pub fn with_vec<R>(&mut self, f: impl FnOnce(&mut Vec<f64>) -> R) -> R {
+        let mut v = if self.cap == 0 {
+            Vec::new()
+        } else {
+            unsafe { Vec::from_raw_parts(self.ptr, self.len, self.cap) }
+        };
+        let res = f(&mut v);
+        let mut md = std::mem::ManuallyDrop::new(v);
+        self.ptr = md.as_mut_ptr();
+        self.len = md.len();
+        self.cap = md.capacity();
+        res
+    }
 }
 
 #[repr(C)]
@@ -984,6 +998,30 @@ pub extern "C-unwind" fn sci_assert(cond: i8, msg_ptr: *const u8, msg_len: usize
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_panic(msg: *mut SciStr) {
+    let text = if msg.is_null() {
+        "explicit panic"
+    } else {
+        unsafe { (&*msg).as_str() }
+    };
+    if text.is_empty() {
+        sci_runtime_error("explicit panic");
+    } else {
+        sci_runtime_error(text);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_panic_static(msg_ptr: *const u8, msg_len: usize) {
+    let msg = unsafe { str_from_raw(msg_ptr, msg_len) };
+    if msg.is_empty() {
+        sci_runtime_error("explicit panic");
+    } else {
+        sci_runtime_error(msg);
+    }
+}
+
 /// Safe signed 64-bit integer division (never triggers hardware SIGFPE/SIGILL trap).
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn sci_idiv(a: i64, b: i64) -> i64 {
@@ -1034,6 +1072,41 @@ pub extern "C-unwind" fn sci_irem(a: i64, b: i64) -> i64 {
 #[unsafe(no_mangle)] pub extern "C" fn sci_floor(x: f64) -> f64 { x.floor() }
 #[unsafe(no_mangle)] pub extern "C" fn sci_ceil(x: f64) -> f64 { x.ceil() }
 #[unsafe(no_mangle)] pub extern "C" fn sci_round(x: f64) -> f64 { x.round() }
+#[unsafe(no_mangle)] pub extern "C" fn sci_hypot(x: f64, y: f64) -> f64 { x.hypot(y) }
+#[unsafe(no_mangle)] pub extern "C" fn sci_atan2(y: f64, x: f64) -> f64 { y.atan2(x) }
+#[unsafe(no_mangle)] pub extern "C" fn sci_cbrt(x: f64) -> f64 { x.cbrt() }
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_sign(x: f64) -> f64 {
+    if x > 0.0 {
+        1.0
+    } else if x < 0.0 {
+        -1.0
+    } else if x == 0.0 {
+        0.0
+    } else {
+        f64::NAN
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if lo > hi {
+        sci_runtime_error("clamp bounds invalid: lo > hi");
+        return x;
+    }
+    x.clamp(lo, hi)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if lo > hi {
+        sci_runtime_error("clamp bounds invalid: lo > hi");
+        return x;
+    }
+    x.clamp(lo, hi)
+}
+#[unsafe(no_mangle)] pub extern "C" fn sci_min_f64(a: f64, b: f64) -> f64 { a.min(b) }
+#[unsafe(no_mangle)] pub extern "C" fn sci_max_f64(a: f64, b: f64) -> f64 { a.max(b) }
+#[unsafe(no_mangle)] pub extern "C" fn sci_min_i64(a: i64, b: i64) -> i64 { a.min(b) }
+#[unsafe(no_mangle)] pub extern "C" fn sci_max_i64(a: i64, b: i64) -> i64 { a.max(b) }
 
 /// Exact forward-mode derivative of `u^v` given `(u, du, v, dv)`.
 /// Avoids `ln(u) * 0.0 == NaN` when `v` is constant (`dv == 0.0`) and `u <= 0.0`.
@@ -1426,6 +1499,8 @@ fn map_unary_slice(sv: &[f64], op: i64) -> Vec<f64> {
         5 => sv.iter().map(|x| x.sqrt()).collect(),
         6 => sv.iter().map(|x| x.abs()).collect(),
         7 => sv.iter().map(|x| x.log10()).collect(),
+        8 => sv.iter().map(|x| x.cbrt()).collect(),
+        9 => sv.iter().map(|x| sci_sign(*x)).collect(),
         _ => sv.to_vec(),
     }
 }
@@ -1732,6 +1807,1268 @@ pub extern "C" fn sci_mat_norm(m: *mut SciMat) -> f64 {
 }
 
 // ============================================================================
+// Growable Vector Methods, Slicing, Gather/Scatter, Masking & Matrix Builders
+// ============================================================================
+
+#[inline]
+fn apply_assign_op(cur: f64, rhs: f64, op: i64) -> f64 {
+    match op {
+        1 => cur + rhs,
+        2 => cur - rhs,
+        3 => cur * rhs,
+        4 => cur / rhs,
+        _ => rhs,
+    }
+}
+
+#[inline]
+fn apply_cmp_op(a: f64, b: f64, op: i64) -> f64 {
+    let res = match op {
+        0 => a == b,
+        1 => a != b,
+        2 => a < b,
+        3 => a <= b,
+        4 => a > b,
+        5 => a >= b,
+        _ => false,
+    };
+    if res { 1.0 } else { 0.0 }
+}
+
+fn resolve_range_checked(
+    len: usize,
+    start: i64,
+    has_start: i8,
+    end: i64,
+    has_end: i8,
+    inclusive: i8,
+    label: &str,
+) -> Option<(usize, usize)> {
+    let len_i = len as i64;
+    let lo = if has_start != 0 {
+        if start < 0 { len_i + start } else { start }
+    } else {
+        0
+    };
+    let mut hi = if has_end != 0 {
+        if end < 0 { len_i + end } else { end }
+    } else {
+        len_i
+    };
+    if has_end != 0 && inclusive != 0 {
+        hi += 1;
+    }
+    if lo < 0 || hi < 0 || lo > len_i || hi > len_i || lo > hi {
+        sci_runtime_error(&format!(
+            "slice bounds out of range for {label} of length {len}"
+        ));
+        return None;
+    }
+    Some((lo as usize, hi as usize))
+}
+
+fn resolve_index_vec(idxs: *mut SciVec, bound: usize, label: &str) -> Option<Vec<usize>> {
+    if idxs.is_null() {
+        sci_runtime_error("null index vector pointer");
+        return None;
+    }
+    let slice = unsafe { (*idxs).as_slice() };
+    let mut out = Vec::with_capacity(slice.len());
+    for &raw in slice {
+        let idx = raw as i64;
+        let i = resolve_idx_checked(idx, bound, label)?;
+        out.push(i);
+    }
+    Some(out)
+}
+
+fn resolve_mask_vec(mask: *mut SciVec, bound: usize, label: &str) -> Option<Vec<usize>> {
+    if mask.is_null() {
+        sci_runtime_error("null boolean mask pointer");
+        return None;
+    }
+    let slice = unsafe { (*mask).as_slice() };
+    if slice.len() != bound {
+        sci_runtime_error(&format!(
+            "boolean mask length {} does not match {label} length {bound}",
+            slice.len()
+        ));
+        return None;
+    }
+    let mut out = Vec::new();
+    for (i, &b) in slice.iter().enumerate() {
+        if b != 0.0 {
+            out.push(i);
+        }
+    }
+    Some(out)
+}
+
+/// Pops the last element from a numeric `SciVec`, returning an `Option<T>` (`SciTuple`: `[tag, payload]`).
+/// `elem_kind`: `0 = float`, `1 = int`, `2 = bool`.
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vec_pop(v: *mut SciVec, elem_kind: i64) -> *mut SciTuple {
+    let opt = sci_tuple_new(2);
+    if v.is_null() {
+        sci_runtime_error("null vector pointer in `pop`");
+        return opt;
+    }
+    let popped = unsafe { (*v).with_vec(|vec| vec.pop()) };
+    if let Some(val) = popped {
+        sci_tuple_set_i64(opt, 0, 1);
+        match elem_kind {
+            1 => sci_tuple_set_i64(opt, 1, val as i64),
+            2 => sci_tuple_set_bool(opt, 1, i8::from(val != 0.0)),
+            _ => sci_tuple_set_f64(opt, 1, val),
+        }
+    } else {
+        sci_tuple_set_i64(opt, 0, 0);
+    }
+    opt
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vec_extend(dst: *mut SciVec, src: *mut SciVec) {
+    if dst.is_null() || src.is_null() {
+        sci_runtime_error("null vector pointer in `extend`");
+        return;
+    }
+    let items: Vec<f64> = unsafe { (*src).as_slice().to_vec() };
+    unsafe {
+        (*dst).with_vec(|vec| vec.extend_from_slice(&items));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vec_clear(v: *mut SciVec) {
+    if v.is_null() {
+        sci_runtime_error("null vector pointer in `clear`");
+        return;
+    }
+    unsafe {
+        (*v).with_vec(|vec| vec.clear());
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vec_insert(v: *mut SciVec, idx: i64, val: f64) {
+    if v.is_null() {
+        sci_runtime_error("null vector pointer in `insert`");
+        return;
+    }
+    let len = unsafe { (*v).as_slice().len() };
+    let pos = if idx < 0 { len as i64 + idx } else { idx };
+    if pos < 0 || (pos as usize) > len {
+        sci_runtime_error(&format!(
+            "insert index {idx} out of bounds for vector of length {len}"
+        ));
+        return;
+    }
+    unsafe {
+        (*v).with_vec(|vec| vec.insert(pos as usize, val));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vec_remove(v: *mut SciVec, idx: i64) -> f64 {
+    if v.is_null() {
+        sci_runtime_error("null vector pointer in `remove`");
+        return 0.0;
+    }
+    let len = unsafe { (*v).as_slice().len() };
+    let Some(pos) = resolve_idx_checked(idx, len, "vector") else {
+        return 0.0;
+    };
+    unsafe { (*v).with_vec(|vec| vec.remove(pos)) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vec_reverse(v: *mut SciVec) {
+    if v.is_null() {
+        sci_runtime_error("null vector pointer in `reverse`");
+        return;
+    }
+    unsafe {
+        (*v).as_mut_slice().reverse();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vec_concat(vecs: *mut SciObjVec) -> *mut SciVec {
+    if vecs.is_null() {
+        sci_runtime_error("null vector list in `concat`");
+        return SciVec::from_vec(Vec::new());
+    }
+    let list = unsafe { &*vecs };
+    let mut total = 0usize;
+    for &p in &list.elems {
+        if !p.is_null() {
+            total += unsafe { (*(p as *const SciVec)).as_slice().len() };
+        }
+    }
+    let mut out = Vec::with_capacity(total);
+    for &p in &list.elems {
+        if !p.is_null() {
+            out.extend_from_slice(unsafe { (*(p as *const SciVec)).as_slice() });
+        }
+    }
+    SciVec::from_vec(out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vec_gather(v: *mut SciVec, idxs: *mut SciVec) -> *mut SciVec {
+    if v.is_null() {
+        sci_runtime_error("null vector pointer in index gather");
+        return SciVec::from_vec(Vec::new());
+    }
+    let s = unsafe { (*v).as_slice() };
+    let Some(indices) = resolve_index_vec(idxs, s.len(), "vector") else {
+        return SciVec::from_vec(Vec::new());
+    };
+    let out: Vec<f64> = indices.into_iter().map(|i| s[i]).collect();
+    SciVec::from_vec(out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vec_mask_get(v: *mut SciVec, mask: *mut SciVec) -> *mut SciVec {
+    if v.is_null() {
+        sci_runtime_error("null vector pointer in mask read");
+        return SciVec::from_vec(Vec::new());
+    }
+    let s = unsafe { (*v).as_slice() };
+    let Some(indices) = resolve_mask_vec(mask, s.len(), "vector") else {
+        return SciVec::from_vec(Vec::new());
+    };
+    let out: Vec<f64> = indices.into_iter().map(|i| s[i]).collect();
+    SciVec::from_vec(out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vec_slice_set(
+    v: *mut SciVec,
+    start: i64,
+    has_start: i8,
+    end: i64,
+    has_end: i8,
+    inclusive: i8,
+    rhs: *mut SciVec,
+    op: i64,
+) {
+    if v.is_null() || rhs.is_null() {
+        sci_runtime_error("null vector pointer in slice assignment");
+        return;
+    }
+    let len = unsafe { (*v).as_slice().len() };
+    let Some((lo, hi)) = resolve_range_checked(len, start, has_start, end, has_end, inclusive, "vector") else {
+        return;
+    };
+    let rhs_data: Vec<f64> = unsafe { (*rhs).as_slice().to_vec() };
+    if rhs_data.len() != hi - lo {
+        sci_runtime_error(&format!(
+            "slice assignment length mismatch: target slice has length {}, RHS has length {}",
+            hi - lo,
+            rhs_data.len()
+        ));
+        return;
+    }
+    let dst = unsafe { (*v).as_mut_slice() };
+    for (k, &rv) in rhs_data.iter().enumerate() {
+        dst[lo + k] = apply_assign_op(dst[lo + k], rv, op);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vec_slice_set_scalar(
+    v: *mut SciVec,
+    start: i64,
+    has_start: i8,
+    end: i64,
+    has_end: i8,
+    inclusive: i8,
+    val: f64,
+    op: i64,
+) {
+    if v.is_null() {
+        sci_runtime_error("null vector pointer in scalar slice assignment");
+        return;
+    }
+    let len = unsafe { (*v).as_slice().len() };
+    let Some((lo, hi)) = resolve_range_checked(len, start, has_start, end, has_end, inclusive, "vector") else {
+        return;
+    };
+    let dst = unsafe { (*v).as_mut_slice() };
+    for i in lo..hi {
+        dst[i] = apply_assign_op(dst[i], val, op);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vec_scatter(
+    v: *mut SciVec,
+    idxs: *mut SciVec,
+    rhs: *mut SciVec,
+    op: i64,
+) {
+    if v.is_null() || rhs.is_null() {
+        sci_runtime_error("null vector pointer in indexed assignment");
+        return;
+    }
+    let len = unsafe { (*v).as_slice().len() };
+    let Some(indices) = resolve_index_vec(idxs, len, "vector") else {
+        return;
+    };
+    let rhs_data: Vec<f64> = unsafe { (*rhs).as_slice().to_vec() };
+    if rhs_data.len() != indices.len() {
+        sci_runtime_error(&format!(
+            "indexed assignment length mismatch: {} indices vs {} values",
+            indices.len(),
+            rhs_data.len()
+        ));
+        return;
+    }
+    let dst = unsafe { (*v).as_mut_slice() };
+    for (idx, rv) in indices.into_iter().zip(rhs_data) {
+        dst[idx] = apply_assign_op(dst[idx], rv, op);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vec_scatter_scalar(
+    v: *mut SciVec,
+    idxs: *mut SciVec,
+    val: f64,
+    op: i64,
+) {
+    if v.is_null() {
+        sci_runtime_error("null vector pointer in scalar indexed assignment");
+        return;
+    }
+    let len = unsafe { (*v).as_slice().len() };
+    let Some(indices) = resolve_index_vec(idxs, len, "vector") else {
+        return;
+    };
+    let dst = unsafe { (*v).as_mut_slice() };
+    for idx in indices {
+        dst[idx] = apply_assign_op(dst[idx], val, op);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vec_mask_set(
+    v: *mut SciVec,
+    mask: *mut SciVec,
+    rhs: *mut SciVec,
+    op: i64,
+) {
+    if v.is_null() || rhs.is_null() {
+        sci_runtime_error("null vector pointer in mask assignment");
+        return;
+    }
+    let len = unsafe { (*v).as_slice().len() };
+    let Some(indices) = resolve_mask_vec(mask, len, "vector") else {
+        return;
+    };
+    let rhs_data: Vec<f64> = unsafe { (*rhs).as_slice().to_vec() };
+    if rhs_data.len() != indices.len() {
+        sci_runtime_error(&format!(
+            "mask assignment length mismatch: {} selected elements vs {} values",
+            indices.len(),
+            rhs_data.len()
+        ));
+        return;
+    }
+    let dst = unsafe { (*v).as_mut_slice() };
+    for (idx, rv) in indices.into_iter().zip(rhs_data) {
+        dst[idx] = apply_assign_op(dst[idx], rv, op);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vec_mask_set_scalar(
+    v: *mut SciVec,
+    mask: *mut SciVec,
+    val: f64,
+    op: i64,
+) {
+    if v.is_null() {
+        sci_runtime_error("null vector pointer in scalar mask assignment");
+        return;
+    }
+    let len = unsafe { (*v).as_slice().len() };
+    let Some(indices) = resolve_mask_vec(mask, len, "vector") else {
+        return;
+    };
+    let dst = unsafe { (*v).as_mut_slice() };
+    for idx in indices {
+        dst[idx] = apply_assign_op(dst[idx], val, op);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vec_cmp(a: *mut SciVec, b: *mut SciVec, op: i64) -> *mut SciVec {
+    if a.is_null() || b.is_null() {
+        sci_runtime_error("null vector pointer in elementwise comparison");
+        return SciVec::from_vec(Vec::new());
+    }
+    let (sa, sb) = unsafe { ((*a).as_slice(), (*b).as_slice()) };
+    if sa.len() != sb.len() {
+        sci_runtime_error(&format!(
+            "vector comparison length mismatch: {} vs {}",
+            sa.len(),
+            sb.len()
+        ));
+        return SciVec::from_vec(Vec::new());
+    }
+    SciVec::from_vec(
+        sa.iter()
+            .zip(sb.iter())
+            .map(|(&x, &y)| apply_cmp_op(x, y, op))
+            .collect(),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vec_cmp_scalar(a: *mut SciVec, s: f64, op: i64) -> *mut SciVec {
+    if a.is_null() {
+        sci_runtime_error("null vector pointer in elementwise comparison");
+        return SciVec::from_vec(Vec::new());
+    }
+    let sa = unsafe { (*a).as_slice() };
+    SciVec::from_vec(sa.iter().map(|&x| apply_cmp_op(x, s, op)).collect())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vec_cmp_scalar_lhs(s: f64, a: *mut SciVec, op: i64) -> *mut SciVec {
+    if a.is_null() {
+        sci_runtime_error("null vector pointer in elementwise comparison");
+        return SciVec::from_vec(Vec::new());
+    }
+    let sa = unsafe { (*a).as_slice() };
+    SciVec::from_vec(sa.iter().map(|&x| apply_cmp_op(s, x, op)).collect())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_cmp(a: *mut SciMat, b: *mut SciMat, op: i64) -> *mut SciMat {
+    if a.is_null() || b.is_null() {
+        sci_runtime_error("null matrix pointer in elementwise comparison");
+        return SciMat::from_col_major(0, 0, Vec::new());
+    }
+    let (ma, mb) = unsafe { (&*a, &*b) };
+    if ma.rows != mb.rows || ma.cols != mb.cols {
+        sci_runtime_error(&format!(
+            "matrix comparison shape mismatch: ({}, {}) vs ({}, {})",
+            ma.rows, ma.cols, mb.rows, mb.cols
+        ));
+        return SciMat::from_col_major(0, 0, Vec::new());
+    }
+    let out = ma
+        .as_slice()
+        .iter()
+        .zip(mb.as_slice().iter())
+        .map(|(&x, &y)| apply_cmp_op(x, y, op))
+        .collect();
+    SciMat::from_col_major(ma.rows, ma.cols, out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_cmp_scalar(a: *mut SciMat, s: f64, op: i64) -> *mut SciMat {
+    if a.is_null() {
+        sci_runtime_error("null matrix pointer in elementwise comparison");
+        return SciMat::from_col_major(0, 0, Vec::new());
+    }
+    let ma = unsafe { &*a };
+    let out = ma.as_slice().iter().map(|&x| apply_cmp_op(x, s, op)).collect();
+    SciMat::from_col_major(ma.rows, ma.cols, out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_cmp_scalar_lhs(s: f64, a: *mut SciMat, op: i64) -> *mut SciMat {
+    if a.is_null() {
+        sci_runtime_error("null matrix pointer in elementwise comparison");
+        return SciMat::from_col_major(0, 0, Vec::new());
+    }
+    let ma = unsafe { &*a };
+    let out = ma.as_slice().iter().map(|&x| apply_cmp_op(s, x, op)).collect();
+    SciMat::from_col_major(ma.rows, ma.cols, out)
+}
+
+/// Converts a slice range into an explicit index vector (used when combining range + index/mask axes).
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_range_indices(
+    len: i64,
+    start: i64,
+    has_start: i8,
+    end: i64,
+    has_end: i8,
+    inclusive: i8,
+) -> *mut SciVec {
+    let n = len.max(0) as usize;
+    let Some((lo, hi)) = resolve_range_checked(n, start, has_start, end, has_end, inclusive, "matrix axis") else {
+        return SciVec::from_vec(Vec::new());
+    };
+    SciVec::from_vec((lo..hi).map(|i| i as f64).collect())
+}
+
+/// Converts a boolean mask into an explicit index vector of true positions.
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mask_to_indices(mask: *mut SciVec, expected_len: i64) -> *mut SciVec {
+    let n = expected_len.max(0) as usize;
+    let Some(indices) = resolve_mask_vec(mask, n, "matrix axis") else {
+        return SciVec::from_vec(Vec::new());
+    };
+    SciVec::from_vec(indices.into_iter().map(|i| i as f64).collect())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_submat_range(
+    m: *mut SciMat,
+    r0: i64,
+    has_r0: i8,
+    r1: i64,
+    has_r1: i8,
+    r_inc: i8,
+    c0: i64,
+    has_c0: i8,
+    c1: i64,
+    has_c1: i8,
+    c_inc: i8,
+) -> *mut SciMat {
+    if m.is_null() {
+        sci_runtime_error("null matrix pointer in submatrix slice");
+        return SciMat::from_col_major(0, 0, Vec::new());
+    }
+    let mat = unsafe { &*m };
+    let Some((rlo, rhi)) = resolve_range_checked(mat.rows, r0, has_r0, r1, has_r1, r_inc, "matrix row") else {
+        return SciMat::from_col_major(0, 0, Vec::new());
+    };
+    let Some((clo, chi)) = resolve_range_checked(mat.cols, c0, has_c0, c1, has_c1, c_inc, "matrix column") else {
+        return SciMat::from_col_major(0, 0, Vec::new());
+    };
+    let nr = rhi - rlo;
+    let nc = chi - clo;
+    let mut out = vec![0.0; nr * nc];
+    for c in 0..nc {
+        for r in 0..nr {
+            out[c * nr + r] = mat.get(rlo + r, clo + c);
+        }
+    }
+    SciMat::from_col_major(nr, nc, out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_row_range(
+    m: *mut SciMat,
+    row: i64,
+    c0: i64,
+    has_c0: i8,
+    c1: i64,
+    has_c1: i8,
+    c_inc: i8,
+) -> *mut SciVec {
+    if m.is_null() {
+        sci_runtime_error("null matrix pointer in row slice");
+        return SciVec::from_vec(Vec::new());
+    }
+    let mat = unsafe { &*m };
+    let Some(ri) = resolve_idx_checked(row, mat.rows, "matrix row") else {
+        return SciVec::from_vec(Vec::new());
+    };
+    let Some((clo, chi)) = resolve_range_checked(mat.cols, c0, has_c0, c1, has_c1, c_inc, "matrix column") else {
+        return SciVec::from_vec(Vec::new());
+    };
+    let out: Vec<f64> = (clo..chi).map(|c| mat.get(ri, c)).collect();
+    SciVec::from_vec(out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_col_range(
+    m: *mut SciMat,
+    r0: i64,
+    has_r0: i8,
+    r1: i64,
+    has_r1: i8,
+    r_inc: i8,
+    col: i64,
+) -> *mut SciVec {
+    if m.is_null() {
+        sci_runtime_error("null matrix pointer in column slice");
+        return SciVec::from_vec(Vec::new());
+    }
+    let mat = unsafe { &*m };
+    let Some((rlo, rhi)) = resolve_range_checked(mat.rows, r0, has_r0, r1, has_r1, r_inc, "matrix row") else {
+        return SciVec::from_vec(Vec::new());
+    };
+    let Some(ci) = resolve_idx_checked(col, mat.cols, "matrix column") else {
+        return SciVec::from_vec(Vec::new());
+    };
+    let out: Vec<f64> = (rlo..rhi).map(|r| mat.get(r, ci)).collect();
+    SciVec::from_vec(out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_submat_range_set(
+    m: *mut SciMat,
+    r0: i64,
+    has_r0: i8,
+    r1: i64,
+    has_r1: i8,
+    r_inc: i8,
+    c0: i64,
+    has_c0: i8,
+    c1: i64,
+    has_c1: i8,
+    c_inc: i8,
+    rhs: *mut SciMat,
+    op: i64,
+) {
+    if m.is_null() || rhs.is_null() {
+        sci_runtime_error("null matrix pointer in submatrix assignment");
+        return;
+    }
+    let (mrows, mcols) = unsafe { ((*m).rows, (*m).cols) };
+    let Some((rlo, rhi)) = resolve_range_checked(mrows, r0, has_r0, r1, has_r1, r_inc, "matrix row") else {
+        return;
+    };
+    let Some((clo, chi)) = resolve_range_checked(mcols, c0, has_c0, c1, has_c1, c_inc, "matrix column") else {
+        return;
+    };
+    let nr = rhi - rlo;
+    let nc = chi - clo;
+    let (rrows, rcols, rdata) = unsafe { ((*rhs).rows, (*rhs).cols, (*rhs).as_slice().to_vec()) };
+    if rrows != nr || rcols != nc {
+        sci_runtime_error(&format!(
+            "submatrix assignment shape mismatch: target ({nr}, {nc}) vs RHS ({rrows}, {rcols})"
+        ));
+        return;
+    }
+    let mat = unsafe { &mut *m };
+    let dst = mat.as_mut_slice();
+    for c in 0..nc {
+        for r in 0..nr {
+            let idx = (clo + c) * mrows + (rlo + r);
+            dst[idx] = apply_assign_op(dst[idx], rdata[c * nr + r], op);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_submat_range_set_scalar(
+    m: *mut SciMat,
+    r0: i64,
+    has_r0: i8,
+    r1: i64,
+    has_r1: i8,
+    r_inc: i8,
+    c0: i64,
+    has_c0: i8,
+    c1: i64,
+    has_c1: i8,
+    c_inc: i8,
+    val: f64,
+    op: i64,
+) {
+    if m.is_null() {
+        sci_runtime_error("null matrix pointer in scalar submatrix assignment");
+        return;
+    }
+    let (mrows, mcols) = unsafe { ((*m).rows, (*m).cols) };
+    let Some((rlo, rhi)) = resolve_range_checked(mrows, r0, has_r0, r1, has_r1, r_inc, "matrix row") else {
+        return;
+    };
+    let Some((clo, chi)) = resolve_range_checked(mcols, c0, has_c0, c1, has_c1, c_inc, "matrix column") else {
+        return;
+    };
+    let mat = unsafe { &mut *m };
+    let dst = mat.as_mut_slice();
+    for c in clo..chi {
+        for r in rlo..rhi {
+            let idx = c * mrows + r;
+            dst[idx] = apply_assign_op(dst[idx], val, op);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_row_range_set(
+    m: *mut SciMat,
+    row: i64,
+    c0: i64,
+    has_c0: i8,
+    c1: i64,
+    has_c1: i8,
+    c_inc: i8,
+    rhs: *mut SciVec,
+    op: i64,
+) {
+    if m.is_null() || rhs.is_null() {
+        sci_runtime_error("null pointer in matrix row assignment");
+        return;
+    }
+    let (mrows, mcols) = unsafe { ((*m).rows, (*m).cols) };
+    let Some(ri) = resolve_idx_checked(row, mrows, "matrix row") else {
+        return;
+    };
+    let Some((clo, chi)) = resolve_range_checked(mcols, c0, has_c0, c1, has_c1, c_inc, "matrix column") else {
+        return;
+    };
+    let rdata = unsafe { (*rhs).as_slice().to_vec() };
+    if rdata.len() != chi - clo {
+        sci_runtime_error(&format!(
+            "matrix row assignment length mismatch: target {} vs RHS {}",
+            chi - clo,
+            rdata.len()
+        ));
+        return;
+    }
+    let dst = unsafe { (*m).as_mut_slice() };
+    for (k, rv) in rdata.into_iter().enumerate() {
+        let idx = (clo + k) * mrows + ri;
+        dst[idx] = apply_assign_op(dst[idx], rv, op);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_row_range_set_scalar(
+    m: *mut SciMat,
+    row: i64,
+    c0: i64,
+    has_c0: i8,
+    c1: i64,
+    has_c1: i8,
+    c_inc: i8,
+    val: f64,
+    op: i64,
+) {
+    if m.is_null() {
+        sci_runtime_error("null matrix pointer in scalar row assignment");
+        return;
+    }
+    let (mrows, mcols) = unsafe { ((*m).rows, (*m).cols) };
+    let Some(ri) = resolve_idx_checked(row, mrows, "matrix row") else {
+        return;
+    };
+    let Some((clo, chi)) = resolve_range_checked(mcols, c0, has_c0, c1, has_c1, c_inc, "matrix column") else {
+        return;
+    };
+    let dst = unsafe { (*m).as_mut_slice() };
+    for c in clo..chi {
+        let idx = c * mrows + ri;
+        dst[idx] = apply_assign_op(dst[idx], val, op);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_col_range_set(
+    m: *mut SciMat,
+    r0: i64,
+    has_r0: i8,
+    r1: i64,
+    has_r1: i8,
+    r_inc: i8,
+    col: i64,
+    rhs: *mut SciVec,
+    op: i64,
+) {
+    if m.is_null() || rhs.is_null() {
+        sci_runtime_error("null pointer in matrix column assignment");
+        return;
+    }
+    let (mrows, mcols) = unsafe { ((*m).rows, (*m).cols) };
+    let Some((rlo, rhi)) = resolve_range_checked(mrows, r0, has_r0, r1, has_r1, r_inc, "matrix row") else {
+        return;
+    };
+    let Some(ci) = resolve_idx_checked(col, mcols, "matrix column") else {
+        return;
+    };
+    let rdata = unsafe { (*rhs).as_slice().to_vec() };
+    if rdata.len() != rhi - rlo {
+        sci_runtime_error(&format!(
+            "matrix column assignment length mismatch: target {} vs RHS {}",
+            rhi - rlo,
+            rdata.len()
+        ));
+        return;
+    }
+    let dst = unsafe { (*m).as_mut_slice() };
+    for (k, rv) in rdata.into_iter().enumerate() {
+        let idx = ci * mrows + (rlo + k);
+        dst[idx] = apply_assign_op(dst[idx], rv, op);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_col_range_set_scalar(
+    m: *mut SciMat,
+    r0: i64,
+    has_r0: i8,
+    r1: i64,
+    has_r1: i8,
+    r_inc: i8,
+    col: i64,
+    val: f64,
+    op: i64,
+) {
+    if m.is_null() {
+        sci_runtime_error("null matrix pointer in scalar column assignment");
+        return;
+    }
+    let (mrows, mcols) = unsafe { ((*m).rows, (*m).cols) };
+    let Some((rlo, rhi)) = resolve_range_checked(mrows, r0, has_r0, r1, has_r1, r_inc, "matrix row") else {
+        return;
+    };
+    let Some(ci) = resolve_idx_checked(col, mcols, "matrix column") else {
+        return;
+    };
+    let dst = unsafe { (*m).as_mut_slice() };
+    for r in rlo..rhi {
+        let idx = ci * mrows + r;
+        dst[idx] = apply_assign_op(dst[idx], val, op);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_gather(
+    m: *mut SciMat,
+    rows: *mut SciVec,
+    cols: *mut SciVec,
+) -> *mut SciMat {
+    if m.is_null() {
+        sci_runtime_error("null matrix pointer in matrix gather");
+        return SciMat::from_col_major(0, 0, Vec::new());
+    }
+    let mat = unsafe { &*m };
+    let Some(ridxs) = resolve_index_vec(rows, mat.rows, "matrix row") else {
+        return SciMat::from_col_major(0, 0, Vec::new());
+    };
+    let Some(cidxs) = resolve_index_vec(cols, mat.cols, "matrix column") else {
+        return SciMat::from_col_major(0, 0, Vec::new());
+    };
+    let nr = ridxs.len();
+    let nc = cidxs.len();
+    let mut out = vec![0.0; nr * nc];
+    for (cj, &c) in cidxs.iter().enumerate() {
+        for (ri, &r) in ridxs.iter().enumerate() {
+            out[cj * nr + ri] = mat.get(r, c);
+        }
+    }
+    SciMat::from_col_major(nr, nc, out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_gather_row(
+    m: *mut SciMat,
+    row: i64,
+    cols: *mut SciVec,
+) -> *mut SciVec {
+    if m.is_null() {
+        sci_runtime_error("null matrix pointer in row gather");
+        return SciVec::from_vec(Vec::new());
+    }
+    let mat = unsafe { &*m };
+    let Some(ri) = resolve_idx_checked(row, mat.rows, "matrix row") else {
+        return SciVec::from_vec(Vec::new());
+    };
+    let Some(cidxs) = resolve_index_vec(cols, mat.cols, "matrix column") else {
+        return SciVec::from_vec(Vec::new());
+    };
+    SciVec::from_vec(cidxs.into_iter().map(|c| mat.get(ri, c)).collect())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_gather_col(
+    m: *mut SciMat,
+    rows: *mut SciVec,
+    col: i64,
+) -> *mut SciVec {
+    if m.is_null() {
+        sci_runtime_error("null matrix pointer in column gather");
+        return SciVec::from_vec(Vec::new());
+    }
+    let mat = unsafe { &*m };
+    let Some(ridxs) = resolve_index_vec(rows, mat.rows, "matrix row") else {
+        return SciVec::from_vec(Vec::new());
+    };
+    let Some(ci) = resolve_idx_checked(col, mat.cols, "matrix column") else {
+        return SciVec::from_vec(Vec::new());
+    };
+    SciVec::from_vec(ridxs.into_iter().map(|r| mat.get(r, ci)).collect())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_scatter(
+    m: *mut SciMat,
+    rows: *mut SciVec,
+    cols: *mut SciVec,
+    rhs: *mut SciMat,
+    op: i64,
+) {
+    if m.is_null() || rhs.is_null() {
+        sci_runtime_error("null matrix pointer in matrix indexed assignment");
+        return;
+    }
+    let (mrows, mcols) = unsafe { ((*m).rows, (*m).cols) };
+    let Some(ridxs) = resolve_index_vec(rows, mrows, "matrix row") else {
+        return;
+    };
+    let Some(cidxs) = resolve_index_vec(cols, mcols, "matrix column") else {
+        return;
+    };
+    let nr = ridxs.len();
+    let nc = cidxs.len();
+    let (rrows, rcols, rdata) = unsafe { ((*rhs).rows, (*rhs).cols, (*rhs).as_slice().to_vec()) };
+    if rrows != nr || rcols != nc {
+        sci_runtime_error(&format!(
+            "matrix indexed assignment shape mismatch: target ({nr}, {nc}) vs RHS ({rrows}, {rcols})"
+        ));
+        return;
+    }
+    let dst = unsafe { (*m).as_mut_slice() };
+    for (cj, &c) in cidxs.iter().enumerate() {
+        for (ri, &r) in ridxs.iter().enumerate() {
+            let idx = c * mrows + r;
+            dst[idx] = apply_assign_op(dst[idx], rdata[cj * nr + ri], op);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_scatter_scalar(
+    m: *mut SciMat,
+    rows: *mut SciVec,
+    cols: *mut SciVec,
+    val: f64,
+    op: i64,
+) {
+    if m.is_null() {
+        sci_runtime_error("null matrix pointer in scalar matrix indexed assignment");
+        return;
+    }
+    let (mrows, mcols) = unsafe { ((*m).rows, (*m).cols) };
+    let Some(ridxs) = resolve_index_vec(rows, mrows, "matrix row") else {
+        return;
+    };
+    let Some(cidxs) = resolve_index_vec(cols, mcols, "matrix column") else {
+        return;
+    };
+    let dst = unsafe { (*m).as_mut_slice() };
+    for &c in &cidxs {
+        for &r in &ridxs {
+            let idx = c * mrows + r;
+            dst[idx] = apply_assign_op(dst[idx], val, op);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_scatter_row(
+    m: *mut SciMat,
+    row: i64,
+    cols: *mut SciVec,
+    rhs: *mut SciVec,
+    op: i64,
+) {
+    if m.is_null() || rhs.is_null() {
+        sci_runtime_error("null pointer in matrix row indexed assignment");
+        return;
+    }
+    let (mrows, mcols) = unsafe { ((*m).rows, (*m).cols) };
+    let Some(ri) = resolve_idx_checked(row, mrows, "matrix row") else {
+        return;
+    };
+    let Some(cidxs) = resolve_index_vec(cols, mcols, "matrix column") else {
+        return;
+    };
+    let rdata = unsafe { (*rhs).as_slice().to_vec() };
+    if rdata.len() != cidxs.len() {
+        sci_runtime_error(&format!(
+            "matrix row indexed assignment length mismatch: {} vs {}",
+            cidxs.len(),
+            rdata.len()
+        ));
+        return;
+    }
+    let dst = unsafe { (*m).as_mut_slice() };
+    for (c, rv) in cidxs.into_iter().zip(rdata) {
+        let idx = c * mrows + ri;
+        dst[idx] = apply_assign_op(dst[idx], rv, op);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_scatter_row_scalar(
+    m: *mut SciMat,
+    row: i64,
+    cols: *mut SciVec,
+    val: f64,
+    op: i64,
+) {
+    if m.is_null() {
+        sci_runtime_error("null matrix pointer in scalar row indexed assignment");
+        return;
+    }
+    let (mrows, mcols) = unsafe { ((*m).rows, (*m).cols) };
+    let Some(ri) = resolve_idx_checked(row, mrows, "matrix row") else {
+        return;
+    };
+    let Some(cidxs) = resolve_index_vec(cols, mcols, "matrix column") else {
+        return;
+    };
+    let dst = unsafe { (*m).as_mut_slice() };
+    for c in cidxs {
+        let idx = c * mrows + ri;
+        dst[idx] = apply_assign_op(dst[idx], val, op);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_scatter_col(
+    m: *mut SciMat,
+    rows: *mut SciVec,
+    col: i64,
+    rhs: *mut SciVec,
+    op: i64,
+) {
+    if m.is_null() || rhs.is_null() {
+        sci_runtime_error("null pointer in matrix column indexed assignment");
+        return;
+    }
+    let (mrows, mcols) = unsafe { ((*m).rows, (*m).cols) };
+    let Some(ridxs) = resolve_index_vec(rows, mrows, "matrix row") else {
+        return;
+    };
+    let Some(ci) = resolve_idx_checked(col, mcols, "matrix column") else {
+        return;
+    };
+    let rdata = unsafe { (*rhs).as_slice().to_vec() };
+    if rdata.len() != ridxs.len() {
+        sci_runtime_error(&format!(
+            "matrix column indexed assignment length mismatch: {} vs {}",
+            ridxs.len(),
+            rdata.len()
+        ));
+        return;
+    }
+    let dst = unsafe { (*m).as_mut_slice() };
+    for (r, rv) in ridxs.into_iter().zip(rdata) {
+        let idx = ci * mrows + r;
+        dst[idx] = apply_assign_op(dst[idx], rv, op);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_scatter_col_scalar(
+    m: *mut SciMat,
+    rows: *mut SciVec,
+    col: i64,
+    val: f64,
+    op: i64,
+) {
+    if m.is_null() {
+        sci_runtime_error("null matrix pointer in scalar column indexed assignment");
+        return;
+    }
+    let (mrows, mcols) = unsafe { ((*m).rows, (*m).cols) };
+    let Some(ridxs) = resolve_index_vec(rows, mrows, "matrix row") else {
+        return;
+    };
+    let Some(ci) = resolve_idx_checked(col, mcols, "matrix column") else {
+        return;
+    };
+    let dst = unsafe { (*m).as_mut_slice() };
+    for r in ridxs {
+        let idx = ci * mrows + r;
+        dst[idx] = apply_assign_op(dst[idx], val, op);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_eye(n: i64) -> *mut SciMat {
+    let Some((r, c, total)) = checked_mat_dims(n, n) else {
+        return SciMat::from_col_major(0, 0, Vec::new());
+    };
+    let mut data = vec![0.0; total];
+    for i in 0..r {
+        data[i * r + i] = 1.0;
+    }
+    SciMat::from_col_major(r, c, data)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vec_outer(a: *mut SciVec, b: *mut SciVec) -> *mut SciMat {
+    if a.is_null() || b.is_null() {
+        sci_runtime_error("null vector pointer in `outer`");
+        return SciMat::from_col_major(0, 0, Vec::new());
+    }
+    let (sa, sb) = unsafe { ((*a).as_slice(), (*b).as_slice()) };
+    let m = sa.len();
+    let n = sb.len();
+    let Some(total) = m.checked_mul(n).filter(|&t| t <= MAX_ALLOC_ELEMS) else {
+        sci_runtime_error("outer product exceeds maximum allocation limit");
+        return SciMat::from_col_major(0, 0, Vec::new());
+    };
+    let mut out = vec![0.0; total];
+    for (c, &bc) in sb.iter().enumerate() {
+        for (r, &ar) in sa.iter().enumerate() {
+            out[c * m + r] = ar * bc;
+        }
+    }
+    SciMat::from_col_major(m, n, out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_diag_from_vec(v: *mut SciVec) -> *mut SciMat {
+    if v.is_null() {
+        sci_runtime_error("null vector pointer in `diag`");
+        return SciMat::from_col_major(0, 0, Vec::new());
+    }
+    let s = unsafe { (*v).as_slice() };
+    let n = s.len();
+    let Some(total) = n.checked_mul(n).filter(|&t| t <= MAX_ALLOC_ELEMS) else {
+        sci_runtime_error("diag matrix exceeds maximum allocation limit");
+        return SciMat::from_col_major(0, 0, Vec::new());
+    };
+    let mut out = vec![0.0; total];
+    for (i, &val) in s.iter().enumerate() {
+        out[i * n + i] = val;
+    }
+    SciMat::from_col_major(n, n, out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_diag_to_vec(m: *mut SciMat) -> *mut SciVec {
+    if m.is_null() {
+        sci_runtime_error("null matrix pointer in `diag`");
+        return SciVec::from_vec(Vec::new());
+    }
+    let mat = unsafe { &*m };
+    let n = mat.rows.min(mat.cols);
+    let out: Vec<f64> = (0..n).map(|i| mat.get(i, i)).collect();
+    SciVec::from_vec(out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_block_diag(blocks: *mut SciObjVec) -> *mut SciMat {
+    if blocks.is_null() {
+        sci_runtime_error("null block list in `block_diag`");
+        return SciMat::from_col_major(0, 0, Vec::new());
+    }
+    let list = unsafe { &*blocks };
+    let mut total_rows = 0usize;
+    let mut total_cols = 0usize;
+    for &p in &list.elems {
+        if p.is_null() {
+            sci_runtime_error("null matrix element in `block_diag`");
+            return SciMat::from_col_major(0, 0, Vec::new());
+        }
+        let blk = unsafe { &*(p as *const SciMat) };
+        total_rows += blk.rows;
+        total_cols += blk.cols;
+    }
+    let Some(total) = total_rows.checked_mul(total_cols).filter(|&t| t <= MAX_ALLOC_ELEMS) else {
+        sci_runtime_error("block_diag exceeds maximum allocation limit");
+        return SciMat::from_col_major(0, 0, Vec::new());
+    };
+    let mut out = vec![0.0; total];
+    let mut r_off = 0usize;
+    let mut c_off = 0usize;
+    for &p in &list.elems {
+        let blk = unsafe { &*(p as *const SciMat) };
+        for c in 0..blk.cols {
+            for r in 0..blk.rows {
+                out[(c_off + c) * total_rows + (r_off + r)] = blk.get(r, c);
+            }
+        }
+        r_off += blk.rows;
+        c_off += blk.cols;
+    }
+    SciMat::from_col_major(total_rows, total_cols, out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_vstack(mats: *mut SciObjVec) -> *mut SciMat {
+    if mats.is_null() {
+        sci_runtime_error("null matrix list in `vstack`");
+        return SciMat::from_col_major(0, 0, Vec::new());
+    }
+    let list = unsafe { &*mats };
+    if list.elems.is_empty() {
+        return SciMat::from_col_major(0, 0, Vec::new());
+    }
+    let first = unsafe { &*(list.elems[0] as *const SciMat) };
+    let cols = first.cols;
+    let mut total_rows = 0usize;
+    for &p in &list.elems {
+        if p.is_null() {
+            sci_runtime_error("null matrix element in `vstack`");
+            return SciMat::from_col_major(0, 0, Vec::new());
+        }
+        let m = unsafe { &*(p as *const SciMat) };
+        if m.cols != cols {
+            sci_runtime_error(&format!(
+                "vstack column mismatch: expected {cols} columns, found {}",
+                m.cols
+            ));
+            return SciMat::from_col_major(0, 0, Vec::new());
+        }
+        total_rows += m.rows;
+    }
+    let mut out = vec![0.0; total_rows * cols];
+    let mut r_off = 0usize;
+    for &p in &list.elems {
+        let m = unsafe { &*(p as *const SciMat) };
+        for c in 0..cols {
+            for r in 0..m.rows {
+                out[c * total_rows + (r_off + r)] = m.get(r, c);
+            }
+        }
+        r_off += m.rows;
+    }
+    SciMat::from_col_major(total_rows, cols, out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_hstack(mats: *mut SciObjVec) -> *mut SciMat {
+    if mats.is_null() {
+        sci_runtime_error("null matrix list in `hstack`");
+        return SciMat::from_col_major(0, 0, Vec::new());
+    }
+    let list = unsafe { &*mats };
+    if list.elems.is_empty() {
+        return SciMat::from_col_major(0, 0, Vec::new());
+    }
+    let first = unsafe { &*(list.elems[0] as *const SciMat) };
+    let rows = first.rows;
+    let mut total_cols = 0usize;
+    for &p in &list.elems {
+        if p.is_null() {
+            sci_runtime_error("null matrix element in `hstack`");
+            return SciMat::from_col_major(0, 0, Vec::new());
+        }
+        let m = unsafe { &*(p as *const SciMat) };
+        if m.rows != rows {
+            sci_runtime_error(&format!(
+                "hstack row mismatch: expected {rows} rows, found {}",
+                m.rows
+            ));
+            return SciMat::from_col_major(0, 0, Vec::new());
+        }
+        total_cols += m.cols;
+    }
+    let mut out = vec![0.0; rows * total_cols];
+    let mut c_off = 0usize;
+    for &p in &list.elems {
+        let m = unsafe { &*(p as *const SciMat) };
+        for c in 0..m.cols {
+            for r in 0..rows {
+                out[(c_off + c) * rows + r] = m.get(r, c);
+            }
+        }
+        c_off += m.cols;
+    }
+    SciMat::from_col_major(rows, total_cols, out)
+}
+
+// ============================================================================
 // Reference-Counted Pointer Vector (`SciObjVec`: Vec<str>, Vec<Struct>, Vec<Vec>, ...)
 // ============================================================================
 
@@ -1902,6 +3239,282 @@ pub extern "C-unwind" fn sci_obj_vec_slice(
         }
     }
     SciObjVec::from_elems(sub, vec.is_rc)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_obj_vec_pop(v: *mut SciObjVec) -> *mut SciTuple {
+    let opt = sci_tuple_new(2);
+    if v.is_null() {
+        sci_runtime_error("null vector pointer in `pop`");
+        return opt;
+    }
+    let vec = unsafe { &mut *v };
+    if let Some(p) = vec.elems.pop() {
+        sci_tuple_set_i64(opt, 0, 1);
+        if vec.is_rc {
+            sci_tuple_set_ptr(opt, 1, p);
+            sci_release(p);
+        } else {
+            sci_tuple_set_raw_ptr(opt, 1, p);
+        }
+    } else {
+        sci_tuple_set_i64(opt, 0, 0);
+    }
+    opt
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_obj_vec_extend(dst: *mut SciObjVec, src: *mut SciObjVec) {
+    if dst.is_null() || src.is_null() {
+        sci_runtime_error("null vector pointer in `extend`");
+        return;
+    }
+    let items: Vec<*mut u8> = unsafe { (*src).elems.clone() };
+    let dvec = unsafe { &mut *dst };
+    if dvec.is_rc {
+        for &p in &items {
+            sci_retain(p);
+        }
+    }
+    dvec.elems.extend_from_slice(&items);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_obj_vec_clear(v: *mut SciObjVec) {
+    if v.is_null() {
+        sci_runtime_error("null vector pointer in `clear`");
+        return;
+    }
+    let vec = unsafe { &mut *v };
+    if vec.is_rc {
+        for &p in &vec.elems {
+            sci_release(p);
+        }
+    }
+    vec.elems.clear();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_obj_vec_insert(v: *mut SciObjVec, idx: i64, val: *mut u8) {
+    if v.is_null() {
+        sci_runtime_error("null vector pointer in `insert`");
+        return;
+    }
+    let vec = unsafe { &mut *v };
+    let len = vec.elems.len();
+    let pos = if idx < 0 { len as i64 + idx } else { idx };
+    if pos < 0 || (pos as usize) > len {
+        sci_runtime_error(&format!(
+            "insert index {idx} out of bounds for vector of length {len}"
+        ));
+        return;
+    }
+    if vec.is_rc {
+        sci_retain(val);
+    }
+    vec.elems.insert(pos as usize, val);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_obj_vec_remove(v: *mut SciObjVec, idx: i64) -> *mut u8 {
+    if v.is_null() {
+        sci_runtime_error("null vector pointer in `remove`");
+        return std::ptr::null_mut();
+    }
+    let vec = unsafe { &mut *v };
+    let Some(pos) = resolve_idx_checked(idx, vec.elems.len(), "vector") else {
+        return std::ptr::null_mut();
+    };
+    // Removing transfers the vector's owned (+1) reference directly to the caller!
+    vec.elems.remove(pos)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_obj_vec_reverse(v: *mut SciObjVec) {
+    if v.is_null() {
+        sci_runtime_error("null vector pointer in `reverse`");
+        return;
+    }
+    unsafe {
+        (*v).elems.reverse();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_obj_vec_concat(vecs: *mut SciObjVec, elem_is_rc: i8) -> *mut SciObjVec {
+    let is_rc = elem_is_rc != 0;
+    if vecs.is_null() {
+        sci_runtime_error("null vector list in `concat`");
+        return SciObjVec::from_elems(Vec::new(), is_rc);
+    }
+    let list = unsafe { &*vecs };
+    let mut out = Vec::new();
+    for &p in &list.elems {
+        if !p.is_null() {
+            let sub = unsafe { &*(p as *const SciObjVec) };
+            for &elem in &sub.elems {
+                if is_rc {
+                    sci_retain(elem);
+                }
+                out.push(elem);
+            }
+        }
+    }
+    SciObjVec::from_elems(out, is_rc)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_obj_vec_gather(v: *mut SciObjVec, idxs: *mut SciVec) -> *mut SciObjVec {
+    if v.is_null() {
+        sci_runtime_error("null vector pointer in index gather");
+        return SciObjVec::from_elems(Vec::new(), true);
+    }
+    let vec = unsafe { &*v };
+    let Some(indices) = resolve_index_vec(idxs, vec.elems.len(), "vector") else {
+        return SciObjVec::from_elems(Vec::new(), vec.is_rc);
+    };
+    let mut out = Vec::with_capacity(indices.len());
+    for i in indices {
+        let p = vec.elems[i];
+        if vec.is_rc {
+            sci_retain(p);
+        }
+        out.push(p);
+    }
+    SciObjVec::from_elems(out, vec.is_rc)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_obj_vec_mask_get(v: *mut SciObjVec, mask: *mut SciVec) -> *mut SciObjVec {
+    if v.is_null() {
+        sci_runtime_error("null vector pointer in mask read");
+        return SciObjVec::from_elems(Vec::new(), true);
+    }
+    let vec = unsafe { &*v };
+    let Some(indices) = resolve_mask_vec(mask, vec.elems.len(), "vector") else {
+        return SciObjVec::from_elems(Vec::new(), vec.is_rc);
+    };
+    let mut out = Vec::with_capacity(indices.len());
+    for i in indices {
+        let p = vec.elems[i];
+        if vec.is_rc {
+            sci_retain(p);
+        }
+        out.push(p);
+    }
+    SciObjVec::from_elems(out, vec.is_rc)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_obj_vec_slice_set(
+    v: *mut SciObjVec,
+    start: i64,
+    has_start: i8,
+    end: i64,
+    has_end: i8,
+    inclusive: i8,
+    rhs: *mut SciObjVec,
+) {
+    if v.is_null() || rhs.is_null() {
+        sci_runtime_error("null vector pointer in slice assignment");
+        return;
+    }
+    let len = unsafe { (*v).elems.len() };
+    let Some((lo, hi)) = resolve_range_checked(len, start, has_start, end, has_end, inclusive, "vector") else {
+        return;
+    };
+    let rhs_elems: Vec<*mut u8> = unsafe { (*rhs).elems.clone() };
+    if rhs_elems.len() != hi - lo {
+        sci_runtime_error(&format!(
+            "slice assignment length mismatch: target slice has length {}, RHS has length {}",
+            hi - lo,
+            rhs_elems.len()
+        ));
+        return;
+    }
+    let dst = unsafe { &mut *v };
+    for (k, p) in rhs_elems.into_iter().enumerate() {
+        if dst.is_rc {
+            sci_retain(p);
+            let old = dst.elems[lo + k];
+            dst.elems[lo + k] = p;
+            sci_release(old);
+        } else {
+            dst.elems[lo + k] = p;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_obj_vec_scatter(
+    v: *mut SciObjVec,
+    idxs: *mut SciVec,
+    rhs: *mut SciObjVec,
+) {
+    if v.is_null() || rhs.is_null() {
+        sci_runtime_error("null vector pointer in indexed assignment");
+        return;
+    }
+    let len = unsafe { (*v).elems.len() };
+    let Some(indices) = resolve_index_vec(idxs, len, "vector") else {
+        return;
+    };
+    let rhs_elems: Vec<*mut u8> = unsafe { (*rhs).elems.clone() };
+    if rhs_elems.len() != indices.len() {
+        sci_runtime_error(&format!(
+            "indexed assignment length mismatch: {} indices vs {} values",
+            indices.len(),
+            rhs_elems.len()
+        ));
+        return;
+    }
+    let dst = unsafe { &mut *v };
+    for (idx, p) in indices.into_iter().zip(rhs_elems) {
+        if dst.is_rc {
+            sci_retain(p);
+            let old = dst.elems[idx];
+            dst.elems[idx] = p;
+            sci_release(old);
+        } else {
+            dst.elems[idx] = p;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_obj_vec_mask_set(
+    v: *mut SciObjVec,
+    mask: *mut SciVec,
+    rhs: *mut SciObjVec,
+) {
+    if v.is_null() || rhs.is_null() {
+        sci_runtime_error("null vector pointer in mask assignment");
+        return;
+    }
+    let len = unsafe { (*v).elems.len() };
+    let Some(indices) = resolve_mask_vec(mask, len, "vector") else {
+        return;
+    };
+    let rhs_elems: Vec<*mut u8> = unsafe { (*rhs).elems.clone() };
+    if rhs_elems.len() != indices.len() {
+        sci_runtime_error(&format!(
+            "mask assignment length mismatch: {} selected elements vs {} values",
+            indices.len(),
+            rhs_elems.len()
+        ));
+        return;
+    }
+    let dst = unsafe { &mut *v };
+    for (idx, p) in indices.into_iter().zip(rhs_elems) {
+        if dst.is_rc {
+            sci_retain(p);
+            let old = dst.elems[idx];
+            dst.elems[idx] = p;
+            sci_release(old);
+        } else {
+            dst.elems[idx] = p;
+        }
+    }
 }
 
 unsafe fn obj_as_str<'a>(p: *mut u8) -> &'a str {
@@ -2144,6 +3757,8 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_print_vec", sci_print_vec as *const u8),
         ("sci_print_mat", sci_print_mat as *const u8),
         ("sci_assert", sci_assert as *const u8),
+        ("sci_panic", sci_panic as *const u8),
+        ("sci_panic_static", sci_panic_static as *const u8),
         ("sci_sin", sci_sin as *const u8),
         ("sci_cos", sci_cos as *const u8),
         ("sci_tan", sci_tan as *const u8),
@@ -2163,6 +3778,16 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_floor", sci_floor as *const u8),
         ("sci_ceil", sci_ceil as *const u8),
         ("sci_round", sci_round as *const u8),
+        ("sci_hypot", sci_hypot as *const u8),
+        ("sci_atan2", sci_atan2 as *const u8),
+        ("sci_cbrt", sci_cbrt as *const u8),
+        ("sci_sign", sci_sign as *const u8),
+        ("sci_clamp_f64", sci_clamp_f64 as *const u8),
+        ("sci_clamp_i64", sci_clamp_i64 as *const u8),
+        ("sci_min_f64", sci_min_f64 as *const u8),
+        ("sci_max_f64", sci_max_f64 as *const u8),
+        ("sci_min_i64", sci_min_i64 as *const u8),
+        ("sci_max_i64", sci_max_i64 as *const u8),
         ("sci_ad_pow_deriv", sci_ad_pow_deriv as *const u8),
         ("sci_ad_abs_deriv", sci_ad_abs_deriv as *const u8),
         ("sci_vec_new", sci_vec_new as *const u8),
@@ -2172,6 +3797,24 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_vec_get", sci_vec_get as *const u8),
         ("sci_vec_set", sci_vec_set as *const u8),
         ("sci_vec_push", sci_vec_push as *const u8),
+        ("sci_vec_pop", sci_vec_pop as *const u8),
+        ("sci_vec_extend", sci_vec_extend as *const u8),
+        ("sci_vec_clear", sci_vec_clear as *const u8),
+        ("sci_vec_insert", sci_vec_insert as *const u8),
+        ("sci_vec_remove", sci_vec_remove as *const u8),
+        ("sci_vec_reverse", sci_vec_reverse as *const u8),
+        ("sci_vec_concat", sci_vec_concat as *const u8),
+        ("sci_vec_gather", sci_vec_gather as *const u8),
+        ("sci_vec_mask_get", sci_vec_mask_get as *const u8),
+        ("sci_vec_slice_set", sci_vec_slice_set as *const u8),
+        ("sci_vec_slice_set_scalar", sci_vec_slice_set_scalar as *const u8),
+        ("sci_vec_scatter", sci_vec_scatter as *const u8),
+        ("sci_vec_scatter_scalar", sci_vec_scatter_scalar as *const u8),
+        ("sci_vec_mask_set", sci_vec_mask_set as *const u8),
+        ("sci_vec_mask_set_scalar", sci_vec_mask_set_scalar as *const u8),
+        ("sci_vec_cmp", sci_vec_cmp as *const u8),
+        ("sci_vec_cmp_scalar", sci_vec_cmp_scalar as *const u8),
+        ("sci_vec_cmp_scalar_lhs", sci_vec_cmp_scalar_lhs as *const u8),
         ("sci_vec_copy", sci_vec_copy as *const u8),
         ("sci_vec_slice", sci_vec_slice as *const u8),
         ("sci_vec_eq", sci_vec_eq as *const u8),
@@ -2187,8 +3830,17 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_vec_add_scalar", sci_vec_add_scalar as *const u8),
         ("sci_vec_pow_scalar", sci_vec_pow_scalar as *const u8),
         ("sci_vec_map_unary", sci_vec_map_unary as *const u8),
+        ("sci_range_indices", sci_range_indices as *const u8),
+        ("sci_mask_to_indices", sci_mask_to_indices as *const u8),
         ("sci_mat_new", sci_mat_new as *const u8),
         ("sci_mat_ones", sci_mat_ones as *const u8),
+        ("sci_mat_eye", sci_mat_eye as *const u8),
+        ("sci_vec_outer", sci_vec_outer as *const u8),
+        ("sci_mat_diag_from_vec", sci_mat_diag_from_vec as *const u8),
+        ("sci_mat_diag_to_vec", sci_mat_diag_to_vec as *const u8),
+        ("sci_mat_block_diag", sci_mat_block_diag as *const u8),
+        ("sci_mat_vstack", sci_mat_vstack as *const u8),
+        ("sci_mat_hstack", sci_mat_hstack as *const u8),
         ("sci_mat_shape", sci_mat_shape as *const u8),
         ("sci_mat_copy", sci_mat_copy as *const u8),
         ("sci_mat_eq", sci_mat_eq as *const u8),
@@ -2196,6 +3848,27 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_mat_set", sci_mat_set as *const u8),
         ("sci_mat_row", sci_mat_row as *const u8),
         ("sci_mat_col", sci_mat_col as *const u8),
+        ("sci_mat_submat_range", sci_mat_submat_range as *const u8),
+        ("sci_mat_row_range", sci_mat_row_range as *const u8),
+        ("sci_mat_col_range", sci_mat_col_range as *const u8),
+        ("sci_mat_submat_range_set", sci_mat_submat_range_set as *const u8),
+        ("sci_mat_submat_range_set_scalar", sci_mat_submat_range_set_scalar as *const u8),
+        ("sci_mat_row_range_set", sci_mat_row_range_set as *const u8),
+        ("sci_mat_row_range_set_scalar", sci_mat_row_range_set_scalar as *const u8),
+        ("sci_mat_col_range_set", sci_mat_col_range_set as *const u8),
+        ("sci_mat_col_range_set_scalar", sci_mat_col_range_set_scalar as *const u8),
+        ("sci_mat_gather", sci_mat_gather as *const u8),
+        ("sci_mat_gather_row", sci_mat_gather_row as *const u8),
+        ("sci_mat_gather_col", sci_mat_gather_col as *const u8),
+        ("sci_mat_scatter", sci_mat_scatter as *const u8),
+        ("sci_mat_scatter_scalar", sci_mat_scatter_scalar as *const u8),
+        ("sci_mat_scatter_row", sci_mat_scatter_row as *const u8),
+        ("sci_mat_scatter_row_scalar", sci_mat_scatter_row_scalar as *const u8),
+        ("sci_mat_scatter_col", sci_mat_scatter_col as *const u8),
+        ("sci_mat_scatter_col_scalar", sci_mat_scatter_col_scalar as *const u8),
+        ("sci_mat_cmp", sci_mat_cmp as *const u8),
+        ("sci_mat_cmp_scalar", sci_mat_cmp_scalar as *const u8),
+        ("sci_mat_cmp_scalar_lhs", sci_mat_cmp_scalar_lhs as *const u8),
         ("sci_mat_add", sci_mat_add as *const u8),
         ("sci_mat_sub", sci_mat_sub as *const u8),
         ("sci_mat_mul_elem", sci_mat_mul_elem as *const u8),
@@ -2213,6 +3886,18 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_obj_vec_get", sci_obj_vec_get as *const u8),
         ("sci_obj_vec_set", sci_obj_vec_set as *const u8),
         ("sci_obj_vec_push", sci_obj_vec_push as *const u8),
+        ("sci_obj_vec_pop", sci_obj_vec_pop as *const u8),
+        ("sci_obj_vec_extend", sci_obj_vec_extend as *const u8),
+        ("sci_obj_vec_clear", sci_obj_vec_clear as *const u8),
+        ("sci_obj_vec_insert", sci_obj_vec_insert as *const u8),
+        ("sci_obj_vec_remove", sci_obj_vec_remove as *const u8),
+        ("sci_obj_vec_reverse", sci_obj_vec_reverse as *const u8),
+        ("sci_obj_vec_concat", sci_obj_vec_concat as *const u8),
+        ("sci_obj_vec_gather", sci_obj_vec_gather as *const u8),
+        ("sci_obj_vec_mask_get", sci_obj_vec_mask_get as *const u8),
+        ("sci_obj_vec_slice_set", sci_obj_vec_slice_set as *const u8),
+        ("sci_obj_vec_scatter", sci_obj_vec_scatter as *const u8),
+        ("sci_obj_vec_mask_set", sci_obj_vec_mask_set as *const u8),
         ("sci_obj_vec_slice", sci_obj_vec_slice as *const u8),
         ("sci_obj_vec_eq", sci_obj_vec_eq as *const u8),
         ("sci_str_vec_add", sci_str_vec_add as *const u8),

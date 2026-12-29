@@ -297,3 +297,59 @@ fn parses_brace_comprehensions_and_rejects_old_pipe_syntax() {
         assert!(diags.has_errors(), "expected parse error for `{src}`");
     }
 }
+
+
+#[test]
+fn parses_all_match_patterns_and_multiline_arms() {
+    let src = r#"
+fn classify(x: int) -> int {
+    match x {
+        | -10..=-1 => -1
+        0 => 0
+        1 | 2 | 3 =>
+            10
+        n @ 4..10 => n * 2
+        ..100 => 50
+        100.. => 100
+    }
+}
+
+fn destructure(v: Vec<int, ?>, p: Node, t: (int, int, int, int), e: Shape) -> int {
+    let a = match v {
+        [] => 0
+        [x] => x
+        [first, ..mid, last] => first + last + mid.len()
+        [head, ..] => head
+    }
+    let b = match p {
+        Node { x: 0.0, y: -1.5, .. } => 1
+        model.Node { x, y, .. } => 2
+    }
+    let c = match t {
+        (first, .., last) => first + last
+        (a, b, ..) => a + b
+    }
+    let d = match e {
+        Shape.Rect(width: w, height: h, ..) => 1
+        Shape.Circle(r) | Shape.Square(r) => 2
+        Shape.Empty => 0
+    }
+    a + b + c + d
+}
+"#;
+    let (prog, diags) = parse(FileId(0), src);
+    assert!(!diags.has_errors(), "unexpected parse errors: {:?}", diags);
+    assert_eq!(prog.items.len(), 2);
+
+    // Invalid pattern edge cases: duplicate `..` in tuple/slice, `..=` without upper bound
+    let invalid = [
+        "fn f(t: (int, int)) -> int { match t { (.., ..) => 0 } }",
+        "fn f(v: Vec<int, ?>) -> int { match v { [.., ..] => 0 } }",
+        "fn f(x: int) -> int { match x { 1..= => 0 } }",
+        "fn f(x: int) -> int { match x { .. => 0 } }",
+    ];
+    for bad in invalid {
+        let (_, d) = parse(FileId(0), bad);
+        assert!(d.has_errors(), "expected parse error for `{bad}`");
+    }
+}

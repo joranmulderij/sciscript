@@ -1148,19 +1148,196 @@ impl Parser {
 
     fn parse_pattern(&mut self) -> Pattern {
         self.skip_newlines();
+        // Allow optional leading `|` (e.g. multi-line match arms)
+        let _ = self.eat(&TokenKind::Pipe);
+        let first = self.parse_single_pattern();
+        if !self.at(&TokenKind::Pipe) {
+            return first;
+        }
+        let start = first.span();
+        let mut alts = vec![first];
+        while self.eat(&TokenKind::Pipe) {
+            self.skip_newlines();
+            alts.push(self.parse_single_pattern());
+        }
+        let end = alts.last().map(|p| p.span()).unwrap_or(start);
+        Pattern::Or(alts, start.merge(end))
+    }
+
+    fn try_parse_pattern_bound(&mut self) -> Option<PatternBound> {
+        let tok = self.cur().clone();
+        match tok.kind {
+            TokenKind::Int(n) => {
+                self.bump();
+                Some(PatternBound::Int(n, tok.span))
+            }
+            TokenKind::Float(f) => {
+                self.bump();
+                Some(PatternBound::Float(f, tok.span))
+            }
+            TokenKind::Minus => {
+                let next = self.peek_kind(1).clone();
+                match next {
+                    TokenKind::Int(n) => {
+                        self.bump();
+                        let end = self.bump().span;
+                        Some(PatternBound::Int(-n, tok.span.merge(end)))
+                    }
+                    TokenKind::Float(f) => {
+                        self.bump();
+                        let end = self.bump().span;
+                        Some(PatternBound::Float(-f, tok.span.merge(end)))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_single_pattern(&mut self) -> Pattern {
+        self.skip_newlines();
         let tok = self.cur().clone();
         match tok.kind {
             TokenKind::LParen => {
                 self.bump();
-                let mut pats = Vec::new();
+                self.skip_newlines();
+                let mut elems = Vec::new();
+                let mut rest_pos: Option<usize> = None;
+                let mut saw_comma = false;
                 while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
-                    pats.push(self.parse_pattern());
-                    if !self.eat(&TokenKind::Comma) {
+                    if self.eat(&TokenKind::DotDot) {
+                        if rest_pos.is_some() {
+                            self.diags.push(
+                                Diagnostic::error("`..` can only be used once in a tuple pattern")
+                                    .with_code("E0104")
+                                    .with_label(self.cur().span, "duplicate `..`"),
+                            );
+                        } else {
+                            rest_pos = Some(elems.len());
+                        }
+                    } else {
+                        elems.push(self.parse_pattern());
+                    }
+                    self.skip_newlines();
+                    if self.eat(&TokenKind::Comma) {
+                        saw_comma = true;
+                        self.skip_newlines();
+                    } else {
                         break;
                     }
                 }
                 let end = self.expect(&TokenKind::RParen, "`)`").span;
-                Pattern::Tuple(pats, tok.span.merge(end))
+                // Parenthesized grouping `(1 | 2)` vs tuple `(a, b)` / `()` / `(a,)` / `(..)`
+                if elems.len() == 1 && !saw_comma && rest_pos.is_none() {
+                    elems.into_iter().next().unwrap()
+                } else {
+                    Pattern::Tuple {
+                        elems,
+                        rest_pos,
+                        span: tok.span.merge(end),
+                    }
+                }
+            }
+            TokenKind::LBracket => {
+                self.bump();
+                self.skip_newlines();
+                let mut elems = Vec::new();
+                let mut rest_pos: Option<usize> = None;
+                let mut rest_binding: Option<(String, Span)> = None;
+                while !self.at(&TokenKind::RBracket) && !self.at(&TokenKind::Eof) {
+                    if self.eat(&TokenKind::DotDot) {
+                        if rest_pos.is_some() {
+                            self.diags.push(
+                                Diagnostic::error("`..` can only be used once in a slice pattern")
+                                    .with_code("E0104")
+                                    .with_label(self.cur().span, "duplicate `..`"),
+                            );
+                        } else {
+                            rest_pos = Some(elems.len());
+                            if let TokenKind::Ident(ref rname) = self.cur().kind {
+                                let rname_owned = rname.clone();
+                                let rspan = self.bump().span;
+                                if rname_owned != "_" {
+                                    rest_binding = Some((rname_owned, rspan));
+                                }
+                            }
+                        }
+                    } else {
+                        elems.push(self.parse_pattern());
+                    }
+                    self.skip_newlines();
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                    self.skip_newlines();
+                }
+                let end = self.expect(&TokenKind::RBracket, "`]`").span;
+                Pattern::Slice {
+                    elems,
+                    rest_pos,
+                    rest_binding,
+                    span: tok.span.merge(end),
+                }
+            }
+            TokenKind::DotDot | TokenKind::DotDotEq => {
+                let inclusive = tok.kind == TokenKind::DotDotEq;
+                self.bump();
+                if let Some(end_bound) = self.try_parse_pattern_bound() {
+                    let end_span = end_bound.span();
+                    Pattern::Range {
+                        start: None,
+                        end: Some(end_bound),
+                        inclusive,
+                        span: tok.span.merge(end_span),
+                    }
+                } else {
+                    self.diags.push(
+                        Diagnostic::error("expected upper bound in range pattern")
+                            .with_code("E0104")
+                            .with_label(tok.span, "expected numeric bound after `..`"),
+                    );
+                    Pattern::Wildcard(tok.span)
+                }
+            }
+            TokenKind::Int(_) | TokenKind::Float(_) | TokenKind::Minus => {
+                let Some(start_bound) = self.try_parse_pattern_bound() else {
+                    self.diags.push(
+                        Diagnostic::error("expected numeric literal after `-` in pattern")
+                            .with_code("E0104")
+                            .with_label(tok.span, "expected number"),
+                    );
+                    self.bump();
+                    return Pattern::Wildcard(tok.span);
+                };
+                let start_span = start_bound.span();
+                if self.at(&TokenKind::DotDot) || self.at(&TokenKind::DotDotEq) {
+                    let inclusive = self.cur().kind == TokenKind::DotDotEq;
+                    let op_span = self.bump().span;
+                    let end_bound = self.try_parse_pattern_bound();
+                    if inclusive && end_bound.is_none() {
+                        self.diags.push(
+                            Diagnostic::error("inclusive range pattern `..=` requires an upper bound")
+                                .with_code("E0104")
+                                .with_label(op_span, "expected upper bound"),
+                        );
+                    }
+                    let end_span = end_bound
+                        .as_ref()
+                        .map(|b| b.span())
+                        .unwrap_or(op_span);
+                    Pattern::Range {
+                        start: Some(start_bound),
+                        end: end_bound,
+                        inclusive,
+                        span: start_span.merge(end_span),
+                    }
+                } else {
+                    match start_bound {
+                        PatternBound::Int(n, sp) => Pattern::IntLit(n, sp),
+                        PatternBound::Float(f, sp) => Pattern::FloatLit(f, sp),
+                    }
+                }
             }
             TokenKind::Ident(ref s) if s == "_" => {
                 self.bump();
@@ -1168,36 +1345,118 @@ impl Parser {
             }
             TokenKind::Ident(mut s) => {
                 self.bump();
+                // Binding `@` pattern: `x @ subpat`
+                if self.eat(&TokenKind::At) {
+                    let subpat = self.parse_single_pattern();
+                    let end = subpat.span();
+                    return Pattern::Binding {
+                        name: s,
+                        name_span: tok.span,
+                        subpat: Box::new(subpat),
+                        span: tok.span.merge(end),
+                    };
+                }
+                let mut path = vec![s.clone()];
+                let mut path_spans = vec![tok.span];
                 let mut end = tok.span;
                 while self.eat(&TokenKind::Dot) {
                     let (seg, seg_span) = self.expect_ident();
                     s.push('.');
                     s.push_str(&seg);
+                    path.push(seg);
+                    path_spans.push(seg_span);
                     end = seg_span;
                 }
                 let name_span = tok.span.merge(end);
-                if self.eat(&TokenKind::LParen) {
-                    let mut args = Vec::new();
-                    while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
-                        args.push(self.parse_pattern());
+                if self.eat(&TokenKind::LBrace) {
+                    // Struct pattern: `Node { x, y: py, .. }`
+                    self.skip_newlines();
+                    let mut fields = Vec::new();
+                    let mut has_rest = false;
+                    while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+                        if self.eat(&TokenKind::DotDot) {
+                            has_rest = true;
+                            self.skip_newlines();
+                            self.eat(&TokenKind::Comma);
+                            self.skip_newlines();
+                            break;
+                        }
+                        let (fname, fspan) = self.expect_ident();
+                        let (fpat, full_fspan) = if self.eat(&TokenKind::Colon) {
+                            let p = self.parse_pattern();
+                            let sp = fspan.merge(p.span());
+                            (p, sp)
+                        } else {
+                            (Pattern::Ident(fname.clone(), fspan), fspan)
+                        };
+                        fields.push(StructFieldPat {
+                            name: fname,
+                            name_span: fspan,
+                            pat: fpat,
+                            span: full_fspan,
+                        });
+                        self.skip_newlines();
                         if !self.eat(&TokenKind::Comma) {
                             break;
                         }
+                        self.skip_newlines();
+                    }
+                    let close = self.expect(&TokenKind::RBrace, "`}`").span;
+                    Pattern::Struct {
+                        path,
+                        path_spans,
+                        fields,
+                        has_rest,
+                        span: tok.span.merge(close),
+                    }
+                } else if self.eat(&TokenKind::LParen) {
+                    // Enum variant pattern: positional `V(a, b, ..)` or named `V(width: w, ..)`
+                    self.skip_newlines();
+                    let mut args = Vec::new();
+                    let mut named_args = Vec::new();
+                    let mut has_rest = false;
+                    while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
+                        if self.eat(&TokenKind::DotDot) {
+                            has_rest = true;
+                            self.skip_newlines();
+                            self.eat(&TokenKind::Comma);
+                            self.skip_newlines();
+                            break;
+                        }
+                        if matches!(self.cur().kind, TokenKind::Ident(_))
+                            && self.peek_kind(1) == &TokenKind::Colon
+                        {
+                            let (fname, fspan) = self.expect_ident();
+                            self.bump(); // `:`
+                            let fpat = self.parse_pattern();
+                            let full_fspan = fspan.merge(fpat.span());
+                            named_args.push(StructFieldPat {
+                                name: fname,
+                                name_span: fspan,
+                                pat: fpat,
+                                span: full_fspan,
+                            });
+                        } else {
+                            args.push(self.parse_pattern());
+                        }
+                        self.skip_newlines();
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                        self.skip_newlines();
                     }
                     end = self.expect(&TokenKind::RParen, "`)`").span;
                     Pattern::Variant {
                         name: s,
                         name_span,
                         args,
+                        named_args,
+                        has_rest,
                         span: tok.span.merge(end),
                     }
                 } else {
                     Pattern::Ident(s, name_span)
                 }
-            }
-            TokenKind::Int(n) => {
-                self.bump();
-                Pattern::IntLit(n, tok.span)
             }
             TokenKind::KwTrue => {
                 self.bump();
@@ -1962,6 +2221,7 @@ impl Parser {
                 None
             };
             self.expect(&TokenKind::FatArrow, "`=>`");
+            self.skip_newlines();
             let body = self.parse_expr();
             let span = arm_start.merge(body.span);
             arms.push(MatchArm {

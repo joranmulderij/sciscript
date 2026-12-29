@@ -2,6 +2,12 @@
 
 use elements.elements.{ElementBehavior}
 
+/// Reference to a node in a `Model`, either by integer index or by string label.
+pub enum NodeRef {
+    Index(idx: int)
+    Label(label: str)
+}
+
 /// A 2D structural node with position, applied loads, boundary conditions, and optional label.
 pub struct Node {
     pub x: float
@@ -12,7 +18,7 @@ pub struct Node {
     pub fix_x: bool = false
     pub fix_y: bool = false
     pub fix_rot: bool = false
-    pub label: str = ""
+    pub label: Option<str> = None
 }
 
 impl Node {
@@ -29,6 +35,7 @@ impl Node {
         fix_rot: bool = false,
         label: str = "",
     ) -> Self {
+        let opt_label = if label == "" { None } else { Some(label) }
         Node {
             x: x,
             y: y,
@@ -38,7 +45,7 @@ impl Node {
             fix_x: fix_pos || fix_x,
             fix_y: fix_pos || fix_y,
             fix_rot: fix_rot,
-            label: label,
+            label: opt_label,
         }
     }
 }
@@ -46,10 +53,8 @@ impl Node {
 /// A structural element connecting two model nodes (referenced by index or by string label),
 /// optionally subdivided into `nbeams` equal-length segments.
 pub struct Element {
-    pub node1_idx: int = -1
-    pub node2_idx: int = -1
-    pub node1_label: str = ""
-    pub node2_label: str = ""
+    pub node1: NodeRef
+    pub node2: NodeRef
     pub properties: ElementBehavior
     pub nbeams: int = 1
 }
@@ -64,8 +69,8 @@ impl Element {
     ) -> Self {
         assert nbeams >= 1, "nbeams must be at least 1."
         Element {
-            node1_idx: node1,
-            node2_idx: node2,
+            node1: NodeRef.Index(node1),
+            node2: NodeRef.Index(node2),
             properties: properties,
             nbeams: nbeams,
         }
@@ -80,8 +85,8 @@ impl Element {
     ) -> Self {
         assert nbeams >= 1, "nbeams must be at least 1."
         Element {
-            node1_label: node1,
-            node2_label: node2,
+            node1: NodeRef.Label(node1),
+            node2: NodeRef.Label(node2),
             properties: properties,
             nbeams: nbeams,
         }
@@ -102,20 +107,22 @@ impl Model {
         }
     }
 
-    /// Resolves a node reference given either a non-negative index or a non-empty label.
-    pub fn resolve_node_index(self, idx: int, label: str) -> int {
-        if idx >= 0 {
-            assert idx < self.nodes.len(), "Node index out of bounds."
-            return idx
-        }
-        assert label != "", "Element endpoint must specify a node index or label."
-        for i in 0..self.nodes.len() {
-            if self.nodes[i].label == label {
-                return i
+    /// Resolves a `NodeRef` to its integer index in `self.nodes`.
+    pub fn resolve_node_index(self, node_ref: NodeRef) -> int {
+        match node_ref {
+            NodeRef.Index(idx) => {
+                assert idx >= 0 && idx < self.nodes.len(), "Node index out of bounds."
+                idx
+            }
+            NodeRef.Label(label) => {
+                for (i, nd) in enumerate(self.nodes) {
+                    if nd.label == Some(label) {
+                        return i
+                    }
+                }
+                panic("Node with label '${label}' not found.")
             }
         }
-        assert false, "Node with label not found."
-        -1
     }
 
     /// Returns the node at integer index `idx`.
@@ -125,7 +132,6 @@ impl Model {
 
     /// Returns the first node matching string `label`.
     pub fn get_node_by_label(self, label: str) -> Node {
-        let idx = self.resolve_node_index(-1, label)
-        self.nodes[idx]
+        self.nodes[self.resolve_node_index(NodeRef.Label(label))]
     }
 }

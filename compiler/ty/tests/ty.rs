@@ -123,7 +123,7 @@ fn rhs(t: float[s], y: Vec<float, 2>) -> Vec<float, 2> {
 }
 
 fn main() {
-    let sol: ode.OdeSolution = ode.solve(rhs, y0: [0.25, 0.0], t_span: (0.0 [s], 6.0 [s]))?
+    let sol: ode.OdeSolution = ode.solve(rhs, y0: [0.25, 0.0], t_span: (0.0 [s], 6.0 [s]))
     let ts: Vec<float[s], ?> = sol.t
     let xs: Vec<float, ?> = sol.y[0]
     let x_end: float = xs[-1]
@@ -154,4 +154,159 @@ fn main() {
         bare_diags.has_errors(),
         "type checker should not know about `ode` or `OdeSolution` without packages"
     );
+}
+
+
+#[test]
+fn checks_growable_vec_option_result_panic_slicing_and_match_patterns() {
+    // 1. Valid usages of all new features
+    let ok_src = r#"
+struct Pt { x: float, y: float, tag: str }
+enum Kind { A(v: int, w: float), B(w: float, v: int), Empty }
+
+fn may_opt(flag: bool) -> Option<int> {
+    if flag { Some(42) } else { None }
+}
+
+fn use_try_opt(flag: bool) -> Option<int> {
+    let v = may_opt(flag)?
+    Some(v + 1)
+}
+
+fn may_res(flag: bool) -> Result<float, str> {
+    if flag { Ok(3.5) } else { Err("nope") }
+}
+
+fn use_try_res(flag: bool) -> Result<float, str> {
+    let v = may_res(flag)?
+    Ok(v * 2.0)
+}
+
+fn diverge_ok(x: int) -> int {
+    if x < 0 {
+        panic("negative")
+    }
+    match may_opt(x > 0) {
+        Some(n) => n
+        None => panic("missing")
+    }
+}
+
+fn demo() {
+    var xs: Vec<int, ?> = []
+    xs.push(1)
+    xs.extend([2, 3])
+    xs.insert(0, 0)
+    let _r: int = xs.remove(1)
+    let _p: Option<int> = xs.pop()
+    xs.reverse()
+    let _e: bool = xs.is_empty()
+    xs.clear()
+
+    let mask = [1.0, 2.0, 3.0] .> 1.5
+    let inv_mask = !mask
+    var v = [10.0, 20.0, 30.0]
+    let _g = v[[0, 2]]
+    let _m = v[inv_mask]
+    v[0..2] = 5.0
+    v[[0, 2]] += [1.0, 2.0]
+    v[mask] = 0.0
+
+    var M = eye(3)
+    let _sub: Mat<float, ?, ?> = M[0..2, 1..3]
+    let _rr: Vec<float, ?> = M[0, 1..3]
+    let _cc: Vec<float, ?> = M[0..2, 1]
+    M[0..2, 0..2] = eye(2)
+    M[[0, 2], [0, 2]] += eye(2)
+    M[0, ..] = [1.0, 2.0, 3.0]
+
+    let dist: float[m] = hypot(3.0 [m], 4.0 [m])
+    let ang: float = atan2(1.0 [m], 1.0 [m])
+    let area: Mat<float[m^2], 2, 3> = outer([1.0 [m], 2.0 [m]], [3.0 [m], 4.0 [m], 5.0 [m]])
+    let _d: float[m] = clamp(dist, 0.0 [m], 10.0 [m])
+    let _mn: float[m] = min(dist, 2.0 [m])
+    let _mx: int = max(3, 5)
+    let _s: float = sign(dist)
+    let _c: float = cbrt(-8.0)
+    let _ = (ang, area, _d, _mn, _mx, _s, _c)
+
+    let k = Kind.A(1, 2.0)
+    let _z = match k {
+        Kind.A(v, w) | Kind.B(w, v) => w + (v as float)
+        Kind.Empty => 0.0
+    }
+    let _named = match k {
+        Kind.A(w: ww, ..) => ww
+        _ => 0.0
+    }
+    let pt = Pt { x: 1.0, y: 2.0, tag: "p" }
+    let _px = match pt {
+        Pt { x: 0.0, .. } => 0.0
+        Pt { x, y, .. } => x + y
+    }
+    let _sl = match xs {
+        [] => 0
+        [a] => a
+        [first, ..rest, last] => first + last + rest.len()
+    }
+    for (i, val) in enumerate(v) {
+        let _ = (i, val)
+    }
+    for (a, b) in zip([1, 2], ["x", "y"]) {
+        let _ = (a, b)
+    }
+}
+"#;
+    let (prog, pdiags) = parse(FileId(0), ok_src);
+    assert!(!pdiags.has_errors(), "parse errors: {:?}", pdiags);
+    let (_, tdiags) = check(&prog);
+    assert!(!tdiags.has_errors(), "unexpected type errors: {:?}", tdiags);
+
+    // 2. Negative edge cases: every static rule must fire the expected diagnostic code
+    let bad_cases = [
+        // Push on immutable Vec
+        ("fn main() { let v: Vec<int, ?> = []\n v.push(1) }", "E0206"),
+        // Push / pop / extend / clear / insert / remove on fixed-size Vec
+        ("fn main() { var v = [1, 2, 3]\n v.push(4) }", "E0306"),
+        ("fn main() { var v = [1, 2, 3]\n let _ = v.pop() }", "E0306"),
+        ("fn main() { var v = [1, 2, 3]\n v.clear() }", "E0306"),
+        ("fn main() { var v = [1, 2, 3]\n v.extend([4]) }", "E0306"),
+        ("fn main() { var v = [1, 2, 3]\n v.insert(0, 9) }", "E0306"),
+        ("fn main() { var v = [1, 2, 3]\n let _ = v.remove(0) }", "E0306"),
+        // `?` on non-Option/Result and mismatched enclosing return type
+        ("fn f() -> int { let x = 5? \n x }", "E0204"),
+        ("fn f() -> int { let x: Option<int> = Some(1)\n x? }", "E0204"),
+        ("fn f() -> Result<int, int> { let x: Result<int, str> = Err(\"a\")\n x? }", "E0204"),
+        // `panic` with non-string message
+        ("fn main() { panic(123) }", "E0204"),
+        // Unit mismatch in hypot / atan2
+        ("fn main() { let _ = hypot(1.0 [m], 2.0 [s]) }", "E0201"),
+        ("fn main() { let _ = atan2(1.0 [m], 2.0 [kg]) }", "E0201"),
+        // Or-pattern mismatched bindings
+        ("enum E { A(int), B(int) }\nfn f(e: E) -> int { match e { E.A(x) | E.B(y) => x } }", "E0204"),
+        // Inverted range pattern & float bound on int
+        ("fn f(x: int) -> int { match x { 5..2 => 1, _ => 0 } }", "E0204"),
+        ("fn f(x: int) -> int { match x { 5..=4 => 1, _ => 0 } }", "E0204"),
+        ("fn f(x: int) -> int { match x { 0.0..1.0 => 1, _ => 0 } }", "E0204"),
+        // Struct pattern missing field without `..` and unknown field
+        ("struct S { a: int, b: int }\nfn f(s: S) -> int { match s { S { a } => a } }", "E0207"),
+        ("struct S { a: int }\nfn f(s: S) -> int { match s { S { nope, .. } => 0 } }", "E0207"),
+        // Variant pattern mixing positional & named or missing named field without `..`
+        ("enum E { V(a: int, b: int) }\nfn f(e: E) -> int { match e { E.V(a: x) => x } }", "E0204"),
+        // Slice pattern on non-Vec
+        ("fn f(x: int) -> int { match x { [a] => a, _ => 0 } }", "E0204"),
+        // Tuple pattern with too many elements even with `..`
+        ("fn f(t: (int, int)) -> int { match t { (a, b, c, ..) => a } }", "E0204"),
+    ];
+
+    for (src, code) in bad_cases {
+        let (p, pd) = parse(FileId(0), src);
+        assert!(!pd.has_errors(), "unexpected parse error for `{src}`: {:?}", pd);
+        let (_, td) = check(&p);
+        assert!(
+            td.items().iter().any(|d| d.code.as_deref() == Some(code)),
+            "expected error `{code}` for `{src}`, got: {:?}",
+            td.items()
+        );
+    }
 }

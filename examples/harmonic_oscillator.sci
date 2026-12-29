@@ -15,7 +15,7 @@ fn osc_rhs(t: float[s], y: Vec<float, 2>) -> Vec<float, 2> {
 
 fn main() {
     let y0 = [0.25, 0.0]
-    let sol = ode.solve(osc_rhs, y0: y0, t_span: (0.0 [s], 6.0 [s]))?
+    let sol = ode.solve(osc_rhs, y0: y0, t_span: (0.0 [s], 6.0 [s]))
 
     let xs_cm = sol.y[0] * 100.0
     print("Simulated ${sol.t.len()} adaptive RK45 steps")

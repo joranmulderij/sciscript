@@ -111,6 +111,9 @@ pub enum Ty {
     Str,
     Bytes,
     Unit,
+    Never,
+    Option(Box<Ty>),
+    Result(Box<Ty>, Box<Ty>),
     Vec(Box<Ty>, ShapeDim),
     Mat(Box<Ty>, ShapeDim, ShapeDim),
     Tuple(Vec<Ty>),
@@ -164,6 +167,8 @@ impl Ty {
         match self {
             Ty::Vec(_, _) | Ty::Mat(_, _, _) | Ty::Struct(_) => true,
             Ty::Tuple(ts) => ts.iter().any(Ty::is_mutable_ref),
+            Ty::Option(inner) => inner.is_mutable_ref(),
+            Ty::Result(ok, err) => ok.is_mutable_ref() || err.is_mutable_ref(),
             _ => false,
         }
     }
@@ -194,6 +199,9 @@ impl fmt::Display for Ty {
             Ty::Str => write!(f, "str"),
             Ty::Bytes => write!(f, "bytes"),
             Ty::Unit => write!(f, "()"),
+            Ty::Never => write!(f, "!"),
+            Ty::Option(inner) => write!(f, "Option<{inner}>"),
+            Ty::Result(ok, err) => write!(f, "Result<{ok}, {err}>"),
             Ty::Vec(e, n) => write!(f, "Vec<{e}, {n}>"),
             Ty::Mat(e, r, c) => write!(f, "Mat<{e}, {r}, {c}>"),
             Ty::Tuple(ts) => {
@@ -1664,7 +1672,7 @@ impl TypeChecker {
 
         for name in [
             "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "exp", "ln",
-            "log10", "log2", "floor", "ceil", "round",
+            "log10", "log2", "floor", "ceil", "round", "cbrt",
         ] {
             self.functions.insert(
                 name.into(),
@@ -2619,13 +2627,47 @@ impl TypeChecker {
                         .unwrap_or_else(Ty::float_dimless);
                     Ty::Vec(Box::new(elem), ShapeDim::Dynamic)
                 }
-                "Result" | "Option" => args
-                    .first()
-                    .and_then(|a| match a {
-                        TypeArg::Type(t) => Some(self.resolve_type(t)),
-                        _ => None,
-                    })
-                    .unwrap_or(Ty::Unit),
+                "Option" => {
+                    let inner = args
+                        .first()
+                        .and_then(|a| match a {
+                            TypeArg::Type(t) => Some(self.resolve_type(t)),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| {
+                            self.diags.push(
+                                Diagnostic::error("`Option` requires 1 type argument `Option<T>`")
+                                    .with_code("E0204")
+                                    .with_label(ty.span, "missing type argument"),
+                            );
+                            Ty::Error
+                        });
+                    Ty::Option(Box::new(inner))
+                }
+                "Result" => {
+                    let ok = args
+                        .first()
+                        .and_then(|a| match a {
+                            TypeArg::Type(t) => Some(self.resolve_type(t)),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| {
+                            self.diags.push(
+                                Diagnostic::error("`Result` requires 2 type arguments `Result<T, E>`")
+                                    .with_code("E0204")
+                                    .with_label(ty.span, "missing `Ok` type argument"),
+                            );
+                            Ty::Error
+                        });
+                    let err = args
+                        .get(1)
+                        .and_then(|a| match a {
+                            TypeArg::Type(t) => Some(self.resolve_type(t)),
+                            _ => None,
+                        })
+                        .unwrap_or(Ty::Str);
+                    Ty::Result(Box::new(ok), Box::new(err))
+                }
                 other => {
                     if args.is_empty() && self.active_type_params.iter().any(|p| p == other) {
                         Ty::TypeParam(other.to_string())
@@ -2805,7 +2847,13 @@ impl TypeChecker {
         }
         let ty = match &blk.tail {
             Some(expr) => self.check_expr_expected(expr, expected),
-            None => Ty::Unit,
+            None => {
+                if block_always_returns(blk) {
+                    Ty::Never
+                } else {
+                    Ty::Unit
+                }
+            }
         };
         self.pop_scope();
         ty
@@ -2968,7 +3016,147 @@ impl TypeChecker {
         emit_hint: bool,
     ) {
         match pat {
+            Pattern::Wildcard(_) => {}
+            Pattern::IntLit(_, span) => {
+                if ty != Ty::Int
+                    && ty != Ty::Error
+                    && !matches!(ty, Ty::Float(d) if d.is_dimensionless())
+                {
+                    self.diags.push(
+                        Diagnostic::error(format!(
+                            "integer literal pattern cannot match type `{ty}`"
+                        ))
+                        .with_code("E0204")
+                        .with_label(*span, "expected `int` or dimensionless `float`"),
+                    );
+                }
+            }
+            Pattern::FloatLit(_, span) => {
+                if ty != Ty::Error && !matches!(ty, Ty::Float(d) if d.is_dimensionless()) {
+                    self.diags.push(
+                        Diagnostic::error(format!(
+                            "float literal pattern cannot match type `{ty}`"
+                        ))
+                        .with_code("E0204")
+                        .with_label(*span, "expected dimensionless `float`"),
+                    );
+                }
+            }
+            Pattern::BoolLit(_, span) => {
+                if ty != Ty::Bool && ty != Ty::Error {
+                    self.diags.push(
+                        Diagnostic::error(format!(
+                            "boolean literal pattern cannot match type `{ty}`"
+                        ))
+                        .with_code("E0204")
+                        .with_label(*span, "expected `bool`"),
+                    );
+                }
+            }
+            Pattern::StrLit(_, span) => {
+                if ty != Ty::Str && ty != Ty::Error {
+                    self.diags.push(
+                        Diagnostic::error(format!(
+                            "string literal pattern cannot match type `{ty}`"
+                        ))
+                        .with_code("E0204")
+                        .with_label(*span, "expected `str`"),
+                    );
+                }
+            }
+            Pattern::Range {
+                start,
+                end,
+                inclusive,
+                span,
+            } => {
+                let is_int = ty == Ty::Int;
+                let is_float = matches!(ty, Ty::Float(d) if d.is_dimensionless());
+                if !is_int && !is_float && ty != Ty::Error {
+                    self.diags.push(
+                        Diagnostic::error(format!(
+                            "range pattern cannot match type `{ty}`"
+                        ))
+                        .with_code("E0204")
+                        .with_label(*span, "expected `int` or dimensionless `float`"),
+                    );
+                    return;
+                }
+                if is_int {
+                    if let Some(PatternBound::Float(_, sp)) = start {
+                        self.diags.push(
+                            Diagnostic::error("float range bound cannot match `int`")
+                                .with_code("E0204")
+                                .with_label(*sp, "expected integer bound"),
+                        );
+                    }
+                    if let Some(PatternBound::Float(_, sp)) = end {
+                        self.diags.push(
+                            Diagnostic::error("float range bound cannot match `int`")
+                                .with_code("E0204")
+                                .with_label(*sp, "expected integer bound"),
+                        );
+                    }
+                }
+                if let (Some(s), Some(e)) = (start, end) {
+                    let sv = match s {
+                        PatternBound::Int(n, _) => *n as f64,
+                        PatternBound::Float(f, _) => *f,
+                    };
+                    let ev = match e {
+                        PatternBound::Int(n, _) => *n as f64,
+                        PatternBound::Float(f, _) => *f,
+                    };
+                    if (*inclusive && sv > ev) || (!*inclusive && sv >= ev) {
+                        self.diags.push(
+                            Diagnostic::error("empty or inverted range pattern (lower bound exceeds upper bound)")
+                                .with_code("E0204")
+                                .with_label(*span, "invalid range pattern"),
+                        );
+                    }
+                }
+            }
             Pattern::Ident(name, span) => {
+                if matches!(ty, Ty::Option(_)) {
+                    if name == "None" || name == "Option.None" {
+                        self.record_ty(*span, &ty);
+                        return;
+                    }
+                    if name == "Some" || name == "Option.Some" {
+                        self.diags.push(
+                            Diagnostic::error("`Option.Some` expects 1 payload pattern")
+                                .with_code("E0204")
+                                .with_label(*span, "missing payload pattern `Some(...)`"),
+                        );
+                        return;
+                    }
+                    if name.contains('.') {
+                        self.diags.push(
+                            Diagnostic::error(format!("unknown variant `{name}` on `Option`"))
+                                .with_code("E0207")
+                                .with_label(*span, "expected `Option.Some(...)` or `Option.None`"),
+                        );
+                        return;
+                    }
+                }
+                if matches!(ty, Ty::Result(_, _)) {
+                    if matches!(name.as_str(), "Ok" | "Err" | "Result.Ok" | "Result.Err") {
+                        self.diags.push(
+                            Diagnostic::error(format!("`{name}` expects 1 payload pattern"))
+                                .with_code("E0204")
+                                .with_label(*span, "missing payload pattern"),
+                        );
+                        return;
+                    }
+                    if name.contains('.') {
+                        self.diags.push(
+                            Diagnostic::error(format!("unknown variant `{name}` on `Result`"))
+                                .with_code("E0207")
+                                .with_label(*span, "expected `Ok(...)` or `Err(...)`"),
+                        );
+                        return;
+                    }
+                }
                 if let Ty::Enum(ref ename) = ty {
                     if let Some(einfo) = self.enums.get(ename).cloned() {
                         let vname = name.rsplit('.').next().unwrap_or(name.as_str());
@@ -3036,12 +3224,160 @@ impl TypeChecker {
                 }
                 self.define_var(name.clone(), ty, mutable, Some(sym));
             }
+            Pattern::Binding {
+                name,
+                name_span,
+                subpat,
+                ..
+            } => {
+                self.bind_pattern(subpat, ty.clone(), mutable, full_span, emit_hint);
+                let sym = self.alloc_symbol(
+                    name.clone(),
+                    SymbolKind::Variable,
+                    *name_span,
+                    full_span,
+                    ty.clone(),
+                    mutable,
+                    self.current_fn_name.clone(),
+                );
+                self.record_ty(*name_span, &ty);
+                self.define_var(name.clone(), ty, mutable, Some(sym));
+            }
+            Pattern::Or(alts, span) => {
+                let mut alt_bindings: Vec<IndexMap<String, VarBinding>> = Vec::with_capacity(alts.len());
+                for alt in alts {
+                    self.push_scope();
+                    self.bind_pattern(alt, ty.clone(), mutable, full_span, false);
+                    let scope = self.scopes.pop().unwrap_or_default();
+                    alt_bindings.push(scope);
+                }
+                if let Some(first) = alt_bindings.first() {
+                    let mut merged: IndexMap<String, VarBinding> = first.clone();
+                    for other in &alt_bindings[1..] {
+                        for k in first.keys() {
+                            if !other.contains_key(k) {
+                                self.diags.push(
+                                    Diagnostic::error(format!(
+                                        "variable `{k}` is not bound in all `|` pattern alternatives"
+                                    ))
+                                    .with_code("E0204")
+                                    .with_label(*span, format!("`{k}` missing in an alternative")),
+                                );
+                            }
+                        }
+                        for (k, vb) in other {
+                            if let Some(existing) = merged.get_mut(k) {
+                                let joined = self.join_types(&existing.ty, &vb.ty, *span);
+                                existing.ty = joined;
+                            } else {
+                                self.diags.push(
+                                    Diagnostic::error(format!(
+                                        "variable `{k}` is not bound in all `|` pattern alternatives"
+                                    ))
+                                    .with_code("E0204")
+                                    .with_label(*span, format!("`{k}` not bound in first alternative")),
+                                );
+                            }
+                        }
+                    }
+                    for (k, vb) in merged {
+                        self.define_var(k, vb.ty, mutable, vb.sym);
+                    }
+                }
+            }
             Pattern::Variant {
                 name,
                 name_span,
                 args,
+                named_args,
+                has_rest,
                 span,
             } => {
+                if let Ty::Option(ref inner) = ty {
+                    let vname = name.rsplit('.').next().unwrap_or(name.as_str());
+                    if vname == "Some" && (name == "Some" || name == "Option.Some") {
+                        if !named_args.is_empty() {
+                            self.diags.push(
+                                Diagnostic::error("`Some` does not have named fields")
+                                    .with_code("E0204")
+                                    .with_label(*span, "use positional `Some(x)`"),
+                            );
+                        }
+                        let valid_arity = if *has_rest { args.len() <= 1 } else { args.len() == 1 };
+                        if !valid_arity {
+                            self.diags.push(
+                                Diagnostic::error(format!(
+                                    "`Option.Some` expects 1 payload field, found {}",
+                                    args.len()
+                                ))
+                                .with_code("E0204")
+                                .with_label(*span, "mismatched `Some` arity"),
+                            );
+                        }
+                        if let Some(p0) = args.first() {
+                            self.bind_pattern(p0, (**inner).clone(), mutable, full_span, emit_hint);
+                        }
+                        for extra in args.iter().skip(1) {
+                            self.bind_pattern(extra, Ty::Error, mutable, full_span, false);
+                        }
+                        return;
+                    }
+                    self.diags.push(
+                        Diagnostic::error(format!("unknown variant `{name}` on `Option`"))
+                            .with_code("E0207")
+                            .with_label(*span, "expected `Some(...)` or `None`"),
+                    );
+                    for a in args {
+                        self.bind_pattern(a, Ty::Error, mutable, full_span, false);
+                    }
+                    return;
+                }
+                if let Ty::Result(ref ok, ref err) = ty {
+                    let vname = name.rsplit('.').next().unwrap_or(name.as_str());
+                    let payload_ty = if vname == "Ok" && (name == "Ok" || name == "Result.Ok") {
+                        Some((**ok).clone())
+                    } else if vname == "Err" && (name == "Err" || name == "Result.Err") {
+                        Some((**err).clone())
+                    } else {
+                        None
+                    };
+                    if let Some(pty) = payload_ty {
+                        if !named_args.is_empty() {
+                            self.diags.push(
+                                Diagnostic::error(format!("`{vname}` does not have named fields"))
+                                    .with_code("E0204")
+                                    .with_label(*span, "use positional pattern"),
+                            );
+                        }
+                        let valid_arity = if *has_rest { args.len() <= 1 } else { args.len() == 1 };
+                        if !valid_arity {
+                            self.diags.push(
+                                Diagnostic::error(format!(
+                                    "`Result.{vname}` expects 1 payload field, found {}",
+                                    args.len()
+                                ))
+                                .with_code("E0204")
+                                .with_label(*span, "mismatched variant arity"),
+                            );
+                        }
+                        if let Some(p0) = args.first() {
+                            self.bind_pattern(p0, pty, mutable, full_span, emit_hint);
+                        }
+                        for extra in args.iter().skip(1) {
+                            self.bind_pattern(extra, Ty::Error, mutable, full_span, false);
+                        }
+                        return;
+                    }
+                    self.diags.push(
+                        Diagnostic::error(format!("unknown variant `{name}` on `Result`"))
+                            .with_code("E0207")
+                            .with_label(*span, "expected `Ok(...)` or `Err(...)`"),
+                    );
+                    for a in args {
+                        self.bind_pattern(a, Ty::Error, mutable, full_span, false);
+                    }
+                    return;
+                }
                 if let Ty::Enum(ref ename) = ty {
                     if let Some(einfo) = self.enums.get(ename).cloned() {
                         let vname = name.rsplit('.').next().unwrap_or(name.as_str());
@@ -3072,24 +3408,86 @@ impl TypeChecker {
                             } else {
                                 self.record_ref(vinfo.symbol_id, *name_span);
                             }
-                            if args.len() != vinfo.fields.len() {
+                            if !args.is_empty() && !named_args.is_empty() {
                                 self.diags.push(
-                                    Diagnostic::error(format!(
-                                        "enum variant `{ename}.{vname}` expects {} field(s), found {}",
-                                        vinfo.fields.len(),
-                                        args.len()
-                                    ))
+                                    Diagnostic::error(
+                                        "cannot mix positional and named fields in a variant pattern",
+                                    )
                                     .with_code("E0204")
-                                    .with_label(*span, "mismatched variant arity"),
+                                    .with_label(*span, "mixed positional and named fields"),
                                 );
                             }
-                            for (i, subpat) in args.iter().enumerate() {
-                                let fty = vinfo
-                                    .fields
-                                    .get(i)
-                                    .map(|(_, t)| t.clone())
-                                    .unwrap_or(Ty::Error);
-                                self.bind_pattern(subpat, fty, mutable, full_span, emit_hint);
+                            if !named_args.is_empty() {
+                                let mut seen = std::collections::BTreeSet::new();
+                                for nf in named_args {
+                                    if !seen.insert(nf.name.as_str()) {
+                                        self.diags.push(
+                                            Diagnostic::error(format!(
+                                                "duplicate field `{}` in variant pattern `{ename}.{vname}`",
+                                                nf.name
+                                            ))
+                                            .with_code("E0207")
+                                            .with_label(nf.name_span, "duplicate field"),
+                                        );
+                                    }
+                                    if let Some((_, fty)) = vinfo
+                                        .fields
+                                        .iter()
+                                        .find(|(fnm, _)| fnm.as_deref() == Some(nf.name.as_str()))
+                                    {
+                                        self.bind_pattern(
+                                            &nf.pat,
+                                            fty.clone(),
+                                            mutable,
+                                            full_span,
+                                            emit_hint,
+                                        );
+                                    } else {
+                                        self.diags.push(
+                                            Diagnostic::error(format!(
+                                                "variant `{ename}.{vname}` has no field named `{}`",
+                                                nf.name
+                                            ))
+                                            .with_code("E0207")
+                                            .with_label(nf.name_span, "unknown variant field"),
+                                        );
+                                        self.bind_pattern(&nf.pat, Ty::Error, mutable, full_span, false);
+                                    }
+                                }
+                                if !*has_rest && seen.len() < vinfo.fields.len() {
+                                    self.diags.push(
+                                        Diagnostic::error(format!(
+                                            "variant pattern `{ename}.{vname}` does not cover all fields; add missing fields or `..`"
+                                        ))
+                                        .with_code("E0204")
+                                        .with_label(*span, "missing fields (use `..` to ignore remaining)"),
+                                    );
+                                }
+                            } else {
+                                let valid_arity = if *has_rest {
+                                    args.len() <= vinfo.fields.len()
+                                } else {
+                                    args.len() == vinfo.fields.len()
+                                };
+                                if !valid_arity {
+                                    self.diags.push(
+                                        Diagnostic::error(format!(
+                                            "enum variant `{ename}.{vname}` expects {} field(s), found {}",
+                                            vinfo.fields.len(),
+                                            args.len()
+                                        ))
+                                        .with_code("E0204")
+                                        .with_label(*span, "mismatched variant arity"),
+                                    );
+                                }
+                                for (i, subpat) in args.iter().enumerate() {
+                                    let fty = vinfo
+                                        .fields
+                                        .get(i)
+                                        .map(|(_, t)| t.clone())
+                                        .unwrap_or(Ty::Error);
+                                    self.bind_pattern(subpat, fty, mutable, full_span, emit_hint);
+                                }
                             }
                         } else {
                             self.diags.push(
@@ -3102,6 +3500,9 @@ impl TypeChecker {
                             for subpat in args {
                                 self.bind_pattern(subpat, Ty::Error, mutable, full_span, false);
                             }
+                            for nf in named_args {
+                                self.bind_pattern(&nf.pat, Ty::Error, mutable, full_span, false);
+                            }
                         }
                     }
                 } else {
@@ -3111,31 +3512,160 @@ impl TypeChecker {
                                 "cannot match variant pattern `{name}` against non-enum type `{ty}`"
                             ))
                             .with_code("E0204")
-                            .with_label(*span, "expected enum"),
+                            .with_label(*span, "expected enum, `Option`, or `Result`"),
                         );
                     }
                     for subpat in args {
                         self.bind_pattern(subpat, Ty::Error, mutable, full_span, false);
                     }
+                    for nf in named_args {
+                        self.bind_pattern(&nf.pat, Ty::Error, mutable, full_span, false);
+                    }
                 }
             }
-            Pattern::Tuple(pats, span) => {
-                if let Ty::Tuple(elem_tys) = ty {
-                    if elem_tys.len() != pats.len() {
+            Pattern::Struct {
+                path,
+                path_spans,
+                fields,
+                has_rest,
+                span,
+            } => {
+                let display_name = path.join(".");
+                let target_name = path.last().cloned().unwrap_or_default();
+                let canonical = if path.len() == 1 {
+                    self.visible_structs.get(&path[0]).cloned()
+                } else if path.len() == 2 {
+                    self.visible_modules.get(&path[0]).and_then(|mc| {
+                        self.modules
+                            .get(mc)
+                            .filter(|m| m.exported_types.iter().any(|t| t == &path[1]))
+                            .map(|_| path[1].clone())
+                    })
+                } else {
+                    None
+                };
+                if let Ty::Struct(ref sname) = ty {
+                    if let Some(canon) = &canonical {
+                        if canon != sname {
+                            self.diags.push(
+                                Diagnostic::error(format!(
+                                    "mismatched struct pattern `{display_name}` for type `{sname}`"
+                                ))
+                                .with_code("E0204")
+                                .with_label(*span, format!("expected struct `{sname}`")),
+                            );
+                        }
+                    } else if target_name != *sname {
                         self.diags.push(
                             Diagnostic::error(format!(
-                                "tuple pattern expects {} element(s), found tuple of length {}",
-                                pats.len(),
+                                "unknown or mismatched struct `{display_name}` for type `{sname}`"
+                            ))
+                            .with_code("E0208")
+                            .with_label(*span, format!("expected struct `{sname}`")),
+                        );
+                    }
+                    if let Some(info) = self.structs.get(sname).cloned() {
+                        if let Some(&sp) = path_spans.last() {
+                            self.record_ref(info.symbol_id, sp);
+                        }
+                        let mut seen = std::collections::BTreeSet::new();
+                        for f in fields {
+                            if !seen.insert(f.name.as_str()) {
+                                self.diags.push(
+                                    Diagnostic::error(format!(
+                                        "duplicate field `{}` in struct pattern `{sname}`",
+                                        f.name
+                                    ))
+                                    .with_code("E0207")
+                                    .with_label(f.name_span, "duplicate field"),
+                                );
+                            }
+                            if let Some(fty) = info.fields.get(&f.name) {
+                                if let Some(&fsym) = info.field_symbols.get(&f.name) {
+                                    self.record_ref(fsym, f.name_span);
+                                }
+                                self.bind_pattern(&f.pat, fty.clone(), mutable, full_span, emit_hint);
+                            } else {
+                                self.diags.push(
+                                    Diagnostic::error(format!(
+                                        "struct `{sname}` has no field `{}`",
+                                        f.name
+                                    ))
+                                    .with_code("E0207")
+                                    .with_label(f.name_span, "unknown field"),
+                                );
+                                self.bind_pattern(&f.pat, Ty::Error, mutable, full_span, false);
+                            }
+                        }
+                        if !*has_rest {
+                            let missing: Vec<&str> = info
+                                .fields
+                                .keys()
+                                .filter(|k| !seen.contains(k.as_str()))
+                                .map(String::as_str)
+                                .collect();
+                            if !missing.is_empty() {
+                                self.diags.push(
+                                    Diagnostic::error(format!(
+                                        "struct pattern `{sname}` does not mention field(s) {}; add them or `..`",
+                                        missing.join(", ")
+                                    ))
+                                    .with_code("E0207")
+                                    .with_label(*span, "missing fields (use `..` to ignore remaining)"),
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    if ty != Ty::Error {
+                        self.diags.push(
+                            Diagnostic::error(format!(
+                                "cannot match struct pattern `{display_name}` against non-struct type `{ty}`"
+                            ))
+                            .with_code("E0204")
+                            .with_label(*span, "expected struct"),
+                        );
+                    }
+                    for f in fields {
+                        self.bind_pattern(&f.pat, Ty::Error, mutable, full_span, false);
+                    }
+                }
+            }
+            Pattern::Tuple {
+                elems,
+                rest_pos,
+                span,
+            } => {
+                if let Ty::Tuple(elem_tys) = ty {
+                    let valid = match rest_pos {
+                        None => elem_tys.len() == elems.len(),
+                        Some(_) => elem_tys.len() >= elems.len(),
+                    };
+                    if !valid {
+                        self.diags.push(
+                            Diagnostic::error(format!(
+                                "tuple pattern expects {}{} element(s), found tuple of length {}",
+                                if rest_pos.is_some() { "at least " } else { "" },
+                                elems.len(),
                                 elem_tys.len()
                             ))
                             .with_code("E0204")
                             .with_label(*span, "mismatched tuple arity"),
                         );
                     }
-                    for (i, p) in pats.iter().enumerate() {
-                        let et = elem_tys.get(i).cloned().unwrap_or(Ty::Error);
+                    let split = rest_pos.unwrap_or(elems.len());
+                    let suffix_len = elems.len().saturating_sub(split);
+                    for (i, p) in elems.iter().enumerate() {
+                        let slot_idx = if i < split {
+                            i
+                        } else {
+                            elem_tys.len().saturating_sub(suffix_len) + (i - split)
+                        };
+                        let et = elem_tys.get(slot_idx).cloned().unwrap_or(Ty::Error);
                         self.bind_pattern(p, et, mutable, full_span, emit_hint);
                     }
+                } else if elems.is_empty() && ty == Ty::Unit {
+                    // `()` matches unit
                 } else {
                     if ty != Ty::Error {
                         self.diags.push(
@@ -3146,12 +3676,50 @@ impl TypeChecker {
                             .with_label(*span, "expected tuple"),
                         );
                     }
-                    for p in pats {
+                    for p in elems {
                         self.bind_pattern(p, Ty::Error, mutable, full_span, false);
                     }
                 }
             }
-            _ => {}
+            Pattern::Slice {
+                elems,
+                rest_binding,
+                span,
+                ..
+            } => {
+                if let Ty::Vec(elem_ty, _) = ty {
+                    for p in elems {
+                        self.bind_pattern(p, (*elem_ty).clone(), mutable, full_span, emit_hint);
+                    }
+                    if let Some((rname, rspan)) = rest_binding {
+                        let rty = Ty::Vec(elem_ty, ShapeDim::Dynamic);
+                        let sym = self.alloc_symbol(
+                            rname.clone(),
+                            SymbolKind::Variable,
+                            *rspan,
+                            full_span,
+                            rty.clone(),
+                            mutable,
+                            self.current_fn_name.clone(),
+                        );
+                        self.record_ty(*rspan, &rty);
+                        self.define_var(rname.clone(), rty, mutable, Some(sym));
+                    }
+                } else {
+                    if ty != Ty::Error {
+                        self.diags.push(
+                            Diagnostic::error(format!(
+                                "cannot match slice pattern `[...]` against non-vector type `{ty}`"
+                            ))
+                            .with_code("E0204")
+                            .with_label(*span, "expected `Vec`"),
+                        );
+                    }
+                    for p in elems {
+                        self.bind_pattern(p, Ty::Error, mutable, full_span, false);
+                    }
+                }
+            }
         }
     }
 
@@ -3246,6 +3814,19 @@ impl TypeChecker {
                         self.record_ref(info.symbol_id, expr.span);
                     }
                     return Ty::Handle(format!("type:{canonical}"));
+                }
+                if name == "None" {
+                    let ty = match expected {
+                        Some(Ty::Option(inner)) => Ty::Option(inner.clone()),
+                        _ => Ty::Option(Box::new(Ty::Never)),
+                    };
+                    return ty;
+                }
+                if name == "Option" {
+                    return Ty::Handle("type:Option".into());
+                }
+                if name == "Result" {
+                    return Ty::Handle("type:Result".into());
                 }
                 if matches!(name.as_str(), "std" | "ad" | "print" | "println") {
                     self.builtin_refs.push((expr.span, format!("mod:{name}")));
@@ -3362,15 +3943,23 @@ impl TypeChecker {
                 }
                 match op {
                     UnaryOp::Not => {
-                        if t != Ty::Bool {
-                            self.diags.push(
-                                Diagnostic::error(format!("cannot apply `!` to `{t}`"))
-                                    .with_code("E0203")
-                                    .with_label(expr.span, "expected `bool`"),
-                            );
-                            return Ty::Error;
+                        match &t {
+                            Ty::Bool => Ty::Bool,
+                            Ty::Vec(inner, n) if **inner == Ty::Bool => {
+                                Ty::Vec(Box::new(Ty::Bool), *n)
+                            }
+                            Ty::Mat(inner, r, c) if **inner == Ty::Bool => {
+                                Ty::Mat(Box::new(Ty::Bool), *r, *c)
+                            }
+                            _ => {
+                                self.diags.push(
+                                    Diagnostic::error(format!("cannot apply `!` to `{t}`"))
+                                        .with_code("E0203")
+                                        .with_label(expr.span, "expected `bool` or boolean tensor"),
+                                );
+                                Ty::Error
+                            }
                         }
-                        Ty::Bool
                     }
                     UnaryOp::BitNot => {
                         if t != Ty::Int {
@@ -3482,10 +4071,36 @@ impl TypeChecker {
                         );
                     }
                 }
+                let is_indexed_slice_target = matches!(&target.kind, ExprKind::Index { .. })
+                    && matches!(&lt, Ty::Vec(_, _) | Ty::Mat(_, _, _));
                 if *op == AssignOp::Assign {
-                    self.expect_compatible(&lt, &rt, value.span);
-                    if lt.is_mutable_ref() {
-                        self.check_not_immutable_ref_alias(value, "mutable target");
+                    if is_indexed_slice_target && rt.is_numeric() && lt.is_numeric_container() {
+                        let elem_ty = match &lt {
+                            Ty::Vec(e, _) | Ty::Mat(e, _, _) => e.as_ref(),
+                            _ => unreachable!(),
+                        };
+                        self.expect_compatible(elem_ty, &rt, value.span);
+                    } else {
+                        self.expect_compatible(&lt, &rt, value.span);
+                        if !is_indexed_slice_target && lt.is_mutable_ref() {
+                            self.check_not_immutable_ref_alias(value, "mutable target");
+                        }
+                    }
+                } else if is_indexed_slice_target && rt.is_numeric() && lt.is_numeric_container() {
+                    let elem_ty = match &lt {
+                        Ty::Vec(e, _) | Ty::Mat(e, _, _) => e.as_ref(),
+                        _ => unreachable!(),
+                    };
+                    let bin = match op {
+                        AssignOp::AddAssign | AssignOp::DotAddAssign => BinaryOp::Add,
+                        AssignOp::SubAssign | AssignOp::DotSubAssign => BinaryOp::Sub,
+                        AssignOp::MulAssign | AssignOp::DotMulAssign => BinaryOp::Mul,
+                        AssignOp::DivAssign | AssignOp::DotDivAssign => BinaryOp::Div,
+                        AssignOp::Assign => unreachable!(),
+                    };
+                    let res = self.check_binary_types(bin, elem_ty, &rt, rhs_is_const_int(value), expr.span);
+                    if res != Ty::Error {
+                        self.expect_compatible(elem_ty, &res, value.span);
                     }
                 } else {
                     // Compound assignment checks binary operation legality
@@ -3696,6 +4311,12 @@ impl TypeChecker {
                     }
                     Ty::Handle(h) if h.starts_with("type:") => {
                         let tname = h.strip_prefix("type:").unwrap_or("");
+                        if tname == "Option" && name == "None" {
+                            return match expected {
+                                Some(Ty::Option(inner)) => Ty::Option(inner.clone()),
+                                _ => Ty::Option(Box::new(Ty::Never)),
+                            };
+                        }
                         if let Some(einfo) = self.enums.get(tname).cloned() {
                             if let Some(vinfo) = einfo.variants.get(name) {
                                 self.record_ref(vinfo.symbol_id, *name_span);
@@ -3774,15 +4395,15 @@ impl TypeChecker {
                         IndexArg::Expr(e) => {
                             let it = self.check_expr(e);
                             if it != Ty::Int
-                                && !matches!(it, Ty::Vec(ref inner, _) if **inner == Ty::Bool)
+                                && !matches!(it, Ty::Vec(ref inner, _) if **inner == Ty::Bool || **inner == Ty::Int)
                                 && it != Ty::Error
                             {
                                 self.diags.push(
                                     Diagnostic::error(format!(
-                                        "index must be `int` or boolean mask, found `{it}`"
+                                        "index must be `int`, `Vec<int>`, or boolean mask `Vec<bool>`, found `{it}`"
                                     ))
                                     .with_code("E0204")
-                                    .with_label(e.span, "expected `int`"),
+                                    .with_label(e.span, "expected `int`, `Vec<int>`, or `Vec<bool>`"),
                                 );
                             }
                             idx_tys.push(Some(it));
@@ -3837,6 +4458,9 @@ impl TypeChecker {
                             (IndexArg::Expr(_), Some(Ty::Vec(inner, _))) if **inner == Ty::Bool => {
                                 Ty::Vec(e, ShapeDim::Dynamic)
                             }
+                            (IndexArg::Expr(_), Some(Ty::Vec(inner, idx_n))) if **inner == Ty::Int => {
+                                Ty::Vec(e, *idx_n)
+                            }
                             (IndexArg::Expr(_), _) => *e,
                             (IndexArg::FullRange, _) => Ty::Vec(e, n),
                             (IndexArg::Range { .. }, _) => Ty::Vec(e, ShapeDim::Dynamic),
@@ -3864,15 +4488,19 @@ impl TypeChecker {
                             (&indices[1], idx_tys[1].as_ref()),
                             (IndexArg::Expr(_), Some(Ty::Int) | Some(Ty::Error))
                         );
-                        let r_dim = if matches!(indices[0], IndexArg::FullRange) {
-                            r
-                        } else {
-                            ShapeDim::Dynamic
+                        let r_dim = match (&indices[0], idx_tys[0].as_ref()) {
+                            (IndexArg::FullRange, _) => r,
+                            (IndexArg::Expr(_), Some(Ty::Vec(inner, idx_n))) if **inner == Ty::Int => {
+                                *idx_n
+                            }
+                            _ => ShapeDim::Dynamic,
                         };
-                        let c_dim = if matches!(indices[1], IndexArg::FullRange) {
-                            c
-                        } else {
-                            ShapeDim::Dynamic
+                        let c_dim = match (&indices[1], idx_tys[1].as_ref()) {
+                            (IndexArg::FullRange, _) => c,
+                            (IndexArg::Expr(_), Some(Ty::Vec(inner, idx_n))) if **inner == Ty::Int => {
+                                *idx_n
+                            }
+                            _ => ShapeDim::Dynamic,
                         };
                         if r_scalar && c_scalar {
                             *e
@@ -3912,8 +4540,54 @@ impl TypeChecker {
                 callee,
                 args,
                 broadcast,
-            } => self.check_call(callee, args, *broadcast, expr.span),
-            ExprKind::Try(inner) => self.check_expr_expected(inner, expected),
+            } => self.check_call(callee, args, *broadcast, expected, expr.span),
+            ExprKind::Try(inner) => {
+                let inner_ty = self.check_expr(inner);
+                match inner_ty {
+                    Ty::Option(t) => {
+                        if !matches!(self.current_ret, Some(Ty::Option(_)) | Some(Ty::Error) | None) {
+                            let cur = self.current_ret.clone().unwrap_or(Ty::Unit);
+                            self.diags.push(
+                                Diagnostic::error(format!(
+                                    "cannot use `?` on `Option` inside function returning `{cur}`"
+                                ))
+                                .with_code("E0204")
+                                .with_label(expr.span, "enclosing function must return `Option<...>`"),
+                            );
+                        }
+                        *t
+                    }
+                    Ty::Result(ok, err) => {
+                        match self.current_ret.clone() {
+                            Some(Ty::Result(_, ret_err)) => {
+                                self.expect_compatible(&ret_err, &err, expr.span);
+                            }
+                            Some(Ty::Error) | None => {}
+                            Some(cur) => {
+                                self.diags.push(
+                                    Diagnostic::error(format!(
+                                        "cannot use `?` on `Result` inside function returning `{cur}`"
+                                    ))
+                                    .with_code("E0204")
+                                    .with_label(expr.span, "enclosing function must return `Result<..., E>`"),
+                                );
+                            }
+                        }
+                        *ok
+                    }
+                    Ty::Error => Ty::Error,
+                    other => {
+                        self.diags.push(
+                            Diagnostic::error(format!(
+                                "`?` operator can only be applied to `Option<T>` or `Result<T, E>`, found `{other}`"
+                            ))
+                            .with_code("E0204")
+                            .with_label(expr.span, "expected `Option` or `Result`"),
+                        );
+                        Ty::Error
+                    }
+                }
+            }
             ExprKind::StructInit {
                 path,
                 path_spans,
@@ -4142,7 +4816,16 @@ impl TypeChecker {
                 );
             }
             for e in row {
-                let t = self.check_expr_expected(e, exp_elem);
+                let mut t = self.check_expr_expected(e, exp_elem);
+                if let Some(Ty::Vec(_, ShapeDim::Dynamic)) = exp_elem {
+                    if let Ty::Vec(inner, _) = t {
+                        t = Ty::Vec(inner, ShapeDim::Dynamic);
+                    }
+                } else if let Some(Ty::Mat(_, ShapeDim::Dynamic, ShapeDim::Dynamic)) = exp_elem {
+                    if let Ty::Mat(inner, _, _) = t {
+                        t = Ty::Mat(inner, ShapeDim::Dynamic, ShapeDim::Dynamic);
+                    }
+                }
                 if let Some(prev) = elem_ty.take() {
                     elem_ty = Some(self.join_types(&prev, &t, e.span));
                 } else {
@@ -4186,9 +4869,9 @@ impl TypeChecker {
                     broadcast,
                 } => {
                     new_args.extend(args.iter().cloned());
-                    self.check_call(callee, &new_args, *broadcast, span)
+                    self.check_call(callee, &new_args, *broadcast, None, span)
                 }
-                _ => self.check_call(rhs, &new_args, false, span),
+                _ => self.check_call(rhs, &new_args, false, None, span),
             };
         }
         let lt = self.check_expr(lhs);
@@ -4668,6 +5351,28 @@ impl TypeChecker {
                     }
                     Ty::Bool
                 }
+                (Ty::Option(a), Ty::Option(b)) => {
+                    if **a == Ty::Never || **b == Ty::Never {
+                        return Ty::Bool;
+                    }
+                    if self.check_binary_types(op, a, b, None, span) == Ty::Error {
+                        return Ty::Error;
+                    }
+                    Ty::Bool
+                }
+                (Ty::Result(ok1, err1), Ty::Result(ok2, err2)) => {
+                    if **ok1 != Ty::Never && **ok2 != Ty::Never {
+                        if self.check_binary_types(op, ok1, ok2, None, span) == Ty::Error {
+                            return Ty::Error;
+                        }
+                    }
+                    if **err1 != Ty::Never && **err2 != Ty::Never {
+                        if self.check_binary_types(op, err1, err2, None, span) == Ty::Error {
+                            return Ty::Error;
+                        }
+                    }
+                    Ty::Bool
+                }
                 (a, b) if a == b => Ty::Bool,
                 _ => {
                     self.binary_type_error(op, lt, rt, span);
@@ -4784,6 +5489,7 @@ impl TypeChecker {
         callee: &Expr,
         args: &[CallArg],
         broadcast: bool,
+        expected: Option<&Ty>,
         span: Span,
     ) -> Ty {
         if let ExprKind::Ident(name) = &callee.kind {
@@ -4791,8 +5497,16 @@ impl TypeChecker {
                 name.as_str(),
                 "print"
                     | "println"
+                    | "panic"
+                    | "Some"
+                    | "Ok"
+                    | "Err"
                     | "sqrt"
                     | "abs"
+                    | "hypot"
+                    | "atan2"
+                    | "sign"
+                    | "clamp"
                     | "dot"
                     | "cross"
                     | "norm"
@@ -4802,14 +5516,504 @@ impl TypeChecker {
                     | "linspace"
                     | "zeros"
                     | "ones"
+                    | "eye"
+                    | "outer"
+                    | "diag"
+                    | "concat"
+                    | "vstack"
+                    | "hstack"
+                    | "block_diag"
+                    | "enumerate"
+                    | "zip"
                     | "copy"
                     | "deepcopy"
             ) {
+                match name.as_str() {
+                    "Some" => {
+                        self.builtin_refs.push((callee.span, "Some".into()));
+                        if args.len() != 1 {
+                            for a in args {
+                                self.check_expr(&a.value);
+                            }
+                            self.arity_error("Some", 1, args.len(), span);
+                            return Ty::Error;
+                        }
+                        let exp_inner = match expected {
+                            Some(Ty::Option(inner)) if **inner != Ty::Never => Some(inner.as_ref()),
+                            _ => None,
+                        };
+                        let val_ty = self.check_expr_expected(&args[0].value, exp_inner);
+                        let final_inner = if let Some(exp) = exp_inner {
+                            self.expect_compatible(exp, &val_ty, args[0].value.span);
+                            exp.clone()
+                        } else {
+                            val_ty
+                        };
+                        return Ty::Option(Box::new(final_inner));
+                    }
+                    "Ok" => {
+                        self.builtin_refs.push((callee.span, "Ok".into()));
+                        if args.len() != 1 {
+                            for a in args {
+                                self.check_expr(&a.value);
+                            }
+                            self.arity_error("Ok", 1, args.len(), span);
+                            return Ty::Error;
+                        }
+                        let (exp_ok, exp_err) = match expected {
+                            Some(Ty::Result(ok, err)) => (
+                                if **ok != Ty::Never { Some(ok.as_ref()) } else { None },
+                                (**err).clone(),
+                            ),
+                            _ => (None, Ty::Never),
+                        };
+                        let val_ty = self.check_expr_expected(&args[0].value, exp_ok);
+                        let final_ok = if let Some(exp) = exp_ok {
+                            self.expect_compatible(exp, &val_ty, args[0].value.span);
+                            exp.clone()
+                        } else {
+                            val_ty
+                        };
+                        return Ty::Result(Box::new(final_ok), Box::new(exp_err));
+                    }
+                    "Err" => {
+                        self.builtin_refs.push((callee.span, "Err".into()));
+                        if args.len() != 1 {
+                            for a in args {
+                                self.check_expr(&a.value);
+                            }
+                            self.arity_error("Err", 1, args.len(), span);
+                            return Ty::Error;
+                        }
+                        let (exp_ok, exp_err) = match expected {
+                            Some(Ty::Result(ok, err)) => (
+                                (**ok).clone(),
+                                if **err != Ty::Never { Some(err.as_ref()) } else { None },
+                            ),
+                            _ => (Ty::Never, None),
+                        };
+                        let val_ty = self.check_expr_expected(&args[0].value, exp_err);
+                        let final_err = if let Some(exp) = exp_err {
+                            self.expect_compatible(exp, &val_ty, args[0].value.span);
+                            exp.clone()
+                        } else {
+                            val_ty
+                        };
+                        return Ty::Result(Box::new(exp_ok), Box::new(final_err));
+                    }
+                    "panic" => {
+                        self.builtin_refs.push((callee.span, "panic".into()));
+                        if args.len() > 1 {
+                            for a in args {
+                                self.check_expr(&a.value);
+                            }
+                            self.arity_error("panic", 1, args.len(), span);
+                            return Ty::Never;
+                        }
+                        if let Some(a0) = args.first() {
+                            let mt = self.check_expr(&a0.value);
+                            if mt != Ty::Str && mt != Ty::Error {
+                                self.diags.push(
+                                    Diagnostic::error(format!(
+                                        "`panic` message must be `str`, found `{mt}`"
+                                    ))
+                                    .with_code("E0204")
+                                    .with_label(a0.value.span, "expected `str`"),
+                                );
+                            }
+                        }
+                        return Ty::Never;
+                    }
+                    "concat" => {
+                        self.builtin_refs.push((callee.span, "concat".into()));
+                        if args.len() != 1 {
+                            for a in args {
+                                self.check_expr(&a.value);
+                            }
+                            self.arity_error("concat", 1, args.len(), span);
+                            return Ty::Error;
+                        }
+                        if let ExprKind::Array { rows } = &args[0].value.kind {
+                            if rows.len() == 1 {
+                                let mut elem_ty: Option<Ty> = None;
+                                for e in &rows[0] {
+                                    // Skip inferring from empty `[]` until we know the element type
+                                    let is_empty_lit = matches!(&e.kind, ExprKind::Array { rows: r } if r.is_empty());
+                                    let exp_vec = elem_ty
+                                        .as_ref()
+                                        .map(|et| Ty::Vec(Box::new(et.clone()), ShapeDim::Dynamic));
+                                    let t = self.check_expr_expected(e, exp_vec.as_ref());
+                                    match t {
+                                        Ty::Vec(inner, _) => {
+                                            if is_empty_lit && elem_ty.is_some() {
+                                                // Keep already-inferred element type
+                                            } else if is_empty_lit {
+                                                // Defer until a non-empty vector is seen
+                                            } else if let Some(prev) = elem_ty.take() {
+                                                elem_ty = Some(self.join_types(&prev, &inner, e.span));
+                                            } else {
+                                                elem_ty = Some(*inner);
+                                            }
+                                        }
+                                        Ty::Error => {}
+                                        other => {
+                                            self.diags.push(
+                                                Diagnostic::error(format!(
+                                                    "`concat` expects vectors, found `{other}`"
+                                                ))
+                                                .with_code("E0204")
+                                                .with_label(e.span, "expected `Vec`"),
+                                            );
+                                            return Ty::Error;
+                                        }
+                                    }
+                                }
+                                let final_elem = elem_ty.unwrap_or_else(Ty::float_dimless);
+                                let outer_ty = Ty::Vec(
+                                    Box::new(Ty::Vec(Box::new(final_elem.clone()), ShapeDim::Dynamic)),
+                                    ShapeDim::Const(rows[0].len()),
+                                );
+                                self.record_ty(args[0].value.span, &outer_ty);
+                                return Ty::Vec(Box::new(final_elem), ShapeDim::Dynamic);
+                            }
+                        }
+                        let a0 = self.check_expr(&args[0].value);
+                        return match &a0 {
+                            Ty::Vec(inner, _) => match inner.as_ref() {
+                                Ty::Vec(elem, _) => Ty::Vec(elem.clone(), ShapeDim::Dynamic),
+                                Ty::Error => Ty::Error,
+                                other => {
+                                    self.diags.push(
+                                        Diagnostic::error(format!(
+                                            "`concat` expects `Vec<Vec<T, ?>, ?>`, found `Vec<{other}, ?>`"
+                                        ))
+                                        .with_code("E0204")
+                                        .with_label(args[0].value.span, "expected vector of vectors"),
+                                    );
+                                    Ty::Error
+                                }
+                            },
+                            Ty::Error => Ty::Error,
+                            other => {
+                                self.diags.push(
+                                    Diagnostic::error(format!(
+                                        "`concat` expects `Vec<Vec<T, ?>, ?>`, found `{other}`"
+                                    ))
+                                    .with_code("E0204")
+                                    .with_label(args[0].value.span, "expected vector of vectors"),
+                                );
+                                Ty::Error
+                            }
+                        };
+                    }
+                    "vstack" | "hstack" | "block_diag" => {
+                        self.builtin_refs.push((callee.span, name.clone()));
+                        if args.len() != 1 {
+                            for a in args {
+                                self.check_expr(&a.value);
+                            }
+                            self.arity_error(name, 1, args.len(), span);
+                            return Ty::Error;
+                        }
+                        if let ExprKind::Array { rows } = &args[0].value.kind {
+                            if rows.len() == 1 {
+                                let mut elem_ty: Option<Ty> = None;
+                                for e in &rows[0] {
+                                    let exp_mat = elem_ty.as_ref().map(|et| {
+                                        Ty::Mat(
+                                            Box::new(et.clone()),
+                                            ShapeDim::Dynamic,
+                                            ShapeDim::Dynamic,
+                                        )
+                                    });
+                                    let t = self.check_expr_expected(e, exp_mat.as_ref());
+                                    match t {
+                                        Ty::Mat(inner, _, _) if inner.is_numeric() => {
+                                            if let Some(prev) = elem_ty.take() {
+                                                elem_ty = Some(self.join_types(&prev, &inner, e.span));
+                                            } else {
+                                                elem_ty = Some(*inner);
+                                            }
+                                        }
+                                        Ty::Error => {}
+                                        other => {
+                                            self.diags.push(
+                                                Diagnostic::error(format!(
+                                                    "`{name}` expects numeric matrices, found `{other}`"
+                                                ))
+                                                .with_code("E0204")
+                                                .with_label(e.span, "expected numeric `Mat`"),
+                                            );
+                                            return Ty::Error;
+                                        }
+                                    }
+                                }
+                                let final_elem = elem_ty.unwrap_or_else(Ty::float_dimless);
+                                let outer_ty = Ty::Vec(
+                                    Box::new(Ty::Mat(
+                                        Box::new(final_elem.clone()),
+                                        ShapeDim::Dynamic,
+                                        ShapeDim::Dynamic,
+                                    )),
+                                    ShapeDim::Const(rows[0].len()),
+                                );
+                                self.record_ty(args[0].value.span, &outer_ty);
+                                return Ty::Mat(
+                                    Box::new(final_elem),
+                                    ShapeDim::Dynamic,
+                                    ShapeDim::Dynamic,
+                                );
+                            }
+                        }
+                        let a0 = self.check_expr(&args[0].value);
+                        return match &a0 {
+                            Ty::Vec(inner, _) => match inner.as_ref() {
+                                Ty::Mat(elem, _, _) if elem.is_numeric() => {
+                                    Ty::Mat(elem.clone(), ShapeDim::Dynamic, ShapeDim::Dynamic)
+                                }
+                                Ty::Error => Ty::Error,
+                                other => {
+                                    self.diags.push(
+                                        Diagnostic::error(format!(
+                                            "`{name}` expects `Vec<Mat<...>, ?>`, found `Vec<{other}, ?>`"
+                                        ))
+                                        .with_code("E0204")
+                                        .with_label(args[0].value.span, "expected vector of matrices"),
+                                    );
+                                    Ty::Error
+                                }
+                            },
+                            Ty::Error => Ty::Error,
+                            other => {
+                                self.diags.push(
+                                    Diagnostic::error(format!(
+                                        "`{name}` expects `Vec<Mat<...>, ?>`, found `{other}`"
+                                    ))
+                                    .with_code("E0204")
+                                    .with_label(args[0].value.span, "expected vector of matrices"),
+                                );
+                                Ty::Error
+                            }
+                        };
+                    }
+                    _ => {}
+                }
                 let arg_tys: Vec<Ty> = args.iter().map(|a| self.check_expr(&a.value)).collect();
                 match name.as_str() {
                     "print" | "println" => {
                         self.builtin_refs.push((callee.span, name.clone()));
                         return Ty::Unit;
+                    }
+                    "hypot" | "atan2" => {
+                        self.builtin_refs.push((callee.span, name.clone()));
+                        if arg_tys.len() != 2 {
+                            self.arity_error(name, 2, arg_tys.len(), span);
+                            return Ty::Error;
+                        }
+                        if arg_tys[0] == Ty::Error || arg_tys[1] == Ty::Error {
+                            return Ty::Error;
+                        }
+                        if !arg_tys[0].is_numeric() || !arg_tys[1].is_numeric() {
+                            self.diags.push(
+                                Diagnostic::error(format!(
+                                    "`{name}` expects numeric inputs, found `({}, {})`",
+                                    arg_tys[0], arg_tys[1]
+                                ))
+                                .with_code("E0204")
+                                .with_label(span, "expected numeric arguments"),
+                            );
+                            return Ty::Error;
+                        }
+                        let joined = self.join_types(&arg_tys[0], &arg_tys[1], args[1].value.span);
+                        if joined == Ty::Error {
+                            return Ty::Error;
+                        }
+                        if name == "atan2" {
+                            return Ty::float_dimless();
+                        }
+                        return Ty::Float(joined.elem_dim().unwrap_or(Dimension::DIMENSIONLESS));
+                    }
+                    "sign" => {
+                        self.builtin_refs.push((callee.span, "sign".into()));
+                        if arg_tys.len() != 1 {
+                            self.arity_error("sign", 1, arg_tys.len(), span);
+                            return Ty::Error;
+                        }
+                        let t = &arg_tys[0];
+                        if *t == Ty::Error {
+                            return Ty::Error;
+                        }
+                        if !t.is_numeric() && !t.is_numeric_container() {
+                            self.diags.push(
+                                Diagnostic::error(format!(
+                                    "`sign` expects numeric input, found `{t}`"
+                                ))
+                                .with_code("E0204")
+                                .with_label(args[0].value.span, "expected numeric type"),
+                            );
+                            return Ty::Error;
+                        }
+                        return match t {
+                            Ty::Vec(_, n) => Ty::Vec(Box::new(Ty::float_dimless()), *n),
+                            Ty::Mat(_, r, c) => Ty::Mat(Box::new(Ty::float_dimless()), *r, *c),
+                            _ => Ty::float_dimless(),
+                        };
+                    }
+                    "clamp" => {
+                        self.builtin_refs.push((callee.span, "clamp".into()));
+                        if arg_tys.len() != 3 {
+                            self.arity_error("clamp", 3, arg_tys.len(), span);
+                            return Ty::Error;
+                        }
+                        if arg_tys.iter().any(|t| *t == Ty::Error) {
+                            return Ty::Error;
+                        }
+                        if !arg_tys.iter().all(|t| t.is_numeric()) {
+                            self.diags.push(
+                                Diagnostic::error(format!(
+                                    "`clamp` expects 3 numeric arguments, found `({}, {}, {})`",
+                                    arg_tys[0], arg_tys[1], arg_tys[2]
+                                ))
+                                .with_code("E0204")
+                                .with_label(span, "expected numeric arguments"),
+                            );
+                            return Ty::Error;
+                        }
+                        let t01 = self.join_types(&arg_tys[0], &arg_tys[1], args[1].value.span);
+                        return self.join_types(&t01, &arg_tys[2], args[2].value.span);
+                    }
+                    "eye" => {
+                        self.builtin_refs.push((callee.span, "eye".into()));
+                        if arg_tys.len() != 1 {
+                            self.arity_error("eye", 1, arg_tys.len(), span);
+                            return Ty::Error;
+                        }
+                        if arg_tys[0] != Ty::Int && arg_tys[0] != Ty::Error {
+                            self.diags.push(
+                                Diagnostic::error(format!(
+                                    "`eye` dimension must be `int`, found `{}`",
+                                    arg_tys[0]
+                                ))
+                                .with_code("E0204")
+                                .with_label(args[0].value.span, "expected `int`"),
+                            );
+                        }
+                        let n = self.const_size_dim("eye", &args[0].value);
+                        return Ty::Mat(Box::new(Ty::float_dimless()), n, n);
+                    }
+                    "outer" => {
+                        self.builtin_refs.push((callee.span, "outer".into()));
+                        if arg_tys.len() != 2 {
+                            self.arity_error("outer", 2, arg_tys.len(), span);
+                            return Ty::Error;
+                        }
+                        match (&arg_tys[0], &arg_tys[1]) {
+                            (Ty::Vec(e1, n1), Ty::Vec(e2, n2))
+                                if e1.is_numeric() && e2.is_numeric() =>
+                            {
+                                let d1 = e1.elem_dim().unwrap_or(Dimension::DIMENSIONLESS);
+                                let d2 = e2.elem_dim().unwrap_or(Dimension::DIMENSIONLESS);
+                                return Ty::Mat(Box::new(Ty::Float(d1.mul(d2))), *n1, *n2);
+                            }
+                            (Ty::Error, _) | (_, Ty::Error) => return Ty::Error,
+                            _ => {
+                                self.diags.push(
+                                    Diagnostic::error(format!(
+                                        "`outer` requires two numeric vectors, found `({}, {})`",
+                                        arg_tys[0], arg_tys[1]
+                                    ))
+                                    .with_code("E0204")
+                                    .with_label(span, "expected `(Vec, Vec)`"),
+                                );
+                                return Ty::Error;
+                            }
+                        }
+                    }
+                    "diag" => {
+                        self.builtin_refs.push((callee.span, "diag".into()));
+                        if arg_tys.len() != 1 {
+                            self.arity_error("diag", 1, arg_tys.len(), span);
+                            return Ty::Error;
+                        }
+                        return match &arg_tys[0] {
+                            Ty::Vec(e, n) if e.is_numeric() => Ty::Mat(e.clone(), *n, *n),
+                            Ty::Mat(e, r, c) if e.is_numeric() => {
+                                let dim = match (*r, *c) {
+                                    (ShapeDim::Const(a), ShapeDim::Const(b)) => {
+                                        ShapeDim::Const(a.min(b))
+                                    }
+                                    _ => ShapeDim::Dynamic,
+                                };
+                                Ty::Vec(e.clone(), dim)
+                            }
+                            Ty::Error => Ty::Error,
+                            other => {
+                                self.diags.push(
+                                    Diagnostic::error(format!(
+                                        "`diag` expects a numeric `Vec` or `Mat`, found `{other}`"
+                                    ))
+                                    .with_code("E0204")
+                                    .with_label(args[0].value.span, "expected numeric `Vec` or `Mat`"),
+                                );
+                                Ty::Error
+                            }
+                        };
+                    }
+                    "enumerate" => {
+                        self.builtin_refs.push((callee.span, "enumerate".into()));
+                        if arg_tys.len() != 1 {
+                            self.arity_error("enumerate", 1, arg_tys.len(), span);
+                            return Ty::Error;
+                        }
+                        return match &arg_tys[0] {
+                            Ty::Vec(elem, n) => {
+                                Ty::Vec(Box::new(Ty::Tuple(vec![Ty::Int, (**elem).clone()])), *n)
+                            }
+                            Ty::Error => Ty::Error,
+                            other => {
+                                self.diags.push(
+                                    Diagnostic::error(format!(
+                                        "`enumerate` expects a `Vec`, found `{other}`"
+                                    ))
+                                    .with_code("E0204")
+                                    .with_label(args[0].value.span, "expected `Vec`"),
+                                );
+                                Ty::Error
+                            }
+                        };
+                    }
+                    "zip" => {
+                        self.builtin_refs.push((callee.span, "zip".into()));
+                        if arg_tys.len() != 2 {
+                            self.arity_error("zip", 2, arg_tys.len(), span);
+                            return Ty::Error;
+                        }
+                        return match (&arg_tys[0], &arg_tys[1]) {
+                            (Ty::Vec(a, n1), Ty::Vec(b, n2)) => {
+                                let dim = match (*n1, *n2) {
+                                    (ShapeDim::Const(x), ShapeDim::Const(y)) => {
+                                        ShapeDim::Const(x.min(y))
+                                    }
+                                    _ => ShapeDim::Dynamic,
+                                };
+                                Ty::Vec(
+                                    Box::new(Ty::Tuple(vec![(**a).clone(), (**b).clone()])),
+                                    dim,
+                                )
+                            }
+                            (Ty::Error, _) | (_, Ty::Error) => Ty::Error,
+                            _ => {
+                                self.diags.push(
+                                    Diagnostic::error(format!(
+                                        "`zip` expects two `Vec`s, found `({}, {})`",
+                                        arg_tys[0], arg_tys[1]
+                                    ))
+                                    .with_code("E0204")
+                                    .with_label(span, "expected `(Vec, Vec)`"),
+                                );
+                                Ty::Error
+                            }
+                        };
                     }
                     "sqrt" => {
                         self.builtin_refs.push((callee.span, "sqrt".into()));
@@ -4941,6 +6145,23 @@ impl TypeChecker {
                     }
                     "norm" | "sum" | "min" | "max" => {
                         self.builtin_refs.push((callee.span, name.clone()));
+                        if matches!(name.as_str(), "min" | "max") && arg_tys.len() == 2 {
+                            if arg_tys[0] == Ty::Error || arg_tys[1] == Ty::Error {
+                                return Ty::Error;
+                            }
+                            if !arg_tys[0].is_numeric() || !arg_tys[1].is_numeric() {
+                                self.diags.push(
+                                    Diagnostic::error(format!(
+                                        "`{name}` with 2 arguments expects numeric scalars, found `({}, {})`",
+                                        arg_tys[0], arg_tys[1]
+                                    ))
+                                    .with_code("E0204")
+                                    .with_label(span, "expected numeric scalars"),
+                                );
+                                return Ty::Error;
+                            }
+                            return self.join_types(&arg_tys[0], &arg_tys[1], args[1].value.span);
+                        }
                         if arg_tys.len() != 1 {
                             self.arity_error(name, 1, arg_tys.len(), span);
                             return Ty::Error;
@@ -5446,6 +6667,69 @@ impl TypeChecker {
                 }
                 // Static/associated `impl` method calls or enum variant constructors (`Counter.new(...)`, `Color.Rgb(...)`)
                 if let Some(tname) = h.strip_prefix("type:") {
+                    if tname == "Option" && name == "Some" {
+                        if args.len() != 1 {
+                            for a in args {
+                                self.check_expr(&a.value);
+                            }
+                            self.arity_error("Option.Some", 1, args.len(), span);
+                            return Ty::Error;
+                        }
+                        let exp_inner = match expected {
+                            Some(Ty::Option(inner)) if **inner != Ty::Never => Some(inner.as_ref()),
+                            _ => None,
+                        };
+                        let val_ty = self.check_expr_expected(&args[0].value, exp_inner);
+                        let final_inner = if let Some(exp) = exp_inner {
+                            self.expect_compatible(exp, &val_ty, args[0].value.span);
+                            exp.clone()
+                        } else {
+                            val_ty
+                        };
+                        return Ty::Option(Box::new(final_inner));
+                    }
+                    if tname == "Result" && (name == "Ok" || name == "Err") {
+                        if args.len() != 1 {
+                            for a in args {
+                                self.check_expr(&a.value);
+                            }
+                            self.arity_error(&format!("Result.{name}"), 1, args.len(), span);
+                            return Ty::Error;
+                        }
+                        if name == "Ok" {
+                            let (exp_ok, exp_err) = match expected {
+                                Some(Ty::Result(ok, err)) => (
+                                    if **ok != Ty::Never { Some(ok.as_ref()) } else { None },
+                                    (**err).clone(),
+                                ),
+                                _ => (None, Ty::Never),
+                            };
+                            let val_ty = self.check_expr_expected(&args[0].value, exp_ok);
+                            let final_ok = if let Some(exp) = exp_ok {
+                                self.expect_compatible(exp, &val_ty, args[0].value.span);
+                                exp.clone()
+                            } else {
+                                val_ty
+                            };
+                            return Ty::Result(Box::new(final_ok), Box::new(exp_err));
+                        } else {
+                            let (exp_ok, exp_err) = match expected {
+                                Some(Ty::Result(ok, err)) => (
+                                    (**ok).clone(),
+                                    if **err != Ty::Never { Some(err.as_ref()) } else { None },
+                                ),
+                                _ => (Ty::Never, None),
+                            };
+                            let val_ty = self.check_expr_expected(&args[0].value, exp_err);
+                            let final_err = if let Some(exp) = exp_err {
+                                self.expect_compatible(exp, &val_ty, args[0].value.span);
+                                exp.clone()
+                            } else {
+                                val_ty
+                            };
+                            return Ty::Result(Box::new(exp_ok), Box::new(final_err));
+                        }
+                    }
                     if let Some(einfo) = self.enums.get(tname).cloned() {
                         if let Some(vinfo) = einfo.variants.get(name) {
                             self.record_ref(vinfo.symbol_id, *name_span);
@@ -5602,11 +6886,11 @@ impl TypeChecker {
                     return self.check_callable_call(&qualified, &callable, args, span);
                 }
             }
-            for a in args {
-                self.check_expr(&a.value);
-            }
             return match (&receiver, name.as_str()) {
                 (Ty::Vec(_, _) | Ty::Str | Ty::Bytes, "len") => {
+                    for a in args {
+                        self.check_expr(&a.value);
+                    }
                     if let Some(tkey) = builtins::builtin_type_key(&receiver) {
                         self.builtin_refs
                             .push((*name_span, format!("{tkey}.{name}")));
@@ -5617,7 +6901,299 @@ impl TypeChecker {
                     }
                     Ty::Int
                 }
+                (Ty::Vec(_, _) | Ty::Str | Ty::Bytes, "is_empty") => {
+                    for a in args {
+                        self.check_expr(&a.value);
+                    }
+                    if let Some(tkey) = builtins::builtin_type_key(&receiver) {
+                        self.builtin_refs
+                            .push((*name_span, format!("{tkey}.{name}")));
+                    }
+                    if !args.is_empty() {
+                        self.arity_error("is_empty", 0, args.len(), span);
+                        return Ty::Error;
+                    }
+                    Ty::Bool
+                }
+                (Ty::Vec(elem, dim), "push") => {
+                    self.builtin_refs.push((*name_span, "Vec.push".into()));
+                    self.check_mut_arg(target, "self", "Vec.push");
+                    if *dim != ShapeDim::Dynamic {
+                        self.diags.push(
+                            Diagnostic::error(format!(
+                                "cannot call `push` on fixed-length `Vec<{elem}, {dim}>`; annotate with dynamic shape `Vec<{elem}, ?>`"
+                            ))
+                            .with_code("E0306")
+                            .with_label(*name_span, "requires dynamic-length `Vec<T, ?>`"),
+                        );
+                    }
+                    if args.len() != 1 {
+                        for a in args {
+                            self.check_expr(&a.value);
+                        }
+                        self.arity_error("Vec.push", 1, args.len(), span);
+                        return Ty::Error;
+                    }
+                    let vt = self.check_expr_expected(&args[0].value, Some(elem));
+                    self.expect_compatible(elem, &vt, args[0].value.span);
+                    Ty::Unit
+                }
+                (Ty::Vec(elem, dim), "pop") => {
+                    self.builtin_refs.push((*name_span, "Vec.pop".into()));
+                    self.check_mut_arg(target, "self", "Vec.pop");
+                    if *dim != ShapeDim::Dynamic {
+                        self.diags.push(
+                            Diagnostic::error(format!(
+                                "cannot call `pop` on fixed-length `Vec<{elem}, {dim}>`; annotate with dynamic shape `Vec<{elem}, ?>`"
+                            ))
+                            .with_code("E0306")
+                            .with_label(*name_span, "requires dynamic-length `Vec<T, ?>`"),
+                        );
+                    }
+                    for a in args {
+                        self.check_expr(&a.value);
+                    }
+                    if !args.is_empty() {
+                        self.arity_error("Vec.pop", 0, args.len(), span);
+                        return Ty::Error;
+                    }
+                    Ty::Option(elem.clone())
+                }
+                (Ty::Vec(elem, dim), "extend") => {
+                    self.builtin_refs.push((*name_span, "Vec.extend".into()));
+                    self.check_mut_arg(target, "self", "Vec.extend");
+                    if *dim != ShapeDim::Dynamic {
+                        self.diags.push(
+                            Diagnostic::error(format!(
+                                "cannot call `extend` on fixed-length `Vec<{elem}, {dim}>`; annotate with dynamic shape `Vec<{elem}, ?>`"
+                            ))
+                            .with_code("E0306")
+                            .with_label(*name_span, "requires dynamic-length `Vec<T, ?>`"),
+                        );
+                    }
+                    if args.len() != 1 {
+                        for a in args {
+                            self.check_expr(&a.value);
+                        }
+                        self.arity_error("Vec.extend", 1, args.len(), span);
+                        return Ty::Error;
+                    }
+                    let expected_src = Ty::Vec(elem.clone(), ShapeDim::Dynamic);
+                    let vt = self.check_expr_expected(&args[0].value, Some(&expected_src));
+                    self.expect_compatible(&expected_src, &vt, args[0].value.span);
+                    Ty::Unit
+                }
+                (Ty::Vec(elem, dim), "clear") => {
+                    self.builtin_refs.push((*name_span, "Vec.clear".into()));
+                    self.check_mut_arg(target, "self", "Vec.clear");
+                    if *dim != ShapeDim::Dynamic {
+                        self.diags.push(
+                            Diagnostic::error(format!(
+                                "cannot call `clear` on fixed-length `Vec<{elem}, {dim}>`; annotate with dynamic shape `Vec<{elem}, ?>`"
+                            ))
+                            .with_code("E0306")
+                            .with_label(*name_span, "requires dynamic-length `Vec<T, ?>`"),
+                        );
+                    }
+                    for a in args {
+                        self.check_expr(&a.value);
+                    }
+                    if !args.is_empty() {
+                        self.arity_error("Vec.clear", 0, args.len(), span);
+                        return Ty::Error;
+                    }
+                    Ty::Unit
+                }
+                (Ty::Vec(elem, dim), "insert") => {
+                    self.builtin_refs.push((*name_span, "Vec.insert".into()));
+                    self.check_mut_arg(target, "self", "Vec.insert");
+                    if *dim != ShapeDim::Dynamic {
+                        self.diags.push(
+                            Diagnostic::error(format!(
+                                "cannot call `insert` on fixed-length `Vec<{elem}, {dim}>`; annotate with dynamic shape `Vec<{elem}, ?>`"
+                            ))
+                            .with_code("E0306")
+                            .with_label(*name_span, "requires dynamic-length `Vec<T, ?>`"),
+                        );
+                    }
+                    if args.len() != 2 {
+                        for a in args {
+                            self.check_expr(&a.value);
+                        }
+                        self.arity_error("Vec.insert", 2, args.len(), span);
+                        return Ty::Error;
+                    }
+                    let it = self.check_expr(&args[0].value);
+                    self.expect_compatible(&Ty::Int, &it, args[0].value.span);
+                    let vt = self.check_expr_expected(&args[1].value, Some(elem));
+                    self.expect_compatible(elem, &vt, args[1].value.span);
+                    Ty::Unit
+                }
+                (Ty::Vec(elem, dim), "remove") => {
+                    self.builtin_refs.push((*name_span, "Vec.remove".into()));
+                    self.check_mut_arg(target, "self", "Vec.remove");
+                    if *dim != ShapeDim::Dynamic {
+                        self.diags.push(
+                            Diagnostic::error(format!(
+                                "cannot call `remove` on fixed-length `Vec<{elem}, {dim}>`; annotate with dynamic shape `Vec<{elem}, ?>`"
+                            ))
+                            .with_code("E0306")
+                            .with_label(*name_span, "requires dynamic-length `Vec<T, ?>`"),
+                        );
+                    }
+                    if args.len() != 1 {
+                        for a in args {
+                            self.check_expr(&a.value);
+                        }
+                        self.arity_error("Vec.remove", 1, args.len(), span);
+                        return Ty::Error;
+                    }
+                    let it = self.check_expr(&args[0].value);
+                    self.expect_compatible(&Ty::Int, &it, args[0].value.span);
+                    (**elem).clone()
+                }
+                (Ty::Vec(_, _), "reverse") => {
+                    self.builtin_refs.push((*name_span, "Vec.reverse".into()));
+                    self.check_mut_arg(target, "self", "Vec.reverse");
+                    for a in args {
+                        self.check_expr(&a.value);
+                    }
+                    if !args.is_empty() {
+                        self.arity_error("Vec.reverse", 0, args.len(), span);
+                        return Ty::Error;
+                    }
+                    Ty::Unit
+                }
+                (Ty::Option(_), "is_some" | "is_none") => {
+                    for a in args {
+                        self.check_expr(&a.value);
+                    }
+                    self.builtin_refs
+                        .push((*name_span, format!("Option.{name}")));
+                    if !args.is_empty() {
+                        self.arity_error(name, 0, args.len(), span);
+                        return Ty::Error;
+                    }
+                    Ty::Bool
+                }
+                (Ty::Option(inner), "unwrap") => {
+                    for a in args {
+                        self.check_expr(&a.value);
+                    }
+                    self.builtin_refs.push((*name_span, "Option.unwrap".into()));
+                    if !args.is_empty() {
+                        self.arity_error("Option.unwrap", 0, args.len(), span);
+                        return Ty::Error;
+                    }
+                    (**inner).clone()
+                }
+                (Ty::Option(inner), "expect") => {
+                    self.builtin_refs.push((*name_span, "Option.expect".into()));
+                    if args.len() != 1 {
+                        for a in args {
+                            self.check_expr(&a.value);
+                        }
+                        self.arity_error("Option.expect", 1, args.len(), span);
+                        return Ty::Error;
+                    }
+                    let mt = self.check_expr(&args[0].value);
+                    self.expect_compatible(&Ty::Str, &mt, args[0].value.span);
+                    (**inner).clone()
+                }
+                (Ty::Option(inner), "unwrap_or") => {
+                    self.builtin_refs
+                        .push((*name_span, "Option.unwrap_or".into()));
+                    if args.len() != 1 {
+                        for a in args {
+                            self.check_expr(&a.value);
+                        }
+                        self.arity_error("Option.unwrap_or", 1, args.len(), span);
+                        return Ty::Error;
+                    }
+                    let dt = self.check_expr_expected(
+                        &args[0].value,
+                        if **inner != Ty::Never { Some(inner) } else { None },
+                    );
+                    if **inner == Ty::Never {
+                        dt
+                    } else {
+                        self.expect_compatible(inner, &dt, args[0].value.span);
+                        (**inner).clone()
+                    }
+                }
+                (Ty::Result(_, _), "is_ok" | "is_err") => {
+                    for a in args {
+                        self.check_expr(&a.value);
+                    }
+                    self.builtin_refs
+                        .push((*name_span, format!("Result.{name}")));
+                    if !args.is_empty() {
+                        self.arity_error(name, 0, args.len(), span);
+                        return Ty::Error;
+                    }
+                    Ty::Bool
+                }
+                (Ty::Result(ok, _), "unwrap") => {
+                    for a in args {
+                        self.check_expr(&a.value);
+                    }
+                    self.builtin_refs.push((*name_span, "Result.unwrap".into()));
+                    if !args.is_empty() {
+                        self.arity_error("Result.unwrap", 0, args.len(), span);
+                        return Ty::Error;
+                    }
+                    (**ok).clone()
+                }
+                (Ty::Result(ok, _), "expect") => {
+                    self.builtin_refs.push((*name_span, "Result.expect".into()));
+                    if args.len() != 1 {
+                        for a in args {
+                            self.check_expr(&a.value);
+                        }
+                        self.arity_error("Result.expect", 1, args.len(), span);
+                        return Ty::Error;
+                    }
+                    let mt = self.check_expr(&args[0].value);
+                    self.expect_compatible(&Ty::Str, &mt, args[0].value.span);
+                    (**ok).clone()
+                }
+                (Ty::Result(ok, _), "unwrap_or") => {
+                    self.builtin_refs
+                        .push((*name_span, "Result.unwrap_or".into()));
+                    if args.len() != 1 {
+                        for a in args {
+                            self.check_expr(&a.value);
+                        }
+                        self.arity_error("Result.unwrap_or", 1, args.len(), span);
+                        return Ty::Error;
+                    }
+                    let dt = self.check_expr_expected(
+                        &args[0].value,
+                        if **ok != Ty::Never { Some(ok) } else { None },
+                    );
+                    if **ok == Ty::Never {
+                        dt
+                    } else {
+                        self.expect_compatible(ok, &dt, args[0].value.span);
+                        (**ok).clone()
+                    }
+                }
+                (Ty::Result(_, err), "unwrap_err") => {
+                    for a in args {
+                        self.check_expr(&a.value);
+                    }
+                    self.builtin_refs
+                        .push((*name_span, "Result.unwrap_err".into()));
+                    if !args.is_empty() {
+                        self.arity_error("Result.unwrap_err", 0, args.len(), span);
+                        return Ty::Error;
+                    }
+                    (**err).clone()
+                }
                 (Ty::Mat(_, _, _), "shape") => {
+                    for a in args {
+                        self.check_expr(&a.value);
+                    }
                     self.builtin_refs.push((*name_span, "Mat.shape".into()));
                     if !args.is_empty() {
                         self.arity_error("shape", 0, args.len(), span);
@@ -5626,6 +7202,9 @@ impl TypeChecker {
                     Ty::Tuple(vec![Ty::Int, Ty::Int])
                 }
                 (other, _) => {
+                    for a in args {
+                        self.check_expr(&a.value);
+                    }
                     self.diags.push(
                         Diagnostic::error(format!("no method `{name}` on type `{other}`"))
                             .with_code("E0207")
@@ -5898,6 +7477,9 @@ impl TypeChecker {
                         }
                         return;
                     }
+                    if **inner == Ty::Int {
+                        return;
+                    }
                 }
                 if let Some(k) = self.eval_const_int(e) {
                     if len == 0 || k < -len_i64 || k >= len_i64 {
@@ -5982,7 +7564,28 @@ impl TypeChecker {
         if *a == Ty::Error || *b == Ty::Error {
             return Ty::Error;
         }
+        if *a == Ty::Never {
+            return b.clone();
+        }
+        if *b == Ty::Never {
+            return a.clone();
+        }
         match (a, b) {
+            (Ty::Option(e1), Ty::Option(e2)) => {
+                let e = self.join_types_inner(e1, e2, span, allow_scalar_widen);
+                if e == Ty::Error {
+                    return Ty::Error;
+                }
+                Ty::Option(Box::new(e))
+            }
+            (Ty::Result(ok1, err1), Ty::Result(ok2, err2)) => {
+                let ok = self.join_types_inner(ok1, ok2, span, allow_scalar_widen);
+                let err = self.join_types_inner(err1, err2, span, allow_scalar_widen);
+                if ok == Ty::Error || err == Ty::Error {
+                    return Ty::Error;
+                }
+                Ty::Result(Box::new(ok), Box::new(err))
+            }
             (Ty::Int, Ty::Float(d)) | (Ty::Float(d), Ty::Int) if allow_scalar_widen => {
                 if d.is_dimensionless() {
                     Ty::float_dimless()
@@ -6112,6 +7715,13 @@ impl TypeChecker {
                     Self::unify_ty(p, a, const_env, dim_env, ty_env);
                 }
             }
+            (Ty::Option(p), Ty::Option(a)) => {
+                Self::unify_ty(p, a, const_env, dim_env, ty_env);
+            }
+            (Ty::Result(po, pe), Ty::Result(ao, ae)) => {
+                Self::unify_ty(po, ao, const_env, dim_env, ty_env);
+                Self::unify_ty(pe, ae, const_env, dim_env, ty_env);
+            }
             (
                 Ty::Fn {
                     params: pp,
@@ -6167,6 +7777,13 @@ impl TypeChecker {
                     .map(|t| Self::subst_ty(t, const_env, dim_env, ty_env))
                     .collect(),
             ),
+            Ty::Option(inner) => {
+                Ty::Option(Box::new(Self::subst_ty(inner, const_env, dim_env, ty_env)))
+            }
+            Ty::Result(ok, err) => Ty::Result(
+                Box::new(Self::subst_ty(ok, const_env, dim_env, ty_env)),
+                Box::new(Self::subst_ty(err, const_env, dim_env, ty_env)),
+            ),
             Ty::Fn {
                 params,
                 param_muts,
@@ -6194,11 +7811,18 @@ impl TypeChecker {
         span: Span,
         allow_scalar_widen: bool,
     ) {
-        if *expected == Ty::Error || *got == Ty::Error {
+        if *expected == Ty::Error || *got == Ty::Error || *got == Ty::Never {
             return;
         }
         match (expected, got) {
             (Ty::TypeParam(_), _) | (_, Ty::TypeParam(_)) => {}
+            (Ty::Option(e1), Ty::Option(e2)) => {
+                self.expect_compatible_inner(e1, e2, span, allow_scalar_widen);
+            }
+            (Ty::Result(ok1, err1), Ty::Result(ok2, err2)) => {
+                self.expect_compatible_inner(ok1, ok2, span, allow_scalar_widen);
+                self.expect_compatible_inner(err1, err2, span, allow_scalar_widen);
+            }
             (Ty::DimFloat(_), Ty::Float(_)) | (Ty::Float(_), Ty::DimFloat(_)) => {}
             (Ty::DimFloat(_), Ty::Int) if allow_scalar_widen => {}
             (Ty::Float(d), Ty::Int) if allow_scalar_widen => {
@@ -7070,6 +8694,9 @@ fn block_always_returns(blk: &Block) -> bool {
 
 fn expr_always_returns(expr: &Expr) -> bool {
     match &expr.kind {
+        ExprKind::Call { callee, .. } => {
+            matches!(&callee.kind, ExprKind::Ident(n) if n == "panic")
+        }
         ExprKind::Block(b) => block_always_returns(b),
         ExprKind::If {
             then_branch,

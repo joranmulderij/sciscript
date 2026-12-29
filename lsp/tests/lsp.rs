@@ -231,7 +231,7 @@ fn lsp_stdlib_hover_for_modules_functions_methods_fields_and_constants() {
         "    [y[1], -25.0 * y[0]]\n",
         "}\n",
         "fn main() {\n",
-        "    let sol = ode.solve(osc_rhs, y0: [1.0, 0.0], t_span: (0.0 [s], 1.0 [s]))?\n",
+        "    let sol = ode.solve(osc_rhs, y0: [1.0, 0.0], t_span: (0.0 [s], 1.0 [s]))\n",
         "    let n = sol.t.len()\n",
         "    let xs = sol.y[0]\n",
         "    let fig = plot.figure(title: \"Demo\")\n",

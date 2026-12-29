@@ -139,7 +139,7 @@ fn sci_vec_linspace_and_map_unary() {
     }
 
     let pos = SciVec::from_vec(vec![1.0, 4.0, 100.0]);
-    for op in 0..=8 {
+    for op in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 99] {
         let mapped = sci_vec_map_unary(pos, op);
         unsafe {
             let s = (*mapped).as_slice();
@@ -153,6 +153,8 @@ fn sci_vec_linspace_and_map_unary() {
                 5 => assert!((s[1] - 2.0).abs() < 1e-12),
                 6 => assert_eq!(s[1], 4.0),
                 7 => assert!((s[2] - 2.0).abs() < 1e-12),
+                8 => assert!((s[1] - 4.0_f64.cbrt()).abs() < 1e-12),
+                9 => assert_eq!(s, &[1.0, 1.0, 1.0]),
                 _ => assert_eq!(s, &[1.0, 4.0, 100.0]),
             }
             drop(Box::from_raw(mapped));
@@ -495,5 +497,173 @@ fn repr_c_layout_offsets_match_raw_memory_and_trap_helpers() {
     sci_release(v as *mut u8);
     sci_release(m as *mut u8);
     sci_release(t as *mut u8);
+    assert_eq!(sci_live_objects(), 0);
+}
+
+
+#[test]
+fn growable_vec_and_obj_vec_operations_zero_leaks() {
+    reset_live_objects();
+
+    // Numeric SciVec: push, pop (Some/None), extend (incl. self-extend), insert, remove, reverse, clear, concat
+    let v = SciVec::from_vec(vec![10.0, 20.0]);
+    sci_vec_push(v, 30.0);
+    sci_vec_insert(v, 0, 5.0);
+    sci_vec_insert(v, -1, 25.0);
+    unsafe {
+        assert_eq!((*v).as_slice(), &[5.0, 10.0, 20.0, 25.0, 30.0]);
+    }
+    let rem = sci_vec_remove(v, -2);
+    assert_eq!(rem, 25.0);
+    sci_vec_reverse(v);
+    unsafe {
+        assert_eq!((*v).as_slice(), &[30.0, 20.0, 10.0, 5.0]);
+    }
+    let p1 = sci_vec_pop(v, 0);
+    assert_eq!(sci_tuple_get_i64(p1, 0), 1);
+    assert_eq!(sci_tuple_get_f64(p1, 1), 5.0);
+    sci_release(p1 as *mut u8);
+
+    // Self-extend must not alias UB
+    sci_vec_extend(v, v);
+    unsafe {
+        assert_eq!((*v).as_slice(), &[30.0, 20.0, 10.0, 30.0, 20.0, 10.0]);
+    }
+    sci_vec_clear(v);
+    assert_eq!(sci_vec_len(v), 0);
+    let p_none = sci_vec_pop(v, 0);
+    assert_eq!(sci_tuple_get_i64(p_none, 0), 0);
+    sci_release(p_none as *mut u8);
+    sci_release(v as *mut u8);
+
+    // SciObjVec (RC strings): push, pop, insert, remove, extend (incl. self-extend), reverse, clear, concat
+    let ov = sci_obj_vec_new(0, 1);
+    let s_a = sci_str_new(b"a".as_ptr(), 1);
+    let s_b = sci_str_new(b"b".as_ptr(), 1);
+    let s_c = sci_str_new(b"c".as_ptr(), 1);
+    sci_obj_vec_push(ov, s_a as *mut u8);
+    sci_obj_vec_push(ov, s_c as *mut u8);
+    sci_obj_vec_insert(ov, 1, s_b as *mut u8);
+    assert_eq!(sci_obj_vec_len(ov), 3);
+    sci_obj_vec_reverse(ov);
+    let popped = sci_obj_vec_pop(ov);
+    assert_eq!(sci_tuple_get_i64(popped, 0), 1);
+    let got_a = sci_tuple_get_ptr(popped, 1) as *mut SciStr;
+    assert_eq!(sci_str_eq(got_a, s_a), 1);
+    sci_release(got_a as *mut u8);
+    sci_release(popped as *mut u8);
+
+    sci_obj_vec_extend(ov, ov);
+    assert_eq!(sci_obj_vec_len(ov), 4);
+    let removed = sci_obj_vec_remove(ov, 0);
+    assert_eq!(sci_str_eq(removed as *mut SciStr, s_c), 1);
+    sci_release(removed);
+
+    let outer_list = sci_obj_vec_new(2, 1);
+    sci_obj_vec_set(outer_list, 0, ov as *mut u8);
+    sci_obj_vec_set(outer_list, 1, ov as *mut u8);
+    let joined = sci_obj_vec_concat(outer_list, 1);
+    assert_eq!(sci_obj_vec_len(joined), 6);
+
+    sci_obj_vec_clear(ov);
+    let empty_pop = sci_obj_vec_pop(ov);
+    assert_eq!(sci_tuple_get_i64(empty_pop, 0), 0);
+    sci_release(empty_pop as *mut u8);
+
+    for p in [
+        s_a as *mut u8,
+        s_b as *mut u8,
+        s_c as *mut u8,
+        ov as *mut u8,
+        outer_list as *mut u8,
+        joined as *mut u8,
+    ] {
+        sci_release(p);
+    }
+    assert_eq!(sci_live_objects(), 0);
+}
+
+#[test]
+fn slicing_gather_scatter_mask_and_aliasing_zero_leaks() {
+    reset_live_objects();
+
+    // Overlapping slice assignment (aliasing safety)
+    let v = SciVec::from_vec(vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+    let sub = sci_vec_slice(v, 0, 1, 3, 1, 0);
+    sci_vec_slice_set(v, 2, 1, 5, 1, 0, sub, 0);
+    unsafe {
+        assert_eq!((*v).as_slice(), &[1.0, 2.0, 1.0, 2.0, 3.0]);
+    }
+    // Duplicate index scatter with += (op=1) accumulates sequentially
+    let idxs = SciVec::from_vec(vec![0.0, 0.0, -1.0]);
+    let vals = SciVec::from_vec(vec![10.0, 5.0, 7.0]);
+    sci_vec_scatter(v, idxs, vals, 1);
+    unsafe {
+        assert_eq!((*v).as_slice(), &[16.0, 2.0, 1.0, 2.0, 10.0]);
+    }
+    // Mask get and scalar mask assign
+    let mask = sci_vec_cmp_scalar(v, 5.0, 4); // > 5.0
+    let big = sci_vec_mask_get(v, mask);
+    unsafe {
+        assert_eq!((*big).as_slice(), &[16.0, 10.0]);
+    }
+    sci_vec_mask_set_scalar(v, mask, 2.0, 3); // *= 2.0
+    unsafe {
+        assert_eq!((*v).as_slice(), &[32.0, 2.0, 1.0, 2.0, 20.0]);
+    }
+
+    // Matrix builders: eye, outer, diag, block_diag, vstack, hstack
+    let id3 = sci_mat_eye(3);
+    let dv = sci_mat_diag_to_vec(id3);
+    unsafe {
+        assert_eq!((*dv).as_slice(), &[1.0, 1.0, 1.0]);
+    }
+    let dm = sci_mat_diag_from_vec(vals);
+    assert_eq!(sci_mat_get(dm, 0, 0), 10.0);
+    assert_eq!(sci_mat_get(dm, 2, 2), 7.0);
+    assert_eq!(sci_mat_get(dm, 0, 2), 0.0);
+
+    let a = SciVec::from_vec(vec![1.0, 2.0]);
+    let b = SciVec::from_vec(vec![3.0, 4.0, 5.0]);
+    let op = sci_vec_outer(a, b);
+    assert_eq!(sci_mat_get(op, 1, 2), 10.0);
+
+    // Matrix subrange slice & scatter with aliasing
+    let m = sci_mat_new(3, 3);
+    sci_mat_submat_range_set_scalar(m, 0, 1, 2, 1, 0, 0, 1, 2, 1, 0, 4.0, 0);
+    let rows = SciVec::from_vec(vec![0.0, 2.0]);
+    let cols = SciVec::from_vec(vec![0.0, 2.0]);
+    sci_mat_scatter_scalar(m, rows, cols, 1.0, 1); // += 1.0
+    assert_eq!(sci_mat_get(m, 0, 0), 5.0);
+    assert_eq!(sci_mat_get(m, 2, 2), 1.0);
+
+    // Error capture edge cases
+    begin_runtime_capture();
+    let _ = sci_clamp_f64(1.0, 5.0, 2.0);
+    assert!(end_runtime_capture().unwrap().contains("clamp bounds"));
+
+    begin_runtime_capture();
+    sci_vec_mask_set_scalar(v, a, 1.0, 0);
+    assert!(end_runtime_capture().unwrap().contains("boolean mask length"));
+
+    for p in [
+        v as *mut u8,
+        sub as *mut u8,
+        idxs as *mut u8,
+        vals as *mut u8,
+        mask as *mut u8,
+        big as *mut u8,
+        id3 as *mut u8,
+        dv as *mut u8,
+        dm as *mut u8,
+        a as *mut u8,
+        b as *mut u8,
+        op as *mut u8,
+        m as *mut u8,
+        rows as *mut u8,
+        cols as *mut u8,
+    ] {
+        sci_release(p);
+    }
     assert_eq!(sci_live_objects(), 0);
 }

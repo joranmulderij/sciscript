@@ -302,19 +302,94 @@ pub enum StmtKind {
 }
 
 #[derive(Clone, Debug)]
+pub enum PatternBound {
+    Int(i64, Span),
+    Float(f64, Span),
+}
+
+impl PatternBound {
+    pub fn span(&self) -> Span {
+        match self {
+            PatternBound::Int(_, s) | PatternBound::Float(_, s) => *s,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StructFieldPat {
+    pub name: String,
+    pub name_span: Span,
+    pub pat: Pattern,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
 pub enum Pattern {
     Ident(String, Span),
     Wildcard(Span),
-    Tuple(Vec<Pattern>, Span),
+    Tuple {
+        elems: Vec<Pattern>,
+        rest_pos: Option<usize>,
+        span: Span,
+    },
     Variant {
         name: String,
         name_span: Span,
         args: Vec<Pattern>,
+        named_args: Vec<StructFieldPat>,
+        has_rest: bool,
+        span: Span,
+    },
+    Struct {
+        path: Vec<String>,
+        path_spans: Vec<Span>,
+        fields: Vec<StructFieldPat>,
+        has_rest: bool,
+        span: Span,
+    },
+    Slice {
+        elems: Vec<Pattern>,
+        rest_pos: Option<usize>,
+        rest_binding: Option<(String, Span)>,
+        span: Span,
+    },
+    Or(Vec<Pattern>, Span),
+    Binding {
+        name: String,
+        name_span: Span,
+        subpat: Box<Pattern>,
+        span: Span,
+    },
+    Range {
+        start: Option<PatternBound>,
+        end: Option<PatternBound>,
+        inclusive: bool,
         span: Span,
     },
     IntLit(i64, Span),
+    FloatLit(f64, Span),
     BoolLit(bool, Span),
     StrLit(String, Span),
+}
+
+impl Pattern {
+    pub fn span(&self) -> Span {
+        match self {
+            Pattern::Ident(_, s)
+            | Pattern::Wildcard(s)
+            | Pattern::Tuple { span: s, .. }
+            | Pattern::Variant { span: s, .. }
+            | Pattern::Struct { span: s, .. }
+            | Pattern::Slice { span: s, .. }
+            | Pattern::Or(_, s)
+            | Pattern::Binding { span: s, .. }
+            | Pattern::Range { span: s, .. }
+            | Pattern::IntLit(_, s)
+            | Pattern::FloatLit(_, s)
+            | Pattern::BoolLit(_, s)
+            | Pattern::StrLit(_, s) => *s,
+        }
+    }
 }
 
 // ---------- Expressions ----------

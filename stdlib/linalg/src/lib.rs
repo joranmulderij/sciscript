@@ -113,6 +113,126 @@ pub fn solve_lu(n: usize, a_col_major: &[f64], b: &[f64]) -> Result<Vec<f64>, St
     Ok(x)
 }
 
+/// Trace (sum of main diagonal entries) of a square matrix.
+pub fn trace(rows: usize, cols: usize, col_major: &[f64]) -> Result<f64, String> {
+    if rows != cols {
+        return Err(format!("trace requires a square matrix, found ({rows}, {cols})"));
+    }
+    let mut sum = 0.0;
+    for i in 0..rows {
+        sum += col_major[i * rows + i];
+    }
+    Ok(sum)
+}
+
+/// Determinant via LU decomposition with partial pivoting.
+pub fn det(n: usize, col_major: &[f64]) -> Result<f64, String> {
+    if col_major.len() != n * n {
+        return Err("determinant requires a square matrix".into());
+    }
+    if n == 0 {
+        return Ok(1.0);
+    }
+    let mut a = vec![0.0; n * n];
+    for r in 0..n {
+        for c in 0..n {
+            a[r * n + c] = col_major[c * n + r];
+        }
+    }
+    let mut sign = 1.0;
+    for k in 0..n {
+        let mut pivot_row = k;
+        let mut max_val = a[k * n + k].abs();
+        for r in (k + 1)..n {
+            let v = a[r * n + k].abs();
+            if v > max_val {
+                max_val = v;
+                pivot_row = r;
+            }
+        }
+        if max_val <= 1e-15 {
+            return Ok(0.0);
+        }
+        if pivot_row != k {
+            sign = -sign;
+            for c in k..n {
+                a.swap(k * n + c, pivot_row * n + c);
+            }
+        }
+        let diag = a[k * n + k];
+        for r in (k + 1)..n {
+            let factor = a[r * n + k] / diag;
+            for c in (k + 1)..n {
+                a[r * n + c] -= factor * a[k * n + c];
+            }
+        }
+    }
+    let mut prod = sign;
+    for i in 0..n {
+        prod *= a[i * n + i];
+    }
+    Ok(prod)
+}
+
+/// Matrix inverse via Gauss-Jordan elimination with partial pivoting.
+pub fn inv(n: usize, col_major: &[f64]) -> Result<Vec<f64>, String> {
+    if col_major.len() != n * n {
+        return Err("matrix inverse requires a square matrix".into());
+    }
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let stride = 2 * n;
+    let mut aug = vec![0.0; n * stride];
+    for r in 0..n {
+        for c in 0..n {
+            aug[r * stride + c] = col_major[c * n + r];
+        }
+        aug[r * stride + n + r] = 1.0;
+    }
+    for k in 0..n {
+        let mut pivot_row = k;
+        let mut max_val = aug[k * stride + k].abs();
+        for r in (k + 1)..n {
+            let v = aug[r * stride + k].abs();
+            if v > max_val {
+                max_val = v;
+                pivot_row = r;
+            }
+        }
+        if max_val <= 1e-15 {
+            return Err("matrix is singular in inverse".into());
+        }
+        if pivot_row != k {
+            for c in 0..stride {
+                aug.swap(k * stride + c, pivot_row * stride + c);
+            }
+        }
+        let diag = aug[k * stride + k];
+        for c in 0..stride {
+            aug[k * stride + c] /= diag;
+        }
+        for r in 0..n {
+            if r == k {
+                continue;
+            }
+            let factor = aug[r * stride + k];
+            if factor != 0.0 {
+                for c in 0..stride {
+                    aug[r * stride + c] -= factor * aug[k * stride + c];
+                }
+            }
+        }
+    }
+    let mut out = vec![0.0; n * n];
+    for r in 0..n {
+        for c in 0..n {
+            out[c * n + r] = aug[r * stride + n + c];
+        }
+    }
+    Ok(out)
+}
+
 // ============================================================================
 // C ABI Exports & JIT Symbol Table (`stdlib/linalg/linalg.sci`)
 // ============================================================================
@@ -234,6 +354,68 @@ pub extern "C-unwind" fn sci_mat_solve(a: *mut SciMat, b: *mut SciVec) -> *mut S
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_trace(a: *mut SciMat) -> f64 {
+    if a.is_null() {
+        sci_runtime_error("null matrix pointer in `trace`");
+        return 0.0;
+    }
+    let ma = unsafe { &*a };
+    match trace(ma.rows, ma.cols, ma.as_slice()) {
+        Ok(v) => v,
+        Err(msg) => {
+            sci_runtime_error(&msg);
+            0.0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_det(a: *mut SciMat) -> f64 {
+    if a.is_null() {
+        sci_runtime_error("null matrix pointer in `det`");
+        return 0.0;
+    }
+    let ma = unsafe { &*a };
+    if ma.rows != ma.cols {
+        sci_runtime_error(&format!(
+            "det requires a square matrix, found ({}, {})",
+            ma.rows, ma.cols
+        ));
+        return 0.0;
+    }
+    match det(ma.rows, ma.as_slice()) {
+        Ok(v) => v,
+        Err(msg) => {
+            sci_runtime_error(&msg);
+            0.0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_mat_inv(a: *mut SciMat) -> *mut SciMat {
+    if a.is_null() {
+        sci_runtime_error("null matrix pointer in `inv`");
+        return SciMat::from_col_major(0, 0, Vec::new());
+    }
+    let ma = unsafe { &*a };
+    if ma.rows != ma.cols {
+        sci_runtime_error(&format!(
+            "inv requires a square matrix, found ({}, {})",
+            ma.rows, ma.cols
+        ));
+        return SciMat::from_col_major(0, 0, Vec::new());
+    }
+    match inv(ma.rows, ma.as_slice()) {
+        Ok(data) => SciMat::from_col_major(ma.rows, ma.cols, data),
+        Err(msg) => {
+            sci_runtime_error(&format!("matrix inverse failed: {msg}"));
+            SciMat::from_col_major(0, 0, Vec::new())
+        }
+    }
+}
+
 pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
     vec![
         ("sci_vec_dot", sci_vec_dot as *const u8),
@@ -242,5 +424,8 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_mat_mul_vec", sci_mat_mul_vec as *const u8),
         ("sci_mat_mul_mat", sci_mat_mul_mat as *const u8),
         ("sci_mat_solve", sci_mat_solve as *const u8),
+        ("sci_mat_trace", sci_mat_trace as *const u8),
+        ("sci_mat_det", sci_mat_det as *const u8),
+        ("sci_mat_inv", sci_mat_inv as *const u8),
     ]
 }

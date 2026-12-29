@@ -277,7 +277,7 @@ fn nonlinear_fem_internal_files_same_file_and_cross_file_navigation() {
     assert_def(&srv, &model_uri, &model_src, "Node {", "Node", "model.sci", &model_src, "pub struct Node", "Node");
     assert_def(&srv, &model_uri, &model_src, "fix_x: fix_pos || fix_x", "fix_x", "model.sci", &model_src, "pub fix_x: bool", "fix_x");
     // Same-file method call `self.resolve_node_index(...)`
-    assert_def(&srv, &model_uri, &model_src, "self.resolve_node_index(-1, label)", "resolve_node_index", "model.sci", &model_src, "pub fn resolve_node_index(self", "resolve_node_index");
+    assert_def(&srv, &model_uri, &model_src, "self.resolve_node_index(NodeRef.Label(label))", "resolve_node_index", "model.sci", &model_src, "pub fn resolve_node_index(self", "resolve_node_index");
     // Document symbols of model.sci include structs AND their fields + impl methods as children!
     let m_syms = srv.document_symbols(&model_uri);
     check_doc_symbols_valid(&m_syms, "model.sci");
@@ -301,20 +301,21 @@ fn nonlinear_fem_internal_files_same_file_and_cross_file_navigation() {
     assert_def(&srv, &solver_uri, &solver_src, "self.solve_step(p, mu, options)", "solve_step", "solver.sci", &solver_src, "fn solve_step(", "solve_step");
     // Static method inside default parameter value!
     assert_def(&srv, &solver_uri, &solver_src, "options: SolverOptions = SolverOptions.default()", "default", "solver.sci", &solver_src, "pub fn default() -> Self", "default");
-    // Unit enum variant across files
-    assert_def(&srv, &solver_uri, &solver_src, "ElementBehavior.RigidTruss", "RigidTruss", "elements/elements.sci", &elements_src, "    RigidTruss", "RigidTruss");
-    // Module function calls in nested `elements.util`
-    assert_def(&srv, &solver_uri, &solver_src, "util.hypot(dx0, dy0)", "hypot", "elements/util.sci", &util_src, "pub fn hypot(", "hypot");
-    assert_def(&srv, &solver_uri, &solver_src, "util.block_diag(Se_list)", "block_diag", "elements/util.sci", &util_src, "pub fn block_diag(", "block_diag");
     // Enum method call on indexed Vec element `self.element_behaviors[e].element_D_matrices`
     assert_def(&srv, &solver_uri, &solver_src, "self.element_behaviors[e].element_D_matrices(", "element_D_matrices", "elements/elements.sci", &elements_src, "pub fn element_D_matrices(", "element_D_matrices");
+
+    // --- elements/beam_elements.sci -> elements/util.sci ---
+    let beam_uri = path_to_uri(&beam_path);
+    srv.update_doc(beam_uri.clone(), beam_src.clone());
+    assert_def(&srv, &beam_uri, &beam_src, "util.wrap_angle(phi_q - phi_p)", "wrap_angle", "elements/util.sci", &util_src, "pub fn wrap_angle(", "wrap_angle");
+    assert_def(&srv, &beam_uri, &beam_src, "util.solve_cubic_real_roots(c3, 0.0, c1, c0)", "solve_cubic_real_roots", "elements/util.sci", &util_src, "pub fn solve_cubic_real_roots(", "solve_cubic_real_roots");
 
     // --- elements/elements.sci ---
     let elements_uri = path_to_uri(&elements_path);
     srv.update_doc(elements_uri.clone(), elements_src.clone());
-    // Unqualified match arm patterns -> enum variants
-    assert_def(&srv, &elements_uri, &elements_src, "RigidBeam => true", "RigidBeam", "elements/elements.sci", &elements_src, "    RigidBeam", "RigidBeam");
-    assert_def(&srv, &elements_uri, &elements_src, "RectFlexBeam(_, _, _, _, _) => true", "RectFlexBeam", "elements/elements.sci", &elements_src, "RectFlexBeam(E: float", "RectFlexBeam");
+    // Unqualified match arm or-patterns -> enum variants
+    assert_def(&srv, &elements_uri, &elements_src, "RigidBeam | RectRigidBeam(..) | RectFlexBeam(..) => true", "RigidBeam", "elements/elements.sci", &elements_src, "    RigidBeam", "RigidBeam");
+    assert_def(&srv, &elements_uri, &elements_src, "RigidBeam | RectRigidBeam(..) | RectFlexBeam(..) => true", "RectFlexBeam", "elements/elements.sci", &elements_src, "RectFlexBeam(E: float", "RectFlexBeam");
     // Same-file enum method `self.is_beam()`
     assert_def(&srv, &elements_uri, &elements_src, "!self.is_beam()", "is_beam", "elements/elements.sci", &elements_src, "pub fn is_beam(self)", "is_beam");
     // Sibling module calls (`beam_elements`, `truss_elements`)
@@ -339,7 +340,7 @@ fn nonlinear_fem_internal_files_same_file_and_cross_file_navigation() {
     // Qualified match arm patterns `ElementSection.RectBeam(width, height)` & `ElementSection.NoSection`
     assert_def(&srv, &output_uri, &output_src, "ElementSection.RectBeam(width, height) => beam_elements.rect_beam_stress_at", "ElementSection", "elements/elements.sci", &elements_src, "pub enum ElementSection", "ElementSection");
     assert_def(&srv, &output_uri, &output_src, "ElementSection.RectBeam(width, height) => beam_elements.rect_beam_stress_at", "RectBeam", "elements/elements.sci", &elements_src, "RectBeam(width: float", "RectBeam");
-    assert_def(&srv, &output_uri, &output_src, "ElementSection.NoSection => {", "NoSection", "elements/elements.sci", &elements_src, "    NoSection", "NoSection");
+    assert_def(&srv, &output_uri, &output_src, "ElementSection.NoSection => panic(", "NoSection", "elements/elements.sci", &elements_src, "    NoSection", "NoSection");
     assert_def(&srv, &output_uri, &output_src, "beam_elements.rect_beam_stress_at(", "rect_beam_stress_at", "elements/beam_elements.sci", &beam_src, "pub fn rect_beam_stress_at(", "rect_beam_stress_at");
 }
 

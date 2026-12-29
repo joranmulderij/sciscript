@@ -110,7 +110,7 @@ fn osc_rhs(t: float[s], y: Vec<float, 2>) -> Vec<float, 2> {{
 
 fn run_osc() -> float {{
     let y0 = [0.25, 0.0]
-    let sol: ode.OdeSolution = ode.solve(osc_rhs, y0: y0, t_span: (0.0 [s], 4.0 [s]))?
+    let sol: ode.OdeSolution = ode.solve(osc_rhs, y0: y0, t_span: (0.0 [s], 4.0 [s]))
 
     let xs = sol.y[0]
     let fig = plot.figure(title: "Damped Harmonic Oscillator")
@@ -2954,4 +2954,479 @@ fn main() {
             "runtime error path must not leak RC objects for `{case_src}`"
         );
     }
+}
+
+
+#[test]
+fn jit_and_aot_rich_slicing_gather_scatter_masks_and_zero_leaks() {
+    let src = r#"
+fn test_all() -> float {
+    // 1. Vec gather, scatter, slice assignment, compound broadcast, overlapping copy
+    var v: Vec<float, ?> = [10.0, 20.0, 30.0, 40.0, 50.0]
+    let gathered = v[[4, 0, -2]]
+    assert gathered == [50.0, 10.0, 40.0]
+
+    v[1..4] = [2.0, 3.0, 4.0]
+    assert v == [10.0, 2.0, 3.0, 4.0, 50.0]
+
+    v[1..=3] += 10.0
+    assert v == [10.0, 12.0, 13.0, 14.0, 50.0]
+
+    // Duplicate index scatter accumulates sequentially
+    v[[0, 0, -1]] += [1.0, 2.0, -5.0]
+    assert v[0] == 13.0 && v[-1] == 45.0
+
+    // Overlapping slice assignment
+    v[2..5] = v[0..3]
+    assert v == [13.0, 12.0, 13.0, 12.0, 13.0]
+
+    // 2. Elementwise comparisons, !mask, boolean mask indexing & assignment
+    var w = [1.0, -2.0, 3.0, -4.0, 5.0]
+    let pos = w .> 0.0
+    let neg = !pos
+    assert w[pos] == [1.0, 3.0, 5.0]
+    assert w[neg] == [-2.0, -4.0]
+    w[neg] = 0.0
+    assert w == [1.0, 0.0, 3.0, 0.0, 5.0]
+    w[pos] *= 2.0
+    assert w == [2.0, 0.0, 6.0, 0.0, 10.0]
+
+    // 3. Object Vec (Vec<str>) gather, mask, slice set, scatter
+    var names: Vec<str, ?> = ["a", "b", "c", "d"]
+    assert names[[3, 1]] == ["d", "b"]
+    let m_str = [true, false, true, false]
+    assert names[m_str] == ["a", "c"]
+    names[1..3] = ["B", "C"]
+    names[[0, -1]] = ["A", "D"]
+    assert names == ["A", "B", "C", "D"]
+
+    // 4. 2D Matrix subrange slicing, row/col subranges, gather/scatter, mask axes
+    var M = zeros(4, 4)
+    M[0..2, 0..2] = [1.0, 2.0; 3.0, 4.0]
+    M[2..4, 2..4] = 5.0 * eye(2)
+    M[0, 2..4] = [7.0, 8.0]
+    M[2..4, 0] = [9.0, 10.0]
+    assert M[0, 2..4] == [7.0, 8.0]
+    assert M[2..4, 0] == [9.0, 10.0]
+    assert M[0..2, 0..2] == [1.0, 2.0; 3.0, 4.0]
+
+    // Index-list gather & scatter with +=
+    let rows = [0, 3]
+    let cols = [1, 2]
+    let sub = M[rows, cols]
+    assert sub == [2.0, 7.0; 0.0, 0.0]
+    M[rows, cols] += [10.0, 20.0; 30.0, 40.0]
+    assert M[0, 1] == 12.0 && M[0, 2] == 27.0 && M[3, 1] == 30.0 && M[3, 2] == 40.0
+
+    // Mixed axis: range x index-list, mask x fullrange, scalar x mask
+    let row_mask = [true, false, false, true]
+    let r_sel = M[row_mask, ..]
+    let (rr, rc) = r_sel.shape()
+    assert rr == 2 && rc == 4
+    let col_slice = M[.., [0, 3]]
+    let (cr, cc) = col_slice.shape()
+    assert cr == 4 && cc == 2
+    M[1, [0, 3]] = [100.0, 200.0]
+    assert M[1, 0] == 100.0 && M[1, 3] == 200.0
+
+    // Matrix elementwise comparisons
+    let gt = M .>= 100.0
+    assert gt[1, 0] && gt[1, 3] && !gt[0, 0]
+
+    sum(M) + sum(w)
+}
+
+fn main() {
+    print("${test_all():.1f}")
+}
+"#;
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    let jit = compile_to_jit("rich_slicing.sci", src).expect("should compile");
+    let got = jit.call_f64("test_all").unwrap();
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "expected zero RC leaks"
+    );
+    let out = compile_and_run_aot("rich_slicing_aot", src, None, &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("{got:.1}")
+    );
+}
+
+#[test]
+fn jit_and_aot_growable_vec_option_result_panic_and_zero_leaks() {
+    let src = r#"
+struct Item { id: int, name: str }
+
+fn find_even(xs: Vec<int, ?>) -> Option<int> {
+    for x in xs {
+        if x % 2 == 0 {
+            return Some(x)
+        }
+    }
+    None
+}
+
+fn add_first_evens(a: Vec<int, ?>, b: Vec<int, ?>) -> Option<int> {
+    let x = find_even(a)?
+    let y = find_even(b)?
+    Some(x + y)
+}
+
+fn safe_div(a: float, b: float) -> Result<float, str> {
+    if b == 0.0 {
+        return Err("divide by zero")
+    }
+    Ok(a / b)
+}
+
+fn chain_div(a: float, b: float, c: float) -> Result<float, str> {
+    let q1 = safe_div(a, b)?
+    let q2 = safe_div(q1, c)?
+    Ok(q2)
+}
+
+fn run_test() -> int {
+    // 1. Growable numeric & object Vecs
+    var nums: Vec<int, ?> = []
+    assert nums.is_empty()
+    nums.push(10)
+    nums.push(30)
+    nums.insert(1, 20)
+    nums.extend([40, 50])
+    assert !nums.is_empty() && nums.len() == 5
+    assert nums.remove(0) == 10
+    nums.reverse()
+    assert nums == [50, 40, 30, 20]
+    assert nums.pop() == Some(20)
+    nums.clear()
+    assert nums.is_empty() && nums.pop() == None
+
+    // concat on numeric & object vecs
+    let c1 = concat([[1, 2], [], [3, 4, 5]])
+    assert c1 == [1, 2, 3, 4, 5]
+    let c2 = concat([["a", "b"], ["c"]])
+    assert c2 == ["a", "b", "c"]
+
+    var items: Vec<Item, ?> = []
+    items.push(Item { id: 1, name: "one" })
+    items.push(Item { id: 2, name: "two" })
+    let popped_item = items.pop().unwrap()
+    assert popped_item.id == 2 && popped_item.name == "two"
+
+    // 2. Option<T>: Some/None, ?, ==, unwrap_or, expect, Option.Some / Option.None
+    let o1: Option<int> = Option.Some(7)
+    let o2: Option<int> = Option.None
+    assert o1.is_some() && !o1.is_none()
+    assert o2.is_none() && !o2.is_some()
+    assert o1 == Some(7) && o1 != Some(8) && o1 != None && o2 == None
+    assert o1.unwrap() == 7
+    assert o1.expect("should exist") == 7
+    assert o2.unwrap_or(99) == 99
+    assert add_first_evens([1, 4, 5], [3, 6]) == Some(10)
+    assert add_first_evens([1, 3], [2, 4]) == None
+    assert "${o1}" == "Some(7)" && "${o2}" == "None"
+
+    // 3. Result<T, E>: Ok/Err, ?, ==, unwrap, unwrap_or, unwrap_err, formatting
+    let r1 = chain_div(100.0, 2.0, 5.0)
+    let r2 = chain_div(100.0, 0.0, 5.0)
+    assert r1.is_ok() && !r1.is_err()
+    assert r2.is_err() && !r2.is_ok()
+    assert r1.unwrap() == 10.0
+    assert r2.unwrap_or(-1.0) == -1.0
+    assert r2.unwrap_err() == "divide by zero"
+    assert r1 == Ok(10.0) && r2 == Err("divide by zero") && r1 != r2
+    assert "${r2}" == "Err(\"divide by zero\")"
+
+    // 4. Non-returning panic in unreachable branch
+    let checked = if o1.is_some() { o1.unwrap() } else { panic("unreachable") }
+    checked + c1.len() + c2.len()
+}
+
+fn main() {
+    print("${run_test()}")
+}
+"#;
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    let jit = compile_to_jit("growable_opt_res.sci", src).expect("should compile");
+    let val = jit.call_i64("run_test").unwrap();
+    assert_eq!(val, 7 + 5 + 3);
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "expected zero RC leaks"
+    );
+    let out = compile_and_run_aot("growable_opt_res_aot", src, None, &[]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "15");
+
+    // Verify runtime panic / unwrap / expect / slice-mismatch errors capture cleanly with 0 leaks
+    let err_cases = [
+        ("fn main() { panic(\"boom!\") }", "boom!"),
+        ("fn main() { let o: Option<int> = None\n let _ = o.unwrap() }", "None"),
+        ("fn main() { let o: Option<int> = None\n let _ = o.expect(\"missing key\") }", "missing key"),
+        ("fn main() { let r: Result<int, str> = Err(\"bad\")\n let _ = r.unwrap() }", "Err"),
+        ("fn main() { let r: Result<int, str> = Ok(1)\n let _ = r.unwrap_err() }", "Ok"),
+        ("fn main() { var v = [1.0, 2.0, 3.0]\n v[0..2] = [1.0, 2.0, 3.0] }", "length mismatch"),
+        ("fn main() { var v = [1.0, 2.0]\n let _ = v[[true]] }", "boolean mask length"),
+    ];
+    for (esrc, needle) in err_cases {
+        sciscript_stdlib::sciscript_rt::reset_live_objects();
+        let err = run_source("opt_panic_err.sci", esrc)
+            .expect_err(&format!("expected runtime error for `{esrc}`"));
+        assert!(err.contains(needle), "expected `{needle}` in `{err}`");
+        assert_eq!(
+            sciscript_stdlib::sciscript_rt::sci_live_objects(),
+            0,
+            "error path must not leak RC objects for `{esrc}`"
+        );
+    }
+}
+
+#[test]
+fn jit_and_aot_direct_for_loops_and_all_match_patterns_zero_leaks() {
+    let src = r#"
+struct Pt { x: int, y: int, label: str }
+
+enum Shape {
+    Point
+    Circle(r: float)
+    Rect(width: float, height: float)
+    Box3(width: float, height: float, depth: float)
+}
+
+fn classify_int(n: int) -> str {
+    match n {
+        | ..-10 => "very_neg"
+        -10..=-1 => "neg"
+        0 => "zero"
+        1 | 2 | 3 => "small"
+        x @ 4..10 if x % 2 == 0 => "even_mid"
+        4..10 => "odd_mid"
+        10..=20 => "teens"
+        21.. => "big"
+    }
+}
+
+fn classify_float(x: float) -> int {
+    match x {
+        -1.5 => 1
+        0.0..1.0 => 2
+        1.0..=2.0 => 3
+        _ => 4
+    }
+}
+
+fn shape_area_or_perim(s: Shape) -> float {
+    match s {
+        Shape.Rect(w, h) | Shape.Box3(w, h, _) => w * h
+        Shape.Circle(r: rad) => rad * rad
+        Shape.Point => 0.0
+    }
+}
+
+fn slice_score(xs: Vec<int, ?>) -> int {
+    match xs {
+        [] => 0
+        [only] => only * 10
+        [a, b] => a + b
+        [first, ..mid, last] => first * 100 + mid.len() * 10 + last
+    }
+}
+
+fn str_slice_score(xs: Vec<str, ?>) -> str {
+    match xs {
+        [] => "empty"
+        ["start", ..rest] => "start:${rest.len()}"
+        [.., "end"] => "ends"
+        _ => "other"
+    }
+}
+
+fn run_patterns() -> int {
+    // 1. Ranges, negative literals, or-patterns, @ bindings, guards
+    assert classify_int(-25) == "very_neg"
+    assert classify_int(-10) == "neg"
+    assert classify_int(-1) == "neg"
+    assert classify_int(0) == "zero"
+    assert classify_int(2) == "small"
+    assert classify_int(6) == "even_mid"
+    assert classify_int(7) == "odd_mid"
+    assert classify_int(10) == "teens"
+    assert classify_int(20) == "teens"
+    assert classify_int(21) == "big"
+
+    assert classify_float(-1.5) == 1
+    assert classify_float(0.5) == 2
+    assert classify_float(1.0) == 3
+    assert classify_float(2.0) == 3
+    assert classify_float(2.5) == 4
+
+    // 2. Or-patterns with bindings & named variant fields & rest `..`
+    assert shape_area_or_perim(Shape.Rect(3.0, 4.0)) == 12.0
+    assert shape_area_or_perim(Shape.Box3(3.0, 5.0, 9.0)) == 15.0
+    assert shape_area_or_perim(Shape.Circle(2.0)) == 4.0
+    assert shape_area_or_perim(Shape.Point) == 0.0
+    let box_depth = match Shape.Box3(1.0, 2.0, 7.0) {
+        Shape.Box3(depth: d, ..) => d
+        _ => 0.0
+    }
+    assert box_depth == 7.0
+
+    // 3. Nested tuple patterns with `..`, literals, and or-patterns
+    let t4 = (10, 20, 30, 40)
+    let t_sum = match t4 {
+        (first, .., last) => first + last
+    }
+    assert t_sum == 50
+    let nested = match (2, "b") {
+        (1 | 2, "a" | "b") => 99
+        _ => 0
+    }
+    assert nested == 99
+
+    // 4. Struct patterns (including nested inside Option!)
+    let opt_pt = Some(Pt { x: 3, y: 4, label: "hit" })
+    let pt_val = match opt_pt {
+        Some(Pt { x: 0, .. }) => -1
+        Some(p @ Pt { x, y, label: "hit" }) => x + y + p.x
+        Some(_) | None => 0
+    }
+    assert pt_val == 10
+
+    // 5. Slice patterns on numeric and string vectors
+    assert slice_score([]) == 0
+    assert slice_score([7]) == 70
+    assert slice_score([3, 4]) == 7
+    assert slice_score([1, 8, 9, 2]) == 122
+    assert str_slice_score([]) == "empty"
+    assert str_slice_score(["start", "a", "b"]) == "start:2"
+    assert str_slice_score(["x", "end"]) == "ends"
+    assert str_slice_score(["x", "y"]) == "other"
+
+    // 6. Direct for loops over Vec (numeric, string, struct), enumerate, zip, break/continue
+    var sum_v = 0
+    for x in [1, 2, 3, 4, 5] {
+        if x == 2 { continue }
+        if x == 5 { break }
+        sum_v += x
+    }
+    assert sum_v == 1 + 3 + 4
+
+    var str_len_sum = 0
+    for (i, s) in enumerate(["hi", "sci", "script"]) {
+        str_len_sum += i + s.len()
+    }
+    assert str_len_sum == (0 + 2) + (1 + 3) + (2 + 6)
+
+    let pts = [Pt { x: 1, y: 2, label: "a" }, Pt { x: 3, y: 4, label: "b" }]
+    var pt_acc = 0
+    for Pt { x, y, .. } in pts {
+        pt_acc += x * y
+    }
+    assert pt_acc == 2 + 12
+
+    var zip_acc = 0
+    for (a, b) in zip([10, 20, 30], [1, 2]) {
+        zip_acc += a + b
+    }
+    assert zip_acc == 11 + 22
+
+    // Empty vector loop executes 0 times
+    let empty_v: Vec<int, ?> = []
+    var ran = 0
+    for _ in empty_v {
+        ran += 1
+    }
+    assert ran == 0
+
+    // Comprehensions with struct/tuple destructuring
+    let comp_xs = [for Pt { x, .. } in pts { x * 10 }]
+    assert comp_xs == [10, 30]
+
+    sum_v + str_len_sum + pt_acc + zip_acc
+}
+
+fn main() {
+    print("${run_patterns()}")
+}
+"#;
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    let jit = compile_to_jit("for_and_patterns.sci", src).expect("should compile");
+    let got = jit.call_i64("run_patterns").unwrap();
+    assert_eq!(got, 8 + 14 + 14 + 33);
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "expected zero RC leaks"
+    );
+    let out = compile_and_run_aot("for_and_patterns_aot", src, None, &[]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "69");
+}
+
+#[test]
+fn jit_and_aot_stdlib_math_and_linalg_additions_zero_leaks() {
+    let src = r#"
+use std.linalg
+
+fn run_math_linalg() -> float {
+    // Scalar math + SI units + broadcasting
+    let h: float[m] = hypot(3.0 [m], 4.0 [m])
+    assert abs((h in [m]) - 5.0) < 1e-12
+    assert abs(atan2(1.0 [m], -1.0 [m]) - 0.75 * PI) < 1e-12
+    assert abs(cbrt(-27.0) - (-3.0)) < 1e-12
+    assert sign(-4.2) == -1.0 && sign(0.0) == 0.0 && sign(9.0) == 1.0
+    assert clamp(15, 0, 10) == 10 && clamp(-3, 0, 10) == 0
+    assert abs((clamp(12.0 [m], 0.0 [m], 5.0 [m]) in [m]) - 5.0) < 1e-12
+    assert min(3, 7) == 3 && max(3, 7) == 7
+    assert abs((min(2.0 [m], 5.0 [m]) in [m]) - 2.0) < 1e-12
+    assert abs((max(2.0 [m], 5.0 [m]) in [m]) - 5.0) < 1e-12
+
+    let cb = cbrt.([-8.0, 0.0, 27.0])
+    assert abs(cb[0] + 2.0) < 1e-12 && cb[1] == 0.0 && abs(cb[2] - 3.0) < 1e-12
+    let sg = sign.([-5.0, 0.0, 3.0])
+    assert sg == [-1.0, 0.0, 1.0]
+
+    // Matrix constructors: eye, outer, diag, block_diag, vstack, hstack
+    let I3 = eye(3)
+    assert diag(I3) == [1.0, 1.0, 1.0]
+    let D = diag([2.0, 3.0])
+    assert D == [2.0, 0.0; 0.0, 3.0]
+    let O = outer([1.0, 2.0], [3.0, 4.0])
+    assert O == [3.0, 4.0; 6.0, 8.0]
+    let BD = block_diag([[1.0, 2.0; 3.0, 4.0], eye(2)])
+    let (br, bc) = BD.shape()
+    assert br == 4 && bc == 4 && BD[2, 2] == 1.0 && BD[0, 3] == 0.0
+    let VS = vstack([eye(2), 2.0 * eye(2)])
+    assert VS.shape() == (4, 2) && VS[2, 0] == 2.0
+    let HS = hstack([eye(2), 3.0 * eye(2)])
+    assert HS.shape() == (2, 4) && HS[1, 3] == 3.0
+
+    // std.linalg: trace, det, inv
+    let A = [2.0, 1.0, 1.0; 1.0, 3.0, 2.0; 1.0, 0.0, 0.0]
+    assert abs(linalg.trace(A) - 5.0) < 1e-12
+    assert abs(linalg.det(A) - (-1.0)) < 1e-12
+    let Ainv = linalg.inv(A)
+    let prod = A * Ainv
+    assert norm(prod - eye(3)) < 1e-11
+
+    linalg.trace(A) + linalg.det(A) + (h in [m])
+}
+
+fn main() {
+    print("${run_math_linalg():.2f}")
+}
+"#;
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    let jit = compile_to_jit("math_linalg.sci", src).expect("should compile");
+    let got = jit.call_f64("run_math_linalg").unwrap();
+    assert!((got - 9.0).abs() < 1e-11, "got {got}");
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "expected zero RC leaks"
+    );
+    let out = compile_and_run_aot("math_linalg_aot", src, None, &[]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "9.00");
 }

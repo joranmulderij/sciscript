@@ -90,3 +90,50 @@ fn c_abi_linalg_exports_roundtrip() {
         }
     }
 }
+
+
+#[test]
+fn trace_det_inv_accuracy_and_edge_cases() {
+    // 3x3 matrix (column-major): [[2, 1, 1], [1, 3, 2], [1, 0, 0]]
+    // det = 1*(2 - 3) = -1, trace = 2 + 3 + 0 = 5
+    let a = vec![2.0, 1.0, 1.0, 1.0, 3.0, 0.0, 1.0, 2.0, 0.0];
+    assert!((trace(3, 3, &a).unwrap() - 5.0).abs() < 1e-12);
+    assert!(trace(2, 3, &a[..6]).is_err());
+
+    let d = det(3, &a).unwrap();
+    assert!((d - (-1.0)).abs() < 1e-12, "got det = {d}");
+    assert_eq!(det(0, &[]).unwrap(), 1.0);
+    assert_eq!(det(1, &[7.5]).unwrap(), 7.5);
+
+    let inv_a = inv(3, &a).unwrap();
+    let prod = mat_mul_mat(3, 3, &a, 3, 3, &inv_a);
+    for r in 0..3 {
+        for c in 0..3 {
+            let expected = if r == c { 1.0 } else { 0.0 };
+            assert!(
+                (prod[c * 3 + r] - expected).abs() < 1e-11,
+                "A*inv(A)[{r},{c}] = {}",
+                prod[c * 3 + r]
+            );
+        }
+    }
+
+    // Singular matrix: det == 0.0, inv returns Err
+    let sing = vec![1.0, 2.0, 2.0, 4.0];
+    assert_eq!(det(2, &sing).unwrap(), 0.0);
+    assert!(inv(2, &sing).is_err());
+
+    // C ABI exports
+    let ma = SciMat::from_col_major(3, 3, a);
+    assert!((sci_mat_trace(ma) - 5.0).abs() < 1e-12);
+    assert!((sci_mat_det(ma) - (-1.0)).abs() < 1e-12);
+    let minv = sci_mat_inv(ma);
+    let mprod = sci_mat_mul_mat(ma, minv);
+    unsafe {
+        assert!(((*mprod).get(0, 0) - 1.0).abs() < 1e-11);
+        assert!(((*mprod).get(1, 2)).abs() < 1e-11);
+        for m in [ma, minv, mprod] {
+            drop(Box::from_raw(m));
+        }
+    }
+}

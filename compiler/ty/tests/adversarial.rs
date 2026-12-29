@@ -848,7 +848,7 @@ fn ode_solve_validates_rhs_y0_and_t_span() {
 use std.ode
 fn rhs(t: float[s], y: Vec<float, 2>) -> Vec<float, 2> { [y[1], -y[0]] }
 fn main() {
-    let sol = ode.solve(rhs, y0: [1.0, 0.0], t_span: (0.0 [s], 5.0 [s]))?
+    let sol = ode.solve(rhs, y0: [1.0, 0.0], t_span: (0.0 [s], 5.0 [s]))
     let ts: Vec<float[s], ?> = sol.t
     let xs: Vec<float, ?> = sol.y[0]
     print("${ts.len()} ${xs[-1]}")
@@ -1270,7 +1270,7 @@ fn main() {
 
     // Unknown field on extern type & invalid assignment target
     assert_errors(
-        "use std.ode\nfn rhs(t: float[s], y: Vec<float, 2>) -> Vec<float, 2> { y }\nfn main() { let sol = ode.solve(rhs, y0: [1.0, 0.0], t_span: (0.0 [s], 1.0 [s]))?\n let _ = sol.nope }",
+        "use std.ode\nfn rhs(t: float[s], y: Vec<float, 2>) -> Vec<float, 2> { y }\nfn main() { let sol = ode.solve(rhs, y0: [1.0, 0.0], t_span: (0.0 [s], 1.0 [s]))\n let _ = sol.nope }",
         "unknown field",
     );
     assert_errors("fn main() { (1 + 2) = 3 }", "invalid assignment");

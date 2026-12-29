@@ -3,7 +3,6 @@
 // Solves the mixed equilibrium / constitutive / compatibility system in state vector
 // `p = [x_f, epsilon_f, sigma_p, sigma_f]` over incremental load steps `mu in (0, 1]`.
 
-use elements.util
 use elements.elements.{ElementBehavior}
 use model.{Model, Node}
 use output.{SolverOutput, StepOutput, NodeOutput, ElementOutput}
@@ -18,12 +17,7 @@ pub struct SolverOptions {
 
 impl SolverOptions {
     pub fn default() -> Self {
-        SolverOptions {
-            max_iterations: 10,
-            tolerance: 5.0e-7,
-            load_steps: 10,
-            silent: false,
-        }
+        SolverOptions {}
     }
 }
 
@@ -32,13 +26,11 @@ pub struct Solver {
     pub nnodes: int
     pub ndof: int
     pub ne: int
-    pub node_labels: Vec<str, ?>
-    pub node_ids: Vec<int, ?>
-    pub model_node_to_solver_node: Vec<int, ?>
+    pub node_labels: Vec<Option<str>, ?>
+    pub node_ids: Vec<Option<int>, ?>
     pub element_behaviors: Vec<ElementBehavior, ?>
     pub x0: Vec<float, ?>
     pub forces: Vec<float, ?>
-    pub pidx: Vec<int, ?>
     pub fidx: Vec<int, ?>
     pub nf: int
     pub edofs: Vec<Vec<int, ?>, ?>
@@ -48,188 +40,139 @@ pub struct Solver {
     pub e_epsilon_len: Vec<int, ?>
     pub L0: Vec<float, ?>
     pub beta0: Vec<float, ?>
-    pub S: Mat<float, ?, ?>
     pub n_epsilon: int
-    pub n_epsilon_p: int
-    pub n_epsilon_f: int
     pub epidx: Vec<int, ?>
     pub efidx: Vec<int, ?>
     pub nep: int
     pub nef: int
     pub Sff: Mat<float, ?, ?>
-    pub Sfp: Mat<float, ?, ?>
 }
 
 impl Solver {
     /// Converts an object-oriented `Model` (expanding `nbeams` subdivisions) into the
     /// numerical arrays and stiffness matrices used by the Newton-Raphson solver.
     pub fn new(model: Model) -> Self {
-        let n_model_nodes = model.nodes.len()
-        let n_model_elems = model.elements.len()
-        assert n_model_elems > 0, "Model must contain at least one element."
+        assert !model.elements.is_empty(), "Model must contain at least one element."
 
-        // Pass 1: count solver nodes and subdivided elements
-        var seen = [for _ in 0..n_model_nodes { false }]
-        var nnodes = 0
-        var ne = 0
-        for e in 0..n_model_elems {
-            let el = model.elements[e]
-            let m1 = model.resolve_node_index(el.node1_idx, el.node1_label)
-            let m2 = model.resolve_node_index(el.node2_idx, el.node2_label)
-            if !seen[m1] {
-                seen[m1] = true
-                nnodes += 1
-            }
-            nnodes += el.nbeams - 1
-            if !seen[m2] {
-                seen[m2] = true
-                nnodes += 1
-            }
-            ne += el.nbeams
-        }
+        var new_nodes: Vec<Node, ?> = []
+        var node_labels: Vec<Option<str>, ?> = []
+        var node_ids: Vec<Option<int>, ?> = []
+        var model_node_to_solver_node: Vec<Option<int>, ?> = [for _ in 0..model.nodes.len() { None }]
+        var element_behaviors: Vec<ElementBehavior, ?> = []
+        var enodes1: Vec<int, ?> = []
+        var enodes2: Vec<int, ?> = []
 
-        // Pass 2: build subdivided node and element arrays in exact model traversal order
-        let dummy_node = Node { x: 0.0, y: 0.0 }
-        var new_nodes = [for _ in 0..nnodes { dummy_node }]
-        var node_labels = [for _ in 0..nnodes { "" }]
-        var node_ids = [for _ in 0..nnodes { -1 }]
-        var model_node_to_solver_node = [for _ in 0..n_model_nodes { -1 }]
-
-        let dummy_behavior = ElementBehavior.RigidTruss
-        var element_behaviors = [for _ in 0..ne { dummy_behavior }]
-        var enodes1 = [for _ in 0..ne { 0 }]
-        var enodes2 = [for _ in 0..ne { 0 }]
-
-        var n_cursor = 0
-        var e_cursor = 0
-        for e in 0..n_model_elems {
-            let el = model.elements[e]
-            let el_behavior = el.properties
-            let m1 = model.resolve_node_index(el.node1_idx, el.node1_label)
-            let m2 = model.resolve_node_index(el.node2_idx, el.node2_label)
+        // Single pass: expand `nbeams` subdivisions in exact model traversal order
+        for el in model.elements {
+            let m1 = model.resolve_node_index(el.node1)
+            let m2 = model.resolve_node_index(el.node2)
             let node1 = model.nodes[m1]
             let node2 = model.nodes[m2]
 
-            if model_node_to_solver_node[m1] < 0 {
-                model_node_to_solver_node[m1] = n_cursor
-                new_nodes[n_cursor] = copy(node1)
-                node_labels[n_cursor] = node1.label
-                node_ids[n_cursor] = m1
-                n_cursor += 1
+            let n1_idx = match model_node_to_solver_node[m1] {
+                Some(idx) => idx
+                None => {
+                    let idx = new_nodes.len()
+                    model_node_to_solver_node[m1] = Some(idx)
+                    new_nodes.push(copy(node1))
+                    node_labels.push(node1.label)
+                    node_ids.push(Some(m1))
+                    idx
+                }
             }
-            var last_idx = model_node_to_solver_node[m1]
+            var last_idx = n1_idx
 
-            for k in 0..(el.nbeams - 1) {
-                let frac = ((k + 1) as float) / (el.nbeams as float)
-                let mid = Node {
+            for k in 1..el.nbeams {
+                let frac = k / el.nbeams
+                let mid_idx = new_nodes.len()
+                new_nodes.push(Node {
                     x: node1.x + (node2.x - node1.x) * frac,
                     y: node1.y + (node2.y - node1.y) * frac,
-                }
-                let mid_idx = n_cursor
-                new_nodes[mid_idx] = copy(mid)
-                node_labels[mid_idx] = ""
-                node_ids[mid_idx] = -1
-                n_cursor += 1
+                })
+                node_labels.push(None)
+                node_ids.push(None)
 
-                enodes1[e_cursor] = last_idx
-                enodes2[e_cursor] = mid_idx
-                element_behaviors[e_cursor] = el_behavior
-                e_cursor += 1
+                enodes1.push(last_idx)
+                enodes2.push(mid_idx)
+                element_behaviors.push(el.properties)
                 last_idx = mid_idx
             }
 
-            if model_node_to_solver_node[m2] < 0 {
-                model_node_to_solver_node[m2] = n_cursor
-                new_nodes[n_cursor] = copy(node2)
-                node_labels[n_cursor] = node2.label
-                node_ids[n_cursor] = m2
-                n_cursor += 1
+            let n2_idx = match model_node_to_solver_node[m2] {
+                Some(idx) => idx
+                None => {
+                    let idx = new_nodes.len()
+                    model_node_to_solver_node[m2] = Some(idx)
+                    new_nodes.push(copy(node2))
+                    node_labels.push(node2.label)
+                    node_ids.push(Some(m2))
+                    idx
+                }
             }
-            let n2_idx = model_node_to_solver_node[m2]
-            enodes1[e_cursor] = last_idx
-            enodes2[e_cursor] = n2_idx
-            element_behaviors[e_cursor] = el_behavior
-            e_cursor += 1
+            enodes1.push(last_idx)
+            enodes2.push(n2_idx)
+            element_behaviors.push(el.properties)
         }
 
         // Transform nodes into DOF vectors
+        let nnodes = new_nodes.len()
         let ndof = nnodes * 3
+        let ne = element_behaviors.len()
         var x0 = zeros(ndof)
         var forces = zeros(ndof)
         var fixed = [for _ in 0..ndof { false }]
 
-        for i in 0..nnodes {
-            let nd = new_nodes[i]
-            x0[3 * i] = nd.x
-            x0[3 * i + 1] = nd.y
-            forces[3 * i] = nd.fx
-            forces[3 * i + 1] = nd.fy
-            forces[3 * i + 2] = nd.moment
-            fixed[3 * i] = nd.fix_x
-            fixed[3 * i + 1] = nd.fix_y
-            fixed[3 * i + 2] = nd.fix_rot
+        for (i, nd) in enumerate(new_nodes) {
+            let base = 3 * i
+            x0[base..(base + 2)] = [nd.x, nd.y]
+            forces[base..(base + 3)] = [nd.fx, nd.fy, nd.moment]
+            fixed[base..(base + 3)] = [nd.fix_x, nd.fix_y, nd.fix_rot]
         }
 
-        let pidx = [for i in 0..ndof if fixed[i] == true { i }]
-        let fidx = [for i in 0..ndof if fixed[i] == false { i }]
+        let fidx = [for i in 0..ndof if !fixed[i] { i }]
         let nf = fidx.len()
 
         // Transform elements into DOF maps, initial geometry, and elemental stiffness blocks
-        var edofs = [for _ in 0..ne { [0, 0, 0, 0, 0, 0] }]
-        var e_epsilon_start = [for _ in 0..ne { 0 }]
-        var e_epsilon_len = [for _ in 0..ne { 0 }]
-        var L0 = zeros(ne)
-        var beta0 = zeros(ne)
-        let dummy_mat: Mat<float, ?, ?> = zeros(1, 1)
-        var Se_list: Vec<Mat<float, ?, ?>, ?> = [for _ in 0..ne { dummy_mat }]
+        var edofs: Vec<Vec<int, ?>, ?> = []
+        var e_epsilon_start: Vec<int, ?> = []
+        var e_epsilon_len: Vec<int, ?> = []
+        var L0: Vec<float, ?> = []
+        var beta0: Vec<float, ?> = []
+        var Se_list: Vec<Mat<float, ?, ?>, ?> = []
+        var free_strains: Vec<bool, ?> = []
 
         var n_epsilon = 0
-        for i in 0..ne {
-            let el_behavior = element_behaviors[i]
+        for (i, el_behavior) in enumerate(element_behaviors) {
             let n1idx = enodes1[i]
             let n2idx = enodes2[i]
             let n1 = new_nodes[n1idx]
             let n2 = new_nodes[n2idx]
 
-            edofs[i] = [
-                3 * n1idx,
-                3 * n1idx + 1,
-                3 * n1idx + 2,
-                3 * n2idx,
-                3 * n2idx + 1,
-                3 * n2idx + 2,
-            ]
+            edofs.push([
+                3 * n1idx, 3 * n1idx + 1, 3 * n1idx + 2,
+                3 * n2idx, 3 * n2idx + 1, 3 * n2idx + 2,
+            ])
             let dx0 = n2.x - n1.x
             let dy0 = n2.y - n1.y
-            let len0 = util.hypot(dx0, dy0)
-            L0[i] = len0
-            beta0[i] = util.atan2(dy0, dx0)
+            let len0 = hypot(dx0, dy0)
+            L0.push(len0)
+            beta0.push(atan2(dy0, dx0))
 
             let elem_free = el_behavior.free_generalized_strains()
-            let n_eps_e = elem_free.len()
-            e_epsilon_start[i] = n_epsilon
-            e_epsilon_len[i] = n_eps_e
-            n_epsilon += n_eps_e
+            e_epsilon_start.push(n_epsilon)
+            e_epsilon_len.push(elem_free.len())
+            n_epsilon += elem_free.len()
+            free_strains.extend(elem_free)
 
-            Se_list[i] = el_behavior.stiffness_matrix(len0)
+            Se_list.push(el_behavior.stiffness_matrix(len0))
         }
 
-        var free_strains = [for _ in 0..n_epsilon { false }]
-        for i in 0..ne {
-            let elem_free = element_behaviors[i].free_generalized_strains()
-            let start = e_epsilon_start[i]
-            for j in 0..elem_free.len() {
-                free_strains[start + j] = elem_free[j]
-            }
-        }
-
-        let S = util.block_diag(Se_list)
-        let epidx = [for i in 0..n_epsilon if free_strains[i] == false { i }]
-        let efidx = [for i in 0..n_epsilon if free_strains[i] == true { i }]
+        let S = block_diag(Se_list)
+        let epidx = [for i in 0..n_epsilon if !free_strains[i] { i }]
+        let efidx = [for i in 0..n_epsilon if free_strains[i] { i }]
         let nep = epidx.len()
         let nef = efidx.len()
-        let Sff = util.submat(S, efidx, efidx)
-        let Sfp = util.submat(S, efidx, epidx)
+        let Sff = S[efidx, efidx]
 
         Solver {
             nnodes: nnodes,
@@ -237,11 +180,9 @@ impl Solver {
             ne: ne,
             node_labels: node_labels,
             node_ids: node_ids,
-            model_node_to_solver_node: model_node_to_solver_node,
             element_behaviors: element_behaviors,
             x0: x0,
             forces: forces,
-            pidx: pidx,
             fidx: fidx,
             nf: nf,
             edofs: edofs,
@@ -251,27 +192,18 @@ impl Solver {
             e_epsilon_len: e_epsilon_len,
             L0: L0,
             beta0: beta0,
-            S: S,
             n_epsilon: n_epsilon,
-            n_epsilon_p: nep,
-            n_epsilon_f: nef,
             epidx: epidx,
             efidx: efidx,
             nep: nep,
             nef: nef,
             Sff: Sff,
-            Sfp: Sfp,
         }
     }
 
     /// Returns the unloaded initial state vector `p = [x_f, epsilon_f, sigma_p, sigma_f]`.
     pub fn initial_p(self) -> Vec<float, ?> {
-        let total = self.nf + 2 * self.nef + self.nep
-        var p = zeros(total)
-        for i in 0..self.nf {
-            p[i] = self.x0[self.fidx[i]]
-        }
-        p
+        concat([self.x0[self.fidx], zeros(2 * self.nef + self.nep)])
     }
 
     /// Decomposes `p = [x_f, epsilon_f, sigma_p, sigma_f]`.
@@ -287,100 +219,61 @@ impl Solver {
 
     fn get_full_sigma(self, sigma_p: Vec<float, ?>, sigma_f: Vec<float, ?>) -> Vec<float, ?> {
         var sigma = zeros(self.n_epsilon)
-        for i in 0..self.nep {
-            sigma[self.epidx[i]] = sigma_p[i]
-        }
-        for i in 0..self.nef {
-            sigma[self.efidx[i]] = sigma_f[i]
-        }
+        sigma[self.epidx] = sigma_p
+        sigma[self.efidx] = sigma_f
         sigma
     }
 
     fn get_full_x(self, x_f: Vec<float, ?>) -> Vec<float, ?> {
         var x = copy(self.x0)
-        for i in 0..self.nf {
-            x[self.fidx[i]] = x_f[i]
-        }
+        x[self.fidx] = x_f
         x
     }
 
     fn assemble_step_output(
         self,
         p: Vec<float, ?>,
-        has_jacobian: bool,
-        J: Mat<float, ?, ?>,
         iterations: int,
     ) -> StepOutput {
         let (x_f, epsilon_f, sigma_p, sigma_f) = self.unpack_p(p)
         let sigma = self.get_full_sigma(sigma_p, sigma_f)
         var epsilon = zeros(self.n_epsilon)
-        for i in 0..self.nef {
-            epsilon[self.efidx[i]] = epsilon_f[i]
-        }
-
+        epsilon[self.efidx] = epsilon_f
         let x = self.get_full_x(x_f)
 
-        let dummy_el = ElementOutput {
-            node1: 0,
-            node2: 0,
-            dx: 0.0,
-            dy: 0.0,
-            phi_p: 0.0,
-            phi_q: 0.0,
-            L0: 0.0,
-            beta0: 0.0,
-            epsilon: zeros(0),
-            sigma: zeros(0),
-        }
-        var element_outputs = [for _ in 0..self.ne { dummy_el }]
-        for i in 0..self.ne {
-            let beh = self.element_behaviors[i]
+        let element_outputs = [for i in 0..self.ne {
             let s0 = self.e_epsilon_start[i]
-            let slen = self.e_epsilon_len[i]
-            let epsilon_e = epsilon[s0..(s0 + slen)]
-            let sigma_e = sigma[s0..(s0 + slen)]
+            let s1 = s0 + self.e_epsilon_len[i]
             let n1idx = self.enodes1[i]
             let n2idx = self.enodes2[i]
-            let dx = x[3 * n2idx] - x[3 * n1idx]
-            let dy = x[3 * n2idx + 1] - x[3 * n1idx + 1]
-            element_outputs[i] = ElementOutput {
+            ElementOutput {
                 node1: n1idx,
                 node2: n2idx,
-                dx: dx,
-                dy: dy,
+                dx: x[3 * n2idx] - x[3 * n1idx],
+                dy: x[3 * n2idx + 1] - x[3 * n1idx + 1],
                 phi_p: x[3 * n1idx + 2],
                 phi_q: x[3 * n2idx + 2],
                 L0: self.L0[i],
                 beta0: self.beta0[i],
-                epsilon: epsilon_e,
-                sigma: sigma_e,
-                section: beh.section(),
+                epsilon: epsilon[s0..s1],
+                sigma: sigma[s0..s1],
+                section: self.element_behaviors[i].section(),
             }
-        }
+        }]
 
-        let dummy_nd = NodeOutput {
-            x: 0.0,
-            y: 0.0,
-            rotation: 0.0,
-            label: "",
-            node_id: -1,
-        }
-        var node_outputs = [for _ in 0..self.nnodes { dummy_nd }]
-        for i in 0..self.nnodes {
-            node_outputs[i] = NodeOutput {
+        let node_outputs = [for i in 0..self.nnodes {
+            NodeOutput {
                 x: x[3 * i],
                 y: x[3 * i + 1],
                 rotation: x[3 * i + 2],
                 label: self.node_labels[i],
                 node_id: self.node_ids[i],
             }
-        }
+        }]
 
         StepOutput {
             nodes: node_outputs,
             elements: element_outputs,
-            has_jacobian: has_jacobian,
-            jacobian: J,
             iterations: iterations,
         }
     }
@@ -389,16 +282,15 @@ impl Solver {
     pub fn solve(self, options: SolverOptions = SolverOptions.default()) -> SolverOutput {
         assert options.load_steps >= 1, "load_steps must be at least 1."
         var p = self.initial_p()
-        let step0 = self.assemble_step_output(p, false, zeros(0, 0), 0)
+        var step_outputs: Vec<StepOutput, ?> = [self.assemble_step_output(p, 0)]
 
-        var step_outputs = [for _ in 0..(options.load_steps + 1) { step0 }]
-        for i in 0..options.load_steps {
-            let mu = ((i + 1) as float) / (options.load_steps as float)
-            let (p_next, J, its) = self.solve_step(p, mu, options)
+        for step in 1..=options.load_steps {
+            let mu = step / options.load_steps
+            let (p_next, its) = self.solve_step(p, mu, options)
             p = copy(p_next)
-            step_outputs[i + 1] = self.assemble_step_output(p, true, J, its)
+            step_outputs.push(self.assemble_step_output(p, its))
             if !options.silent {
-                print("Finished step ${i + 1}")
+                print("Finished step ${step}")
             }
         }
         SolverOutput { steps: step_outputs }
@@ -409,19 +301,16 @@ impl Solver {
         p_init: Vec<float, ?>,
         mu: float,
         options: SolverOptions,
-    ) -> (Vec<float, ?>, Mat<float, ?, ?>, int) {
+    ) -> (Vec<float, ?>, int) {
         var p = copy(p_init)
         for it in 1..=options.max_iterations {
             let (r, J) = self.compute_residuals(p, mu)
-            let res_norm = norm(r)
-            if res_norm < options.tolerance {
-                return (p, J, it)
+            if norm(r) < options.tolerance {
+                return (p, it)
             }
-            let dp = J \ (-r)
-            p += dp
+            p += J \ (-r)
         }
-        assert false, "Max iterations exceeded in Newton loop"
-        (p, zeros(0, 0), options.max_iterations)
+        panic("Max iterations exceeded in Newton loop")
     }
 
     /// Computes residual vector `r` and exact analytical tangent Jacobian `J`
@@ -436,78 +325,41 @@ impl Solver {
         let x = self.get_full_x(x_f)
 
         let (D, Dx) = self.assemble_D_matrices(x)
-        let Dxf = util.submat_cols(Dx, self.fidx)
-        let Dxf_f = util.submat_rows(Dxf, self.efidx)
-        let Dxf_p = util.submat_rows(Dxf, self.epidx)
-        let ff = mu * util.subvec(self.forces, self.fidx)
+        let Dxf = Dx[.., self.fidx]
+        let Dxf_f = Dxf[self.efidx, ..]
+        let Dxf_p = Dxf[self.epidx, ..]
+        let ff = mu * self.forces[self.fidx]
 
         let KG = self.assemble_geometric_stiffness_matrix(x, sigma)
-        let KGff = util.submat(KG, self.fidx, self.fidx)
+        let KGff = KG[self.fidx, self.fidx]
+
+        // Equilibrium, free-strain constitutive law, and prescribed/free compatibility
+        let r = concat([
+            Dxf.T * sigma - ff,
+            self.Sff * epsilon_f - sigma_f,
+            D[self.epidx],
+            D[self.efidx] - epsilon_f,
+        ])
 
         let nf = self.nf
         let nef = self.nef
         let nep = self.nep
         let n_total = nf + 2 * nef + nep
-
-        // Residual blocks:
-        //   [0 .. nf)                      : Dxf^T * sigma - ff        (equilibrium)
-        //   [nf .. nf+nef)                 : Sff * epsilon_f - sigma_f (constitutive)
-        //   [nf+nef .. nf+nef+nep)         : D[epidx]                  (prescribed compatibility)
-        //   [nf+nef+nep .. nf+2*nef+nep)   : D[efidx] - epsilon_f      (free compatibility)
-        var r = zeros(n_total)
-        let eq_res = Dxf.T * sigma - ff
-        for i in 0..nf {
-            r[i] = eq_res[i]
-        }
-        if nef > 0 {
-            let const_res = self.Sff * epsilon_f - sigma_f
-            for i in 0..nef {
-                r[nf + i] = const_res[i]
-            }
-        }
-        let prescribed_start = nf + nef
-        for i in 0..nep {
-            r[prescribed_start + i] = D[self.epidx[i]]
-        }
-        let free_start = prescribed_start + nep
-        for i in 0..nef {
-            r[free_start + i] = D[self.efidx[i]] - epsilon_f[i]
-        }
-
-        // Exact tangent Jacobian J
         let epsilon_start = nf
         let sigma_p_start = epsilon_start + nef
         let sigma_f_start = sigma_p_start + nep
+        let prescribed_start = nf + nef
+        let free_start = prescribed_start + nep
 
         var J = zeros(n_total, n_total)
-        for i in 0..nf {
-            for j in 0..nf {
-                J[i, j] = KGff[i, j]
-            }
-            for j in 0..nep {
-                J[i, sigma_p_start + j] = Dxf_p[j, i]
-            }
-            for j in 0..nef {
-                J[i, sigma_f_start + j] = Dxf_f[j, i]
-            }
-        }
-        for i in 0..nef {
-            for j in 0..nef {
-                J[nf + i, epsilon_start + j] = self.Sff[i, j]
-            }
-            J[nf + i, sigma_f_start + i] = -1.0
-        }
-        for i in 0..nep {
-            for j in 0..nf {
-                J[prescribed_start + i, j] = Dxf_p[i, j]
-            }
-        }
-        for i in 0..nef {
-            for j in 0..nf {
-                J[free_start + i, j] = Dxf_f[i, j]
-            }
-            J[free_start + i, epsilon_start + i] = -1.0
-        }
+        J[0..nf, 0..nf] = KGff
+        J[0..nf, sigma_p_start..sigma_f_start] = Dxf_p.T
+        J[0..nf, sigma_f_start..] = Dxf_f.T
+        J[nf..(nf + nef), epsilon_start..sigma_p_start] = self.Sff
+        J[nf..(nf + nef), sigma_f_start..] = -eye(nef)
+        J[prescribed_start..free_start, 0..nf] = Dxf_p
+        J[free_start.., 0..nf] = Dxf_f
+        J[free_start.., epsilon_start..sigma_p_start] = -eye(nef)
 
         (r, J)
     }
@@ -519,21 +371,15 @@ impl Solver {
         sigma: Vec<float, ?>,
     ) -> Mat<float, ?, ?> {
         var KG = zeros(self.ndof, self.ndof)
-        for e in 0..self.ne {
-            let dofs = self.edofs[e]
+        for (e, dofs) in enumerate(self.edofs) {
             let hessians = self.assemble_element_hessian_matrices(e, x)
             let s0 = self.e_epsilon_start[e]
-            let slen = self.e_epsilon_len[e]
-            for a in 0..slen {
-                let sa = sigma[s0 + a]
-                let Ha = hessians[a]
-                for i in 0..6 {
-                    let gi = dofs[i]
-                    for j in 0..6 {
-                        KG[gi, dofs[j]] += sa * Ha[i, j]
-                    }
-                }
+            let s1 = s0 + self.e_epsilon_len[e]
+            var local_KG: Mat<float, ?, ?> = zeros(6, 6)
+            for (sa, Ha) in zip(sigma[s0..s1], hessians) {
+                local_KG += sa * Ha
             }
+            KG[dofs, dofs] += local_KG
         }
         KG
     }
@@ -550,12 +396,7 @@ impl Solver {
         let phi_p = x[dofs[2]]
         let phi_q = x[dofs[5]]
         self.element_behaviors[e].element_hessian_matrices(
-            dx,
-            dy,
-            phi_p,
-            phi_q,
-            self.L0[e],
-            self.beta0[e],
+            dx, dy, phi_p, phi_q, self.L0[e], self.beta0[e],
         )
     }
 
@@ -566,28 +407,18 @@ impl Solver {
     ) -> (Vec<float, ?>, Mat<float, ?, ?>) {
         var D = zeros(self.n_epsilon)
         var Dx = zeros(self.n_epsilon, self.ndof)
-        for e in 0..self.ne {
-            let dofs = self.edofs[e]
+        for (e, dofs) in enumerate(self.edofs) {
             let dx = x[dofs[3]] - x[dofs[0]]
             let dy = x[dofs[4]] - x[dofs[1]]
             let phi_p = x[dofs[2]]
             let phi_q = x[dofs[5]]
             let (De, De_x) = self.element_behaviors[e].element_D_matrices(
-                dx,
-                dy,
-                phi_p,
-                phi_q,
-                self.L0[e],
-                self.beta0[e],
+                dx, dy, phi_p, phi_q, self.L0[e], self.beta0[e],
             )
             let s0 = self.e_epsilon_start[e]
-            let slen = self.e_epsilon_len[e]
-            for a in 0..slen {
-                D[s0 + a] = De[a]
-                for j in 0..6 {
-                    Dx[s0 + a, dofs[j]] = De_x[a, j]
-                }
-            }
+            let s1 = s0 + self.e_epsilon_len[e]
+            D[s0..s1] = De
+            Dx[s0..s1, dofs] = De_x
         }
         (D, Dx)
     }
