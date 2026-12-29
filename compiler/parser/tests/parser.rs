@@ -183,6 +183,45 @@ fn parses_escaped_dollar_and_nested_braces_in_interp_strings() {
 }
 
 #[test]
+fn parses_spaceless_unit_attachments_on_numeric_literals() {
+    for src in [
+        "2[N]",
+        "9.81[m/s^2]",
+        "3.0i[V]",
+        "2[1/s]",
+        "5[(m/s)^2]",
+    ] {
+        let (expr, diags) = parse_expr_str(FileId(0), src);
+        assert!(!diags.has_errors(), "failed to parse `{src}`: {:?}", diags);
+        assert!(
+            matches!(expr.unwrap().kind, ExprKind::UnitAttach { .. }),
+            "expected UnitAttach for `{src}`"
+        );
+    }
+
+    // Unary minus binds looser than postfix unit attachment: `-9.81[m/s^2]` -> `-(9.81[m/s^2])`
+    let (neg_expr, neg_diags) = parse_expr_str(FileId(0), "-9.81[m/s^2]");
+    assert!(!neg_diags.has_errors(), "{:?}", neg_diags);
+    match neg_expr.unwrap().kind {
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => assert!(matches!(expr.kind, ExprKind::UnitAttach { .. })),
+        other => panic!("expected Unary(Neg, UnitAttach), got {other:?}"),
+    }
+
+    // Indexing syntax remains unaffected for identifiers and numeric-index errors
+    for src in ["a[m]", "v[0]", "42[0]"] {
+        let (expr, diags) = parse_expr_str(FileId(0), src);
+        assert!(!diags.has_errors(), "failed to parse `{src}`: {:?}", diags);
+        assert!(
+            matches!(expr.unwrap().kind, ExprKind::Index { .. }),
+            "expected Index for `{src}`"
+        );
+    }
+}
+
+#[test]
 fn parser_recovers_from_malformed_syntax_without_panicking() {
     let bad_cases = [
         "fn ( { }",

@@ -25,13 +25,20 @@ let coords = [1.0, 2.0, 3.0]  // inferred: Vec<float, 3>
 let pair = (count, speed)     // inferred: (int, float[m/s])
 ```
 
-### Type Casts & Aliases
+### Numeric Interop, Casts & Aliases
 
-Explicit numeric conversions use `as`:
+`int` widens implicitly to dimensionless `float` in scalar contexts:
+
+- **Mixed arithmetic & comparisons:** `int` and `float` work together directly (`5 * 1.2`, `1 + 2.5`, `2 * 9.81 [m/s^2]`, `10.0 [m] / 2`, `1 < 1.5`). Physical dimensions remain strictly checked (`5 + 1.0 [m]` is an error `E0201`).
+- **True division:** `int / int` returns `float` (`5 / 2 == 2.5`). Use `(a / b) as int` when truncating integer division is desired.
+- **Scalar widening:** Any `int` expression widens where a dimensionless `float` is expected (assignments, function arguments, returns, struct fields, `if`/`match` branches).
+- **Container literals:** Mixed array/matrix literals (`[1, 2.5, 3]`) infer `Vec<float, N>` / `Mat<float, R, C>`, and integer literals like `[1, 2, 3]` work directly where `Vec<float, ...>` or `Mat<float, ...>` is expected. Already-typed `Vec<int>` / `Mat<int>` variables do not implicitly coerce to `Vec<float>` / `Mat<float>`.
+- **Narrowing requires `as`:** Converting `float` to `int` is always explicit:
 
 ```sci
 let i = 7
-let f = (i + 1) as float
+let f: float = i + 1          // implicit widening -> 8.0
+let half = 5 / 2              // true division -> 2.5 (float)
 let k = 3.9 as int            // truncates toward zero -> 3
 ```
 

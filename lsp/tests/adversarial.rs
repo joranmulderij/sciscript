@@ -487,8 +487,15 @@ fn quick_fix_let_to_var_and_int_float_cast_actually_fix_errors() {
     assert_eq!(edit["newText"], "var");
     assert_eq!(edit["range"]["start"]["line"], 1);
 
-    // Quick fix for `1 + 2.5` must wrap ONLY the `int` operand `(1) as float`, NOT `(1 + 2.5) as float`!
-    let src2 = "fn main() {\n    let z = 1 + 2.5\n}\n";
+    // Mixed `1 + 2.5` is now valid without a cast; narrowing `let n: int = 5 / 2` offers `(5 / 2) as int`!
+    let ok_src = "fn main() {\n    let z = 1 + 2.5\n}\n";
+    let ok_diags = srv.update_doc("file:///qf_ok.sci".into(), ok_src.into());
+    assert!(
+        ok_diags["params"]["diagnostics"].as_array().unwrap().is_empty(),
+        "1 + 2.5 should typecheck cleanly"
+    );
+
+    let src2 = "fn main() {\n    let n: int = 5 / 2\n}\n";
     let uri2 = "file:///qf2.sci";
     srv.update_doc(uri2.into(), src2.into());
     let actions2 = srv.code_actions(uri2, 1, 1);
@@ -497,9 +504,9 @@ fn quick_fix_let_to_var_and_int_float_cast_actually_fix_errors() {
         .unwrap()
         .iter()
         .find(|a| a["kind"] == "quickfix")
-        .expect("expected int->float quickfix");
+        .expect("expected float->int quickfix");
     let txt = qf2["edit"]["changes"][uri2][0]["newText"].as_str().unwrap();
-    assert_eq!(txt, "(1) as float", "Quick fix should wrap only the int operand `1`, got: {txt}");
+    assert_eq!(txt, "(5 / 2) as int", "Quick fix should wrap float expression with `as int`, got: {txt}");
 }
 
 // ============================================================================

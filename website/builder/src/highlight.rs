@@ -227,17 +227,18 @@ fn detect_unit_bracket(tokens: &[Token], idx: usize, code: &str) -> Option<usize
 
     let after_in_kw = matches!(prev.kind, TokenKind::KwIn);
 
+    let after_numeric_lit = matches!(
+        prev.kind,
+        TokenKind::Int(_) | TokenKind::Float(_) | TokenKind::Imag(_)
+    );
+
     let after_value_with_ws = tok.had_whitespace_before
         && matches!(
             prev.kind,
-            TokenKind::Int(_)
-                | TokenKind::Float(_)
-                | TokenKind::Ident(_)
-                | TokenKind::RParen
-                | TokenKind::RBracket
+            TokenKind::Ident(_) | TokenKind::RParen | TokenKind::RBracket
         );
 
-    if !(after_float_type || after_in_kw || after_value_with_ws) {
+    if !(after_float_type || after_in_kw || after_numeric_lit || after_value_with_ws) {
         return None;
     }
 

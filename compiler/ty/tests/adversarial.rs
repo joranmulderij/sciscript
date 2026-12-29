@@ -134,9 +134,19 @@ fn return_type_mismatch_and_void_return_value() {
 
 #[test]
 fn if_else_branch_mismatches_rejected() {
+    // Mixed int/float branches widen cleanly to dimensionless float
+    let checked = assert_ok(r#"fn main() { let x = if true { 1 } else { 2.0 } }"#);
+    assert_eq!(
+        checked.symbols.iter().find(|s| s.name == "x").unwrap().ty,
+        Ty::float_dimless()
+    );
     assert_errors(
-        r#"fn main() { let x = if true { 1 } else { 2.0 } }"#,
+        r#"fn main() { let x = if true { 1 } else { "two" } }"#,
         "type mismatch",
+    );
+    assert_errors(
+        r#"fn main() { let x = if true { 1 } else { 2.0 [m] } }"#,
+        "physical units",
     );
     assert_errors(
         r#"fn main() { let x = if true { 1.0 [m] } else { 2.0 [s] } }"#,
@@ -593,24 +603,114 @@ fn main() {
 }
 
 #[test]
-fn int_and_float_vector_mixed_scalar_ops_rejected() {
-    assert_errors(r#"fn main() { let v = [1, 2] * 2.5 }"#, "cannot");
-    assert_errors(r#"fn main() { let v = [1.0, 2.0] * 2 }"#, "cannot");
-    assert_errors(r#"fn main() { let v = [1, 2] .* [1.0, 2.0] }"#, "cannot");
-    assert_errors(r#"fn main() { let v = [1.0, 2.0] / 2 }"#, "cannot");
-    // Same-type scalar-vector ops work cleanly
+fn int_and_float_interop_and_container_boundaries() {
+    // Mixed scalar/vector ops, mixed literals, int/int -> float, and bidirectional container literals
     let checked = assert_ok(
         r#"
+use std.stats
+
+struct Pt { x: float, y: float }
+
+fn take_f(x: float) -> float = x * 2
+fn take_vf(v: Vec<float, 3>) -> float = sum(v)
+fn take_mf(m: Mat<float, 2, 2>) -> float = sum(m)
+fn ret_int_as_float(n: int) -> float { n }
+
 fn main() {
+    let n = 5
+    let a: float = n
+    let b: float = 5 / 2
+    let c: float = 5 * 1.2
+    let d: float[m/s^2] = 2 * 9.81 [m/s^2]
+    let e: float[m] = 10.0 [m] / 2
+    let inv: float[s^-1] = 1 / 2.0 [s]
+    let unit_int: float[m] = 5 [m]
+    let cmp1: bool = 1 == 1.0 && 2 < 2.5 && 3.0 >= 3
+    let v1: Vec<float, 2> = [1, 2] * 2.5
+    let v2: Vec<float, 2> = [1.0, 2.0] * 2
+    let v3: Vec<float, 2> = [1, 2] .* [1.0, 2.0]
+    let v4: Vec<float, 2> = [1.0, 2.0] / 2
+    let v5: Vec<float, 2> = [1, 2] / 2
+    let v6: Vec<float, 3> = [1, 2.5, 3]
+    let v7: Vec<float, ?> = [1, 2, 3]
     let vi: Vec<int, 2> = 2 * [1, 2]
-    let vf: Vec<float[m], 2> = 2.0 * [1.0, 2.0] [m]
-    print("${vi} ${vf}")
+    let vf: Vec<float[m], 2> = 2 * [1.0, 2.0] [m]
+    let M1: Mat<float, 2, 2> = [1, 2; 3.5, 4]
+    let M2: Mat<float, 2, 2> = [1, 2; 3, 4]
+    let p = Pt { x: 1, y: n }
+    let tup: (float, float) = (1, n)
+    let r1 = take_f(n)
+    let r2 = take_vf([1, 2, 3])
+    let r3 = take_mf([1, 2; 3, 4])
+    let r4 = stats.mean([1, 2, 3])
+    let r5 = sin(0) + cos(n) + sqrt(4)
+    let r6 = linspace(0, 10.5, 5)
+    let r7 = ret_int_as_float(n)
+    let _ = (a, b, c, d, e, inv, unit_int, cmp1, v1, v2, v3, v4, v5, v6, v7, vi, vf, M1, M2, p, tup, r1, r2, r3, r4, r5, r6, r7)
 }
 "#,
     );
     assert_eq!(
         checked.symbols.iter().find(|s| s.name == "vi").unwrap().ty,
         Ty::Vec(Box::new(Ty::Int), sciscript_ty::ShapeDim::Const(2))
+    );
+    assert_eq!(
+        checked.symbols.iter().find(|s| s.name == "b").unwrap().ty,
+        Ty::float_dimless()
+    );
+
+    // Existing Vec<int> / Mat<int> variables MUST NOT implicitly coerce to Vec<float> / Mat<float>
+    assert_errors(
+        r#"
+fn take_vf(v: Vec<float, 2>) {}
+fn main() {
+    let vi = [1, 2]
+    take_vf(vi)
+}
+"#,
+        "type mismatch",
+    );
+    assert_errors(
+        r#"
+fn main() {
+    let vi = [1, 2]
+    let vf: Vec<float, 2> = vi
+}
+"#,
+        "type mismatch",
+    );
+    assert_errors(
+        r#"
+fn take_mf(m: Mat<float, 2, 2>) {}
+fn main() {
+    let mi = [1, 2; 3, 4]
+    take_mf(mi)
+}
+"#,
+        "type mismatch",
+    );
+    assert_errors(
+        r#"
+use std.stats
+fn main() {
+    let vi = [1, 2, 3]
+    let _ = stats.mean(vi)
+}
+"#,
+        "type mismatch",
+    );
+
+    // Narrowing float -> int and dimensional mismatches with int remain rejected
+    assert_errors("fn main() { let n: int = 5 / 2 }", "type mismatch");
+    assert_errors("fn main() { var n = 10\n n /= 2 }", "type mismatch");
+    assert_errors("fn main() { var n = 1\n n += 0.5 }", "type mismatch");
+    assert_errors("fn main() { let x: float[m] = 5 }", "physical units");
+    assert_errors("fn main() { let x = 5 + 1.0 [m] }", "dimensions");
+    assert_errors("fn main() { let b = 5 < 1.0 [m] }", "dimensions");
+    assert_errors("fn main() { let v = [1, 2.0 [m]] }", "physical units");
+    assert_errors(
+        "fn main() { let v: Vec<float[m], 2> = [1, 2] }",
+        "type mismatch",
     );
 }
 

@@ -1516,13 +1516,13 @@ fn compute() -> float {
     let b1 = sum(tan.(xs)) + sum(exp.(xs)) + sum(ln.(xs))
     let b2 = sum(sqrt.([4.0, 9.0])) + sum(abs.([-2.0, 3.0])) + sum(log10.([10.0, 100.0]))
 
-    // Scalar compound assign -=, /= on both int and float, plus TAU & integer abs
+    // Scalar compound assign -=, /= on float and -= on int, plus TAU & integer abs
     var n = 20
     n -= 4
-    n /= 2 // 8
+    n = (n / 2) as int // 8
     var f = 10.0
     f -= 2.0
-    f /= 4.0 // 2.0
+    f /= 4 // 2.0
     let ia = abs(-5)
     let M = [1, 2; 3, 4]
     let m11 = M[1, 1]
@@ -1972,11 +1972,6 @@ fn runtime_never_crashes_in_jit_and_aot_on_dynamic_errors() {
             "negative",
         ),
         (
-            "int_div_zero",
-            "fn run() -> float { let a = 10\n let b = 0\n (a / b) as float }",
-            "division by zero",
-        ),
-        (
             "int_rem_zero",
             "fn run() -> float { let a = 10\n let b = 0\n (a % b) as float }",
             "remainder by zero",
@@ -2019,9 +2014,9 @@ fn runtime_never_crashes_in_jit_and_aot_on_dynamic_errors() {
             "out of bounds",
         ),
         (
-            "aot_divzero_safe",
-            "fn main() { let a = 10\n let b = 0\n print(a / b) }",
-            "division by zero",
+            "aot_remzero_safe",
+            "fn main() { let a = 10\n let b = 0\n print(a % b) }",
+            "remainder by zero",
         ),
     ];
     for (name, src, expected) in aot_cases {
@@ -2141,4 +2136,156 @@ fn run() -> int {
     let err = jit_m.call_i64("run").expect_err("expected mismatch error");
     assert!(err.contains("length mismatch"), "got: {err}");
     assert_eq!(sciscript_stdlib::sciscript_rt::sci_live_objects(), 0);
+}
+
+#[test]
+fn jit_and_aot_int_float_interop_end_to_end() {
+    let src = r#"
+use std.stats
+
+const SCALE: float = 5
+
+struct Pair {
+    a: float,
+    b: float,
+}
+
+fn poly(x: float) -> float = 2 * x^2 + 3 * x + 1
+
+fn ret_int_tail(n: int) -> float {
+    n
+}
+
+fn ret_int_early(n: int) -> float {
+    return n
+}
+
+fn sum_vec3(v: Vec<float, 3>) -> float = sum(v)
+
+fn sum_mat22(m: Mat<float, 2, 2>) -> float = sum(m)
+
+fn run_interop() -> float {
+    let n = 5
+    let m = 2
+
+    // 1. Mixed arithmetic & int/int -> float division & negative int power
+    let prod = 5 * 1.2                      // 6.0
+    let div_ii = n / m                      // 2.5
+    let div_if = 5 / 2.0                    // 2.5
+    let div_fi = 5.0 / 2                    // 2.5
+    let neg_pow = 2 ^ -1                    // 0.5
+    let pos_pow: int = 2 ^ 3                // 8
+    let var_pow = 2 ^ m                     // 4.0
+
+    // 2. Mixed comparisons
+    assert 1 == 1.0
+    assert 1 != 1.5
+    assert 1 < 1.5
+    assert 2 > 1.5
+    assert 2 >= 2.0
+    assert 2 <= 2.0
+
+    // 3. Units with ints (including identity-scale `[m]` and spaceless literal syntax `2[N]`)
+    let dist: float[m] = 5[m]
+    let scaled_dist: float[m] = 2 * dist    // 10.0 [m]
+    let half_dist: float[m] = scaled_dist / 2 // 5.0 [m]
+    let freq: float[s^-1] = 1 / 2.0[s]      // 0.5 [s^-1]
+    let force: float[N] = 2[N]
+    let work: float[J] = force * dist       // 10.0 [J]
+    assert abs((half_dist in [m]) - 5.0) < 1e-12
+    assert abs((freq in [s^-1]) - 0.5) < 1e-12
+    assert abs((work in [J]) - 10.0) < 1e-12
+
+    // 4. Scalar widening in let/var/assign/returns/calls/builtins/AD
+    let f_let: float = n                    // 5.0
+    var f_var: float = 1
+    f_var += 2                              // 3.0
+    f_var *= 2                              // 6.0
+    f_var /= 3                              // 2.0
+    let r_tail = ret_int_tail(4)            // 4.0
+    let r_early = ret_int_early(3)          // 3.0
+    let trig = cos(0) + sin(0) + sqrt(4)    // 1.0 + 0.0 + 2.0 = 3.0
+    let d_poly = ad.deriv(poly, 3)          // 4*3 + 3 = 15.0
+
+    // 5. Mixed if / match branches
+    let br_if = if true { 1 } else { 2.5 }  // 1.0
+    let br_match = match m {
+        0 => 0.5,
+        2 => 4,
+        _ => 1.5,
+    }                                       // 4.0
+
+    // 6. Struct & tuple literal widening
+    let pt = Pair { a: 1, b: n }            // 1.0, 5.0
+    let tup: (float, float) = (2, n)
+    let (ta, tb) = tup                      // 2.0, 5.0
+
+    // 7. Mixed & integer array/matrix literals + stdlib generics
+    let mix_v = [1, 2.5, 3]                 // sum = 6.5
+    let lit_v: Vec<float, 3> = [1, 2, 3]    // sum = 6.0
+    let mix_m = [1, 2; 3.5, 4]              // sum = 10.5
+    let s_v = sum_vec3([1, 2, 3])           // 6.0
+    let s_m = sum_mat22([1, 2; 3, 4])       // 10.0
+    let avg = stats.mean([1, 2, 3])         // 2.0
+    let ls = linspace(0, 10, 5)             // [0, 2.5, 5, 7.5, 10] -> sum = 25.0
+    let v_ops = sum(([1, 2] * 2.5) + ([1.0, 2.0] / 2)) // [2.5, 5.0] + [0.5, 1.0] -> 9.0
+
+    let p1 = SCALE + prod + div_ii + div_if + div_fi + neg_pow + pos_pow + var_pow
+    let p2 = f_let + f_var + r_tail + r_early + trig + d_poly
+    let p3 = br_if + br_match + pt.a + pt.b + ta + tb
+    let p4 = sum(mix_v) + sum(lit_v) + sum(mix_m) + s_v + s_m + avg + sum(ls) + v_ops
+    p1 + p2 + p3 + p4
+}
+
+fn main() {
+    print("${run_interop():.1f}")
+}
+"#;
+    let expected = 5.0
+        + 6.0
+        + 2.5
+        + 2.5
+        + 2.5
+        + 0.5
+        + 8.0
+        + 4.0
+        + 5.0
+        + 2.0
+        + 4.0
+        + 3.0
+        + 3.0
+        + 15.0
+        + 1.0
+        + 4.0
+        + 1.0
+        + 5.0
+        + 2.0
+        + 5.0
+        + 6.5
+        + 6.0
+        + 10.5
+        + 6.0
+        + 10.0
+        + 2.0
+        + 25.0
+        + 9.0;
+
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    let jit = compile_to_jit("int_float_interop.sci", src).expect("should compile");
+    let got = jit.call_f64("run_interop").unwrap();
+    assert!(
+        (got - expected).abs() < 1e-10,
+        "expected {expected}, got {got}"
+    );
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "expected zero leaked RC objects after int/float interop test"
+    );
+
+    let out = compile_and_run_aot("int_float_interop", src, None, &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("{expected:.1}")
+    );
 }

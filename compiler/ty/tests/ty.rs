@@ -23,15 +23,36 @@ fn main() {
 }
 
 #[test]
-fn catches_int_plus_float_without_cast() {
-    let src = r#"
+fn allows_int_float_arithmetic_and_rejects_narrowing_or_unit_mix() {
+    let ok = r#"
 fn main() {
     let a = 1
     let b = 2.5
-    let c = a + b
+    let c: float = a + b
+    let d: float = 5 * 1.2
+    let q: float = 5 / 2
+    let v: Vec<float, 3> = [1, 2, 3]
+    let m = [1, 2.5, 3]
+    let _ = (c, d, q, v, m)
 }
 "#;
-    assert_eq!(check_err_code(src), Some("E0204"));
+    assert_eq!(check_err_code(ok), None);
+
+    // Narrowing float -> int still requires explicit `as int`
+    assert_eq!(
+        check_err_code("fn main() { let n: int = 5 / 2 }"),
+        Some("E0204")
+    );
+    // Dimensionless int cannot mix additively with dimensional float
+    assert_eq!(
+        check_err_code("fn main() { let x = 1 + 2.5 [m] }"),
+        Some("E0201")
+    );
+    // Existing Vec<int> variable does NOT implicitly widen to Vec<float>
+    assert_eq!(
+        check_err_code("fn main() { let vi = [1, 2]\n let vf: Vec<float, 2> = vi }"),
+        Some("E0204")
+    );
 }
 
 #[test]

@@ -803,39 +803,21 @@ impl LspServer {
                 }
             }
 
-            // E0204: `int` combined with `float` -> Quick Fix: cast the `int` operand to `float`
-            if d.code == Some("E0204")
-                && (d.message.contains("`int` and `float`")
-                    || d.message.contains("`float` and `int`"))
-            {
-                let int_subspan = res
-                    .checked
-                    .expr_types
-                    .iter()
-                    .filter(|&(&(s, e), ty)| {
-                        *ty == Ty::Int
-                            && s >= lbl.span.start
-                            && e <= lbl.span.end
-                            && (s > lbl.span.start || e < lbl.span.end)
-                    })
-                    .max_by_key(|&(&(s, e), _)| e.saturating_sub(s))
-                    .map(|(&(s, e), _)| Span::new(res.file, s, e));
-
-                if let Some(target_span) = int_subspan {
-                    let snippet = file.slice(target_span);
-                    actions.push(json!({
-                        "title": format!("Cast `{snippet}` to `float`"),
-                        "kind": "quickfix",
-                        "edit": {
-                            "changes": {
-                                uri: [{
-                                    "range": span_to_lsp_range(file, target_span),
-                                    "newText": format!("({snippet}) as float")
-                                }]
-                            }
+            // E0204: `float` where `int` is expected -> Quick Fix: cast to `int`
+            if d.code == Some("E0204") && d.message.contains("expected `int`, found `float`") {
+                let snippet = file.slice(lbl.span);
+                actions.push(json!({
+                    "title": format!("Cast `{snippet}` to `int`"),
+                    "kind": "quickfix",
+                    "edit": {
+                        "changes": {
+                            uri: [{
+                                "range": span_to_lsp_range(file, lbl.span),
+                                "newText": format!("({snippet}) as int")
+                            }]
                         }
-                    }));
-                }
+                    }
+                }));
             }
         }
 

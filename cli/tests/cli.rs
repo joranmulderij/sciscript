@@ -69,7 +69,7 @@ fn cli_run_valid_and_error_scripts() {
         "fn sq(x: float) -> float = x^2\nfn main() { print(\"d=${ad.deriv(sq, 5.0):.1f}\") }\n",
     )
     .unwrap();
-    std::fs::write(&bad, "fn main() { let x = 1 + 2.0 }\n").unwrap();
+    std::fs::write(&bad, "fn main() { let x = 1 + \"bad\" }\n").unwrap();
 
     let out = Command::new(cli_bin()).args(["run"]).arg(&good).output().unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));

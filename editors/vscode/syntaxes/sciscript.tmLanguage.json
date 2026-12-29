@@ -199,6 +199,13 @@
     "units": {
       "patterns": [
         {
+          "match": "(\\b\\d+(?:_\\d+)*(?:\\.\\d+(?:_\\d+)*)?(?:[eE][+-]?\\d+)?i?)(\\[(?:[a-zA-ZµΩ°(]|1[/*^])[a-zA-Z0-9_/*^·\\-µΩ°\\s()]*\\])",
+          "captures": {
+            "1": { "name": "constant.numeric.sciscript" },
+            "2": { "name": "support.constant.unit.sciscript" }
+          }
+        },
+        {
           "name": "support.constant.unit.sciscript",
           "match": "(?<=\\s|float|complex|Vec<float|Mat<float|Tensor<float)\\[[a-zA-ZµΩ°1][a-zA-Z0-9_/*^·\\-µΩ°\\s()]*\\]"
         }

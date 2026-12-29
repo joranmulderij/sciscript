@@ -20,7 +20,7 @@ Because exponents are exact fractions (`Ratio { num, den }`), operations like `s
 | Form | Example | Meaning |
 | :--- | :--- | :--- |
 | Type annotation | `v: float[m/s]`, `Vec<float[N], 3>` | Declares required physical dimension (no space before `[`) |
-| Value attachment | `9.81 [m/s^2]`, `6371.0 [km]` | Scales value into canonical SI (`6.371e6` m); **requires whitespace before `[`** |
+| Value attachment | `9.81[m/s^2]`, `9.81 [m/s^2]`, `2[N]` | Scales value into canonical SI; whitespace before `[` is optional on number literals, required on variables/expressions (`x [m]`) |
 | Matrix / Vector attachment | `[1.0, 2.0; 3.0, 4.0] [N/m]` | Attaches unit to every element of a container literal |
 | Conversion / stripping | `u in [mm]`, `t in [degC]` | Verifies dimension matches, converts from SI, returns **dimensionless** `float` (or container) |
 

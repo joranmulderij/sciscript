@@ -1448,8 +1448,18 @@ impl Parser {
                     }
                 }
                 TokenKind::LBracket => {
-                    // Disambiguate `a[i]` (no whitespace before `[`) vs `9.81 [m/s^2]` (whitespace before `[`)
-                    if self.cur().had_whitespace_before {
+                    // Disambiguate `a[i]` (no whitespace before `[`) vs `9.81 [m/s^2]` / `9.81[m/s^2]`
+                    // Number literals cannot be indexed, so `[unit]` is valid with or without a space
+                    // whenever the bracket opens a unit expression (`[N]`, `[m/s^2]`, `[1/s]`, `[(m/s)^2]`).
+                    let numeric_unit_attach = matches!(
+                        expr.kind,
+                        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Imag(_)
+                    ) && (matches!(
+                        self.peek_kind(1),
+                        TokenKind::Ident(_) | TokenKind::LParen
+                    ) || (matches!(self.peek_kind(1), TokenKind::Int(1))
+                        && matches!(self.peek_kind(2), TokenKind::Slash | TokenKind::Caret)));
+                    if self.cur().had_whitespace_before || numeric_unit_attach {
                         self.bump(); // `[`
                         let unit = self.parse_unit_expr();
                         let end = self.expect(&TokenKind::RBracket, "`]`").span;
