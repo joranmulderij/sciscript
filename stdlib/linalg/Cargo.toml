@@ -5,3 +5,4 @@ edition.workspace = true
 
 [dependencies]
 sciscript-rt.workspace = true
+faer.workspace = true

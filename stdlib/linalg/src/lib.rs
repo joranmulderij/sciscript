@@ -1,24 +1,47 @@
-//! Pure-Rust dense linear algebra routines for SciScript (`std.linalg`).
+//! High-performance dense linear algebra routines for SciScript (`std.linalg`),
+//! backed by `faer` (cache-blocked Level-3 BLAS, SIMD microkernels, and partial-pivoting LU).
+
+use faer::linalg::matmul::matmul;
+use faer::linalg::solvers::{DenseSolveCore, Solve};
+use faer::{Accum, ColRef, MatMut, MatRef, Par};
+
+#[inline]
+fn select_par(work: usize) -> Par {
+    if work >= 256 * 256 * 256 {
+        faer::get_global_parallelism()
+    } else {
+        Par::Seq
+    }
+}
 
 /// Dot (inner) product of two equal-length vectors.
 pub fn dot(a: &[f64], b: &[f64]) -> f64 {
     assert_eq!(a.len(), b.len(), "dot product length mismatch");
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+    if a.is_empty() {
+        return 0.0;
+    }
+    let ca = ColRef::from_slice(a);
+    let cb = ColRef::from_slice(b);
+    ca.transpose() * cb
 }
 
 /// Euclidean (L2) norm of a vector.
 pub fn norm(v: &[f64]) -> f64 {
-    v.iter().map(|x| x * x).sum::<f64>().sqrt()
+    if v.is_empty() {
+        return 0.0;
+    }
+    ColRef::from_slice(v).norm_l2()
 }
 
 /// Transpose a column-major `(rows, cols)` matrix into a column-major `(cols, rows)` matrix.
 pub fn transpose(rows: usize, cols: usize, col_major: &[f64]) -> Vec<f64> {
     let mut out = vec![0.0; rows * cols];
-    for r in 0..rows {
-        for c in 0..cols {
-            out[r * cols + c] = col_major[c * rows + r];
-        }
+    if rows == 0 || cols == 0 {
+        return out;
     }
+    let src = MatRef::from_column_major_slice(col_major, rows, cols);
+    let mut dst = MatMut::from_column_major_slice_mut(&mut out, cols, rows);
+    dst.copy_from(src.transpose());
     out
 }
 
@@ -26,11 +49,13 @@ pub fn transpose(rows: usize, cols: usize, col_major: &[f64]) -> Vec<f64> {
 pub fn mat_mul_vec(rows: usize, cols: usize, a_col_major: &[f64], v: &[f64]) -> Vec<f64> {
     assert_eq!(cols, v.len(), "Mat * Vec inner dimension mismatch");
     let mut out = vec![0.0; rows];
-    for (c, &vc) in v.iter().enumerate() {
-        for r in 0..rows {
-            out[r] += a_col_major[c * rows + r] * vc;
-        }
+    if rows == 0 || cols == 0 {
+        return out;
     }
+    let a = MatRef::from_column_major_slice(a_col_major, rows, cols);
+    let rhs = MatRef::from_column_major_slice(v, cols, 1);
+    let dst = MatMut::from_column_major_slice_mut(&mut out, rows, 1);
+    matmul(dst, Accum::Replace, a, rhs, 1.0, select_par(rows * cols));
     out
 }
 
@@ -45,18 +70,24 @@ pub fn mat_mul_mat(
 ) -> Vec<f64> {
     assert_eq!(k, b_rows, "Mat * Mat inner dimension mismatch");
     let mut out = vec![0.0; m * n];
-    for c in 0..n {
-        for p in 0..k {
-            let bpc = b_col_major[c * b_rows + p];
-            for r in 0..m {
-                out[c * m + r] += a_col_major[p * m + r] * bpc;
-            }
-        }
+    if m == 0 || k == 0 || n == 0 {
+        return out;
     }
+    let a = MatRef::from_column_major_slice(a_col_major, m, k);
+    let b = MatRef::from_column_major_slice(b_col_major, b_rows, n);
+    let dst = MatMut::from_column_major_slice_mut(&mut out, m, n);
+    matmul(
+        dst,
+        Accum::Replace,
+        a,
+        b,
+        1.0,
+        select_par(m.saturating_mul(k).saturating_mul(n)),
+    );
     out
 }
 
-/// Solves `A * x = b` via Gaussian elimination with partial pivoting (LU)
+/// Solves `A * x = b` via blocked partial-pivoting LU decomposition (`faer`)
 /// for a column-major square matrix `A` of shape `(n, n)`.
 pub fn solve_lu(n: usize, a_col_major: &[f64], b: &[f64]) -> Result<Vec<f64>, String> {
     if a_col_major.len() != n * n {
@@ -65,67 +96,40 @@ pub fn solve_lu(n: usize, a_col_major: &[f64], b: &[f64]) -> Result<Vec<f64>, St
     if b.len() != n {
         return Err("linear solve RHS dimension mismatch".into());
     }
-
-    let mut aug = vec![0.0; n * (n + 1)];
-    for r in 0..n {
-        for c in 0..n {
-            aug[r * (n + 1) + c] = a_col_major[c * n + r];
-        }
-        aug[r * (n + 1) + n] = b[r];
+    if n == 0 {
+        return Ok(Vec::new());
     }
 
-    for k in 0..n {
-        let mut pivot_row = k;
-        let mut max_val = aug[k * (n + 1) + k].abs();
-        for r in (k + 1)..n {
-            let v = aug[r * (n + 1) + k].abs();
-            if v > max_val {
-                max_val = v;
-                pivot_row = r;
-            }
-        }
-        if max_val <= 1e-15 {
+    let a = MatRef::from_column_major_slice(a_col_major, n, n);
+    let lu = a.partial_piv_lu();
+    let u = lu.U();
+    for i in 0..n {
+        if u[(i, i)].abs() <= 1e-15 {
             return Err("matrix is singular in linear solve".into());
         }
-        if pivot_row != k {
-            for c in k..=n {
-                aug.swap(k * (n + 1) + c, pivot_row * (n + 1) + c);
-            }
-        }
-        let diag = aug[k * (n + 1) + k];
-        for r in (k + 1)..n {
-            let factor = aug[r * (n + 1) + k] / diag;
-            aug[r * (n + 1) + k] = 0.0;
-            for c in (k + 1)..=n {
-                aug[r * (n + 1) + c] -= factor * aug[k * (n + 1) + c];
-            }
-        }
     }
 
-    let mut x = vec![0.0; n];
-    for r in (0..n).rev() {
-        let mut sum = aug[r * (n + 1) + n];
-        for c in (r + 1)..n {
-            sum -= aug[r * (n + 1) + c] * x[c];
-        }
-        x[r] = sum / aug[r * (n + 1) + r];
-    }
+    let mut x = b.to_vec();
+    let x_mat = MatMut::from_column_major_slice_mut(&mut x, n, 1);
+    lu.solve_in_place(x_mat);
     Ok(x)
 }
 
 /// Trace (sum of main diagonal entries) of a square matrix.
 pub fn trace(rows: usize, cols: usize, col_major: &[f64]) -> Result<f64, String> {
     if rows != cols {
-        return Err(format!("trace requires a square matrix, found ({rows}, {cols})"));
+        return Err(format!(
+            "trace requires a square matrix, found ({rows}, {cols})"
+        ));
     }
-    let mut sum = 0.0;
-    for i in 0..rows {
-        sum += col_major[i * rows + i];
+    if rows == 0 {
+        return Ok(0.0);
     }
-    Ok(sum)
+    let a = MatRef::from_column_major_slice(col_major, rows, cols);
+    Ok(a.diagonal().column_vector().sum())
 }
 
-/// Determinant via LU decomposition with partial pivoting.
+/// Determinant via blocked partial-pivoting LU decomposition (`faer`).
 pub fn det(n: usize, col_major: &[f64]) -> Result<f64, String> {
     if col_major.len() != n * n {
         return Err("determinant requires a square matrix".into());
@@ -133,48 +137,11 @@ pub fn det(n: usize, col_major: &[f64]) -> Result<f64, String> {
     if n == 0 {
         return Ok(1.0);
     }
-    let mut a = vec![0.0; n * n];
-    for r in 0..n {
-        for c in 0..n {
-            a[r * n + c] = col_major[c * n + r];
-        }
-    }
-    let mut sign = 1.0;
-    for k in 0..n {
-        let mut pivot_row = k;
-        let mut max_val = a[k * n + k].abs();
-        for r in (k + 1)..n {
-            let v = a[r * n + k].abs();
-            if v > max_val {
-                max_val = v;
-                pivot_row = r;
-            }
-        }
-        if max_val <= 1e-15 {
-            return Ok(0.0);
-        }
-        if pivot_row != k {
-            sign = -sign;
-            for c in k..n {
-                a.swap(k * n + c, pivot_row * n + c);
-            }
-        }
-        let diag = a[k * n + k];
-        for r in (k + 1)..n {
-            let factor = a[r * n + k] / diag;
-            for c in (k + 1)..n {
-                a[r * n + c] -= factor * a[k * n + c];
-            }
-        }
-    }
-    let mut prod = sign;
-    for i in 0..n {
-        prod *= a[i * n + i];
-    }
-    Ok(prod)
+    let a = MatRef::from_column_major_slice(col_major, n, n);
+    Ok(a.determinant())
 }
 
-/// Matrix inverse via Gauss-Jordan elimination with partial pivoting.
+/// Matrix inverse via blocked partial-pivoting LU decomposition (`faer`).
 pub fn inv(n: usize, col_major: &[f64]) -> Result<Vec<f64>, String> {
     if col_major.len() != n * n {
         return Err("matrix inverse requires a square matrix".into());
@@ -182,54 +149,20 @@ pub fn inv(n: usize, col_major: &[f64]) -> Result<Vec<f64>, String> {
     if n == 0 {
         return Ok(Vec::new());
     }
-    let stride = 2 * n;
-    let mut aug = vec![0.0; n * stride];
-    for r in 0..n {
-        for c in 0..n {
-            aug[r * stride + c] = col_major[c * n + r];
-        }
-        aug[r * stride + n + r] = 1.0;
-    }
-    for k in 0..n {
-        let mut pivot_row = k;
-        let mut max_val = aug[k * stride + k].abs();
-        for r in (k + 1)..n {
-            let v = aug[r * stride + k].abs();
-            if v > max_val {
-                max_val = v;
-                pivot_row = r;
-            }
-        }
-        if max_val <= 1e-15 {
+
+    let a = MatRef::from_column_major_slice(col_major, n, n);
+    let lu = a.partial_piv_lu();
+    let u = lu.U();
+    for i in 0..n {
+        if u[(i, i)].abs() <= 1e-15 {
             return Err("matrix is singular in inverse".into());
         }
-        if pivot_row != k {
-            for c in 0..stride {
-                aug.swap(k * stride + c, pivot_row * stride + c);
-            }
-        }
-        let diag = aug[k * stride + k];
-        for c in 0..stride {
-            aug[k * stride + c] /= diag;
-        }
-        for r in 0..n {
-            if r == k {
-                continue;
-            }
-            let factor = aug[r * stride + k];
-            if factor != 0.0 {
-                for c in 0..stride {
-                    aug[r * stride + c] -= factor * aug[k * stride + c];
-                }
-            }
-        }
     }
+
+    let inv_mat = lu.inverse();
     let mut out = vec![0.0; n * n];
-    for r in 0..n {
-        for c in 0..n {
-            out[c * n + r] = aug[r * stride + n + c];
-        }
-    }
+    let mut dst = MatMut::from_column_major_slice_mut(&mut out, n, n);
+    dst.copy_from(inv_mat.as_ref());
     Ok(out)
 }
 
