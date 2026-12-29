@@ -82,8 +82,6 @@ fn work(k: int) -> float {
         "sci_atan",
         "sci_log10",
         "sci_log2",
-        "sci_floor",
-        "sci_ceil",
         "sci_round",
     ] {
         assert!(
@@ -91,8 +89,10 @@ fn work(k: int) -> float {
             "expected MIR call to `{expected}`, got {all_syms:?}"
         );
     }
-    // Scalar tuple/struct field accesses are lowered inline (zero C-ABI tuple get/set calls)
+    // Scalar tuple/struct field accesses, floor, and ceil are lowered inline
     for forbidden in [
+        "sci_floor",
+        "sci_ceil",
         "sci_tuple_set_f64",
         "sci_tuple_get_f64",
         "sci_tuple_set_i64",
@@ -102,9 +102,20 @@ fn work(k: int) -> float {
     ] {
         assert!(
             !all_syms.contains(&forbidden),
-            "scalar tuple access `{forbidden}` should be inlined in MIR, got {all_syms:?}"
+            "op `{forbidden}` should be inlined in MIR, got {all_syms:?}"
         );
     }
+    let has_inline_floor = f.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i, MirInst::Unary { op: MirUnaryOp::Floor, .. }))
+    });
+    let has_inline_ceil = f.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i, MirInst::Unary { op: MirUnaryOp::Ceil, .. }))
+    });
+    assert!(has_inline_floor && has_inline_ceil);
     let has_inline_set = f.blocks.iter().any(|b| {
         b.insts
             .iter()
@@ -147,7 +158,15 @@ fn d_combo(x: float) -> float {
         })
         .collect();
     assert!(syms.contains(&"sci_ad_pow_deriv"));
-    assert!(syms.contains(&"sci_ad_abs_deriv"));
+    assert!(
+        !syms.contains(&"sci_ad_abs_deriv"),
+        "abs derivative should be inlined via MirInst::Select, got {syms:?}"
+    );
+    let has_select = jvp
+        .blocks
+        .iter()
+        .any(|b| b.insts.iter().any(|i| matches!(i, MirInst::Select { .. })));
+    assert!(has_select, "abs derivative JVP must emit MirInst::Select");
 }
 
 #[test]
@@ -695,4 +714,136 @@ fn affine_units(A: Mat<float, ?, ?>, v: Vec<float, ?>, b: Vec<float[m], ?>) -> V
         })
         .collect();
     assert_eq!(f3_syms, vec!["sci_mat_mul_vec", "sci_vec_new"]);
+}
+
+#[test]
+fn inlines_scalars_const_pow_assert_tuple_ptr_obj_vec_shape_reductions_and_broadcast_cmp() {
+    let mir = lower_src(
+        r#"
+struct Boxed {
+    xs: Vec<float, ?>,
+    names: Vec<str, ?>,
+}
+
+fn scalar_ops(x: float, y: float, a: int, b: int) -> float {
+    assert x >= -1000.0, "range"
+    let f = floor(x) + ceil(y) + sign(x)
+    let m = min(x, y) + max(x, y) + clamp(x, -10.0, 10.0)
+    let k = min(a, b) + max(a, b) + clamp(a, 0, 10)
+    let p = x^2 + x^3 + x^4 + x^5 + y^(-1) + y^(-2) + sqrt(abs(y)) + y^0.5
+    f + m + p + k
+}
+
+fn container_ops(b: Boxed, m: Mat<float, ?, ?>) -> int {
+    let xs = b.xs
+    let names = b.names
+    let (r, c) = m.shape()
+    let first = names[0]
+    r + c + xs.len() + names.len() + first.len()
+}
+
+fn fused_reduce_and_cmp(a: Vec<float, ?>, b: Vec<float, ?>, m: Mat<float, ?, ?>) -> float {
+    let s1 = sum((a - b) .^ 2)
+    let s2 = min(a .+ 1.0) + max(m * 2.0)
+    let mask = (a * 2.0 .+ 1.0) .> 0.0
+    let c = cross([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+    s1 + s2 + sum(a[mask]) + c[2]
+}
+"#,
+    );
+
+    // 1. Scalar ops: zero runtime calls for floor/ceil/sign/min/max/clamp/assert/const-pow
+    let f1 = mir.functions.iter().find(|f| f.name == "scalar_ops").unwrap();
+    let f1_insts: Vec<&MirInst> = f1.blocks.iter().flat_map(|b| b.insts.iter()).collect();
+    let f1_syms: Vec<&str> = f1_insts
+        .iter()
+        .filter_map(|i| match i {
+            MirInst::RuntimeCall { symbol, .. } | MirInst::RuntimeCallWithStr { symbol, .. } => {
+                Some(symbol.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    for forbidden in [
+        "sci_floor",
+        "sci_ceil",
+        "sci_sign",
+        "sci_min_i64",
+        "sci_max_i64",
+        "sci_min_f64",
+        "sci_max_f64",
+        "sci_clamp_i64",
+        "sci_clamp_f64",
+        "sci_assert",
+    ] {
+        assert!(!f1_syms.contains(&forbidden), "unexpected `{forbidden}` in {f1_syms:?}");
+    }
+    assert!(
+        !f1_insts
+            .iter()
+            .any(|i| matches!(i, MirInst::Binary { op: MirBinOp::FPow, .. })),
+        "all constant small powers must expand without MirBinOp::FPow"
+    );
+    assert!(f1_insts.iter().any(|i| matches!(i, MirInst::Unary { op: MirUnaryOp::Floor, .. })));
+    assert!(f1_insts.iter().any(|i| matches!(i, MirInst::Unary { op: MirUnaryOp::Ceil, .. })));
+    assert!(f1_insts.iter().any(|i| matches!(i, MirInst::Binary { op: MirBinOp::IMin, .. })));
+    assert!(f1_insts.iter().any(|i| matches!(i, MirInst::Binary { op: MirBinOp::FMax, .. })));
+    assert!(f1_insts.iter().any(|i| matches!(i, MirInst::Select { .. })));
+
+    // 2. Container ops: TupleGetPtr, ObjVecLen, ObjVecGet, MatRows+MatCols (zero sci_mat_shape / sci_tuple_get_ptr / sci_obj_vec_len / sci_obj_vec_get)
+    let f2 = mir.functions.iter().find(|f| f.name == "container_ops").unwrap();
+    let f2_insts: Vec<&MirInst> = f2.blocks.iter().flat_map(|b| b.insts.iter()).collect();
+    let f2_syms: Vec<&str> = f2_insts
+        .iter()
+        .filter_map(|i| match i {
+            MirInst::RuntimeCall { symbol, .. } => Some(symbol.as_str()),
+            _ => None,
+        })
+        .collect();
+    for forbidden in [
+        "sci_tuple_get_ptr",
+        "sci_obj_vec_len",
+        "sci_obj_vec_get",
+        "sci_mat_shape",
+        "sci_tuple_new",
+    ] {
+        assert!(!f2_syms.contains(&forbidden), "unexpected `{forbidden}` in {f2_syms:?}");
+    }
+    assert!(f2_insts.iter().any(|i| matches!(i, MirInst::TupleGetPtr { .. })));
+    assert!(f2_insts.iter().any(|i| matches!(i, MirInst::ObjVecLen { .. })));
+    assert!(f2_insts.iter().any(|i| matches!(i, MirInst::ObjVecGet { is_rc: true, .. })));
+    assert!(f2_insts.iter().any(|i| matches!(i, MirInst::MatRows { .. })));
+    assert!(f2_insts.iter().any(|i| matches!(i, MirInst::MatCols { .. })));
+
+    // 3. Fused reductions + broadcast cmp + inline cross:
+    //    - ZERO sci_vec_sum / sci_vec_min / sci_mat_max / sci_vec_cmp* / sci_mat_new
+    //    - ZERO MirBinOp::FPow for `(a - b) .^ 2`
+    let f3 = mir.functions.iter().find(|f| f.name == "fused_reduce_and_cmp").unwrap();
+    let f3_insts: Vec<&MirInst> = f3.blocks.iter().flat_map(|b| b.insts.iter()).collect();
+    let f3_syms: Vec<&str> = f3_insts
+        .iter()
+        .filter_map(|i| match i {
+            MirInst::RuntimeCall { symbol, .. } => Some(symbol.as_str()),
+            _ => None,
+        })
+        .collect();
+    for forbidden in [
+        "sci_vec_sum",
+        "sci_vec_min",
+        "sci_vec_max",
+        "sci_mat_sum",
+        "sci_mat_min",
+        "sci_mat_max",
+        "sci_vec_cmp",
+        "sci_vec_cmp_scalar",
+        "sci_mat_new",
+    ] {
+        assert!(!f3_syms.contains(&forbidden), "unexpected `{forbidden}` in {f3_syms:?}");
+    }
+    assert!(
+        !f3_insts
+            .iter()
+            .any(|i| matches!(i, MirInst::Binary { op: MirBinOp::FPow, .. })),
+        "`.^ 2` inside fused reduction must expand without MirBinOp::FPow"
+    );
 }

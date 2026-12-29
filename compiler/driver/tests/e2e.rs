@@ -3430,3 +3430,195 @@ fn main() {
     let out = compile_and_run_aot("math_linalg_aot", src, None, &[]);
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "9.00");
 }
+
+#[test]
+fn jit_and_aot_inlined_mir_ops_fused_reductions_ad_and_zero_leaks() {
+    let src = r#"
+struct Node {
+    tag: str,
+    vals: Vec<float, ?>,
+}
+
+fn ad_test_fn(x: float) -> float {
+    abs(x) * 2.0 + x^3 + x^2 + x^(-1)
+}
+
+fn run_all() -> float {
+    // 1. Scalar floor/ceil/sign/min/max/clamp/const-pow/irem
+    assert floor(2.9) == 2.0 && floor(-2.1) == -3.0
+    assert ceil(2.1) == 3.0 && ceil(-2.9) == -2.0
+    assert sign(-7.5) == -1.0 && sign(0.0) == 0.0 && sign(3.2) == 1.0
+    assert min(10, -3) == -3 && max(10, -3) == 10
+    assert min(2.5, -1.5) == -1.5 && max(2.5, -1.5) == 2.5
+    assert clamp(15, 0, 10) == 10 && clamp(-5, 0, 10) == 0 && clamp(4, 0, 10) == 4
+    assert clamp(15.0, 0.0, 10.0) == 10.0 && clamp(-5.0, 0.0, 10.0) == 0.0 && clamp(4.5, 0.0, 10.0) == 4.5
+    assert 17 % 5 == 2 && (-17) % 5 == -2
+
+    let x = 2.0
+    assert x^0 == 1.0 && x^1 == 2.0 && x^2 == 4.0 && x^3 == 8.0 && x^4 == 16.0 && x^5 == 32.0
+    assert abs(x^(-1) - 0.5) < 1e-12 && abs(x^(-2) - 0.25) < 1e-12 && abs(4.0^0.5 - 2.0) < 1e-12
+
+    // 2. TupleGetPtr + ObjVecLen + ObjVecGet (positive & negative indices, loop rebinding)
+    let nodes = [
+        Node { tag: "a", vals: [1.0, 2.0] },
+        Node { tag: "bc", vals: [3.0, 4.0, 5.0] },
+    ]
+    assert nodes.len() == 2
+    assert nodes[-1].tag == "bc"
+    var acc = 0.0
+    for nd in nodes {
+        let vs = nd.vals
+        acc += sum(vs) + nd.tag.len()
+    }
+    // (1+2+1) + (3+4+5+2) = 4 + 14 = 18
+    assert abs(acc - 18.0) < 1e-12
+
+    // 3. Destructured mat.shape() + non-aliasing & self-aliasing slice/scatter/extend
+    var M = [1.0, 2.0, 3.0; 4.0, 5.0, 6.0; 7.0, 8.0, 9.0]
+    let (mr, mc) = M.shape()
+    assert mr == 3 && mc == 3
+    let sub = M[0..2, 1..3]
+    M[1..3, 0..2] = sub
+    assert M[1, 0] == 2.0 && M[2, 1] == 6.0
+    M[0..2, 0..2] = M[1..3, 1..3]
+    assert M[0, 0] == 3.0 && M[1, 1] == 9.0
+    var v: Vec<float, ?> = [1.0, 2.0, 3.0]
+    v.extend(v)
+    assert v.len() == 6 && v[0] == 1.0 && v[3] == 1.0 && v[5] == 3.0
+
+    // 4. Fused reductions + broadcast comparisons + floor/ceil broadcast + cross
+    let a = [1.0, 2.0, 3.0, 4.0]
+    let b = [4.0, 3.0, 2.0, 1.0]
+    let sse = sum((a - b) .^ 2)
+    assert abs(sse - 20.0) < 1e-12
+    assert abs(min(a .+ 10.0) - 11.0) < 1e-12
+    assert abs(max(a * 3.0 .- 1.0) - 11.0) < 1e-12
+    let A = [1.0, -2.0; 3.0, 4.0]
+    assert abs(sum(A * 2.0) - 12.0) < 1e-12
+    assert abs(min(A .- 1.0) - (-3.0)) < 1e-12
+    assert abs(max(A .+ 5.0) - 9.0) < 1e-12
+
+    let mask = (a * 2.0 .- 5.0) .> 0.0
+    assert mask == [false, false, true, true]
+    assert abs(sum(a[mask]) - 7.0) < 1e-12
+    let fl = floor.([1.9, -1.1])
+    let cl = ceil.([1.1, -1.9])
+    assert fl == [1.0, -2.0] && cl == [2.0, -1.0]
+
+    let cr = cross([1.0, 2.0, 3.0], [4.0, 5.0, 6.0])
+    assert cr == [-3.0, 6.0, -3.0]
+
+    // 5. Empty reductions match runtime semantics
+    let empty: Vec<float, ?> = []
+    assert sum(empty) == 0.0
+
+    // 6. Forward-mode AD through branchless abs and expanded constant powers (x^3, x^2, x^-1)
+    // d/dx (2|x| + x^3 + x^2 + 1/x) = 2*sign(x) + 3x^2 + 2x - 1/x^2
+    // At x = -0.5: -2 + 0.75 - 1.0 - 4.0 = -6.25
+    let d1 = ad.deriv(ad_test_fn, -0.5)
+    assert abs(d1 - (-6.25)) < 1e-12
+    // At x = 2.0: 2 + 12 + 4 - 0.25 = 17.75
+    let d2 = ad.deriv(ad_test_fn, 2.0)
+    assert abs(d2 - 17.75) < 1e-12
+
+    acc + sse + d1 + d2
+}
+
+fn main() {
+    print("${run_all():.2f}")
+}
+"#;
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    let jit = compile_to_jit("inlined_mir_ops.sci", src).expect("should compile");
+    let got = jit.call_f64("run_all").unwrap();
+    // 18 + 20 - 6.25 + 17.75 = 49.50
+    assert!((got - 49.5).abs() < 1e-11, "got {got}");
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "expected zero RC leaks"
+    );
+
+    let out = compile_and_run_aot("inlined_mir_ops_aot", src, None, &[]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "49.50");
+}
+
+#[test]
+fn jit_inlined_traps_report_exact_errors_without_crashing() {
+    // 1. Inlined assert failure preserves exact error message
+    let assert_src = r#"
+fn boom() -> int {
+    assert 1 == 2, "custom boom"
+    42
+}
+"#;
+    let jit = compile_to_jit("assert_boom.sci", assert_src).expect("should compile");
+    let err = jit.call_i64("boom").expect_err("expected captured assertion error");
+    assert!(err.contains("SciScript assertion failed: custom boom"), "got {err}");
+
+    // 2. Inlined clamp invalid bounds preserves exact error message
+    let clamp_src = r#"
+fn boom_clamp() -> float {
+    clamp(5.0, 10.0, 2.0)
+}
+"#;
+    let jit2 = compile_to_jit("clamp_boom.sci", clamp_src).expect("should compile");
+    let err2 = jit2
+        .call_f64("boom_clamp")
+        .expect_err("expected captured clamp error");
+    assert!(err2.contains("clamp bounds invalid: lo > hi"), "got {err2}");
+
+    // 3. Inlined int clamp invalid bounds + fused reduction shape mismatch
+    let clamp_int_src = r#"
+fn boom_clamp_int() -> int {
+    clamp(5, 10, 2)
+}
+"#;
+    let jit3 = compile_to_jit("clamp_int_boom.sci", clamp_int_src).expect("should compile");
+    let err3 = jit3
+        .call_i64("boom_clamp_int")
+        .expect_err("expected captured int clamp error");
+    assert!(err3.contains("clamp bounds invalid: lo > hi"), "got {err3}");
+
+    let red_mismatch_src = r#"
+fn boom_reduce_mismatch() -> float {
+    let a: Vec<float, ?> = [1.0, 2.0]
+    let b: Vec<float, ?> = [1.0, 2.0, 3.0]
+    sum(a + b)
+}
+"#;
+    let jit3b =
+        compile_to_jit("reduce_mismatch.sci", red_mismatch_src).expect("should compile");
+    let err3b = jit3b
+        .call_f64("boom_reduce_mismatch")
+        .expect_err("expected captured shape mismatch error");
+    assert!(err3b.contains("length mismatch"), "got {err3b}");
+
+    // 4. Inlined integer remainder by zero fast-path trap
+    let rem_src = r#"
+fn boom_rem() -> int {
+    let z = 0
+    17 % z
+}
+"#;
+    let jit4 = compile_to_jit("rem_boom.sci", rem_src).expect("should compile");
+    let err4 = jit4
+        .call_i64("boom_rem")
+        .expect_err("expected captured rem-by-zero error");
+    assert!(err4.contains("integer remainder by zero"), "got {err4}");
+
+    // 5. Inlined ObjVecGet OOB trap
+    let oob_src = r#"
+fn boom_obj_oob() -> int {
+    let ss: Vec<str, ?> = ["hi", "there"]
+    var idx = 5
+    let s = ss[idx]
+    s.len()
+}
+"#;
+    let jit5 = compile_to_jit("obj_oob.sci", oob_src).expect("should compile");
+    let err5 = jit5
+        .call_i64("boom_obj_oob")
+        .expect_err("expected captured obj_vec OOB error");
+    assert!(err5.contains("out of bounds"), "got {err5}");
+}

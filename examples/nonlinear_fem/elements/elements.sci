@@ -48,7 +48,7 @@ impl ElementBehavior {
     pub fn section(self) -> ElementSection {
         match self {
             RectRigidBeam(width, height, _) | RectFlexBeam(_, _, width, height, _) =>
-                ElementSection.RectBeam(width, height)
+            ElementSection.RectBeam(width, height)
             PhysicalRigidTruss(A, _) | FlexTruss(_, A, _) => ElementSection.Truss(A)
             _ => ElementSection.NoSection
         }
@@ -69,7 +69,7 @@ impl ElementBehavior {
     pub fn stiffness_matrix(self, L0: float) -> Mat<float, ?, ?> {
         match self {
             RectFlexBeam(E, G, width, height, _) =>
-                beam_elements.rect_flex_beam_stiffness_matrix(E, G, width, height, L0)
+            beam_elements.rect_flex_beam_stiffness_matrix(E, G, width, height, L0)
             RigidBeam | RectRigidBeam(..) => beam_elements.rigid_beam_stiffness_matrix(L0)
             FlexTruss(E, A, _) => truss_elements.flex_truss_stiffness_matrix(E, A, L0)
             RigidTruss | PhysicalRigidTruss(..) => truss_elements.rigid_truss_stiffness_matrix(L0)
@@ -80,9 +80,9 @@ impl ElementBehavior {
     pub fn mass(self, L0: float) -> float {
         match self {
             RectRigidBeam(width, height, density) | RectFlexBeam(_, _, width, height, density) =>
-                beam_elements.rect_beam_mass(width, height, density, L0)
+            beam_elements.rect_beam_mass(width, height, density, L0)
             PhysicalRigidTruss(A, density) | FlexTruss(_, A, density) =>
-                truss_elements.truss_mass(A, density, L0)
+            truss_elements.truss_mass(A, density, L0)
             _ => 0.0
         }
     }

@@ -401,6 +401,8 @@ pub const SCI_MAT_ROWS_OFFSET: i32 = std::mem::offset_of!(SciMat, rows) as i32;
 pub const SCI_MAT_COLS_OFFSET: i32 = std::mem::offset_of!(SciMat, cols) as i32;
 pub const SCI_TUPLE_SLOTS_PTR_OFFSET: i32 = std::mem::offset_of!(SciTuple, slots_ptr) as i32;
 pub const SCI_TUPLE_LEN_OFFSET: i32 = std::mem::offset_of!(SciTuple, len) as i32;
+pub const SCI_OBJ_VEC_PTR_OFFSET: i32 = std::mem::offset_of!(SciObjVec, ptr) as i32;
+pub const SCI_OBJ_VEC_LEN_OFFSET: i32 = std::mem::offset_of!(SciObjVec, len) as i32;
 
 // ============================================================================
 // I/O & Assertions
@@ -1803,7 +1805,33 @@ pub extern "C" fn sci_mat_norm(m: *mut SciMat) -> f64 {
         sci_runtime_error("null matrix pointer in `norm`");
         return 0.0;
     }
-    unsafe { (*m).as_slice().iter().map(|x| x * x).sum::<f64>().sqrt() }
+    let s = unsafe { (*m).as_slice() };
+    let mut scale = 0.0_f64;
+    let mut sum_sq = 1.0_f64;
+    for &x in s {
+        let ax = x.abs();
+        if ax.is_nan() {
+            return f64::NAN;
+        }
+        if ax == 0.0 {
+            continue;
+        }
+        if scale < ax {
+            let r = scale / ax;
+            sum_sq = 1.0 + sum_sq * r * r;
+            scale = ax;
+        } else {
+            let r = ax / scale;
+            sum_sq += r * r;
+        }
+    }
+    if scale == 0.0 {
+        0.0
+    } else if scale.is_infinite() {
+        f64::INFINITY
+    } else {
+        scale * sum_sq.sqrt()
+    }
 }
 
 // ============================================================================
@@ -1933,9 +1961,16 @@ pub extern "C-unwind" fn sci_vec_extend(dst: *mut SciVec, src: *mut SciVec) {
         sci_runtime_error("null vector pointer in `extend`");
         return;
     }
-    let items: Vec<f64> = unsafe { (*src).as_slice().to_vec() };
-    unsafe {
-        (*dst).with_vec(|vec| vec.extend_from_slice(&items));
+    if dst == src {
+        let items: Vec<f64> = unsafe { (*src).as_slice().to_vec() };
+        unsafe {
+            (*dst).with_vec(|vec| vec.extend_from_slice(&items));
+        }
+    } else {
+        let items: &[f64] = unsafe { (*src).as_slice() };
+        unsafe {
+            (*dst).with_vec(|vec| vec.extend_from_slice(items));
+        }
     }
 }
 
@@ -2001,13 +2036,13 @@ pub extern "C-unwind" fn sci_vec_concat(vecs: *mut SciObjVec) -> *mut SciVec {
     }
     let list = unsafe { &*vecs };
     let mut total = 0usize;
-    for &p in &list.elems {
+    for &p in list.as_slice() {
         if !p.is_null() {
             total += unsafe { (*(p as *const SciVec)).as_slice().len() };
         }
     }
     let mut out = Vec::with_capacity(total);
-    for &p in &list.elems {
+    for &p in list.as_slice() {
         if !p.is_null() {
             out.extend_from_slice(unsafe { (*(p as *const SciVec)).as_slice() });
         }
@@ -2062,7 +2097,15 @@ pub extern "C-unwind" fn sci_vec_slice_set(
     let Some((lo, hi)) = resolve_range_checked(len, start, has_start, end, has_end, inclusive, "vector") else {
         return;
     };
-    let rhs_data: Vec<f64> = unsafe { (*rhs).as_slice().to_vec() };
+    let rhs_owned: Option<Vec<f64>> = if v == rhs {
+        Some(unsafe { (*rhs).as_slice().to_vec() })
+    } else {
+        None
+    };
+    let rhs_data: &[f64] = match &rhs_owned {
+        Some(buf) => buf.as_slice(),
+        None => unsafe { (*rhs).as_slice() },
+    };
     if rhs_data.len() != hi - lo {
         sci_runtime_error(&format!(
             "slice assignment length mismatch: target slice has length {}, RHS has length {}",
@@ -2072,8 +2115,12 @@ pub extern "C-unwind" fn sci_vec_slice_set(
         return;
     }
     let dst = unsafe { (*v).as_mut_slice() };
-    for (k, &rv) in rhs_data.iter().enumerate() {
-        dst[lo + k] = apply_assign_op(dst[lo + k], rv, op);
+    if op == 0 {
+        dst[lo..hi].copy_from_slice(rhs_data);
+    } else {
+        for (d, &rv) in dst[lo..hi].iter_mut().zip(rhs_data.iter()) {
+            *d = apply_assign_op(*d, rv, op);
+        }
     }
 }
 
@@ -2117,7 +2164,15 @@ pub extern "C-unwind" fn sci_vec_scatter(
     let Some(indices) = resolve_index_vec(idxs, len, "vector") else {
         return;
     };
-    let rhs_data: Vec<f64> = unsafe { (*rhs).as_slice().to_vec() };
+    let rhs_owned: Option<Vec<f64>> = if v == rhs {
+        Some(unsafe { (*rhs).as_slice().to_vec() })
+    } else {
+        None
+    };
+    let rhs_data: &[f64] = match &rhs_owned {
+        Some(buf) => buf.as_slice(),
+        None => unsafe { (*rhs).as_slice() },
+    };
     if rhs_data.len() != indices.len() {
         sci_runtime_error(&format!(
             "indexed assignment length mismatch: {} indices vs {} values",
@@ -2127,7 +2182,7 @@ pub extern "C-unwind" fn sci_vec_scatter(
         return;
     }
     let dst = unsafe { (*v).as_mut_slice() };
-    for (idx, rv) in indices.into_iter().zip(rhs_data) {
+    for (idx, &rv) in indices.into_iter().zip(rhs_data.iter()) {
         dst[idx] = apply_assign_op(dst[idx], rv, op);
     }
 }
@@ -2168,7 +2223,15 @@ pub extern "C-unwind" fn sci_vec_mask_set(
     let Some(indices) = resolve_mask_vec(mask, len, "vector") else {
         return;
     };
-    let rhs_data: Vec<f64> = unsafe { (*rhs).as_slice().to_vec() };
+    let rhs_owned: Option<Vec<f64>> = if v == rhs {
+        Some(unsafe { (*rhs).as_slice().to_vec() })
+    } else {
+        None
+    };
+    let rhs_data: &[f64] = match &rhs_owned {
+        Some(buf) => buf.as_slice(),
+        None => unsafe { (*rhs).as_slice() },
+    };
     if rhs_data.len() != indices.len() {
         sci_runtime_error(&format!(
             "mask assignment length mismatch: {} selected elements vs {} values",
@@ -2178,7 +2241,7 @@ pub extern "C-unwind" fn sci_vec_mask_set(
         return;
     }
     let dst = unsafe { (*v).as_mut_slice() };
-    for (idx, rv) in indices.into_iter().zip(rhs_data) {
+    for (idx, &rv) in indices.into_iter().zip(rhs_data.iter()) {
         dst[idx] = apply_assign_op(dst[idx], rv, op);
     }
 }
@@ -2347,10 +2410,11 @@ pub extern "C-unwind" fn sci_mat_submat_range(
     let nr = rhi - rlo;
     let nc = chi - clo;
     let mut out = vec![0.0; nr * nc];
+    let src = mat.as_slice();
     for c in 0..nc {
-        for r in 0..nr {
-            out[c * nr + r] = mat.get(rlo + r, clo + c);
-        }
+        let src_off = (clo + c) * mat.rows + rlo;
+        let dst_off = c * nr;
+        out[dst_off..dst_off + nr].copy_from_slice(&src[src_off..src_off + nr]);
     }
     SciMat::from_col_major(nr, nc, out)
 }
@@ -2401,7 +2465,8 @@ pub extern "C-unwind" fn sci_mat_col_range(
     let Some(ci) = resolve_idx_checked(col, mat.cols, "matrix column") else {
         return SciVec::from_vec(Vec::new());
     };
-    let out: Vec<f64> = (rlo..rhi).map(|r| mat.get(r, ci)).collect();
+    let col_off = ci * mat.rows;
+    let out = mat.as_slice()[col_off + rlo..col_off + rhi].to_vec();
     SciVec::from_vec(out)
 }
 
@@ -2434,19 +2499,39 @@ pub extern "C-unwind" fn sci_mat_submat_range_set(
     };
     let nr = rhi - rlo;
     let nc = chi - clo;
-    let (rrows, rcols, rdata) = unsafe { ((*rhs).rows, (*rhs).cols, (*rhs).as_slice().to_vec()) };
+    let (rrows, rcols) = unsafe { ((*rhs).rows, (*rhs).cols) };
     if rrows != nr || rcols != nc {
         sci_runtime_error(&format!(
             "submatrix assignment shape mismatch: target ({nr}, {nc}) vs RHS ({rrows}, {rcols})"
         ));
         return;
     }
-    let mat = unsafe { &mut *m };
-    let dst = mat.as_mut_slice();
-    for c in 0..nc {
-        for r in 0..nr {
-            let idx = (clo + c) * mrows + (rlo + r);
-            dst[idx] = apply_assign_op(dst[idx], rdata[c * nr + r], op);
+    let rhs_owned: Option<Vec<f64>> = if m == rhs {
+        Some(unsafe { (*rhs).as_slice().to_vec() })
+    } else {
+        None
+    };
+    let rdata: &[f64] = match &rhs_owned {
+        Some(buf) => buf.as_slice(),
+        None => unsafe { (*rhs).as_slice() },
+    };
+    let dst = unsafe { (*m).as_mut_slice() };
+    if op == 0 {
+        for c in 0..nc {
+            let dst_off = (clo + c) * mrows + rlo;
+            let src_off = c * nr;
+            dst[dst_off..dst_off + nr].copy_from_slice(&rdata[src_off..src_off + nr]);
+        }
+    } else {
+        for c in 0..nc {
+            let dst_off = (clo + c) * mrows + rlo;
+            let src_off = c * nr;
+            for (d, &rv) in dst[dst_off..dst_off + nr]
+                .iter_mut()
+                .zip(&rdata[src_off..src_off + nr])
+            {
+                *d = apply_assign_op(*d, rv, op);
+            }
         }
     }
 }
@@ -2511,7 +2596,7 @@ pub extern "C-unwind" fn sci_mat_row_range_set(
     let Some((clo, chi)) = resolve_range_checked(mcols, c0, has_c0, c1, has_c1, c_inc, "matrix column") else {
         return;
     };
-    let rdata = unsafe { (*rhs).as_slice().to_vec() };
+    let rdata = unsafe { (*rhs).as_slice() };
     if rdata.len() != chi - clo {
         sci_runtime_error(&format!(
             "matrix row assignment length mismatch: target {} vs RHS {}",
@@ -2521,7 +2606,7 @@ pub extern "C-unwind" fn sci_mat_row_range_set(
         return;
     }
     let dst = unsafe { (*m).as_mut_slice() };
-    for (k, rv) in rdata.into_iter().enumerate() {
+    for (k, &rv) in rdata.iter().enumerate() {
         let idx = (clo + k) * mrows + ri;
         dst[idx] = apply_assign_op(dst[idx], rv, op);
     }
@@ -2580,7 +2665,7 @@ pub extern "C-unwind" fn sci_mat_col_range_set(
     let Some(ci) = resolve_idx_checked(col, mcols, "matrix column") else {
         return;
     };
-    let rdata = unsafe { (*rhs).as_slice().to_vec() };
+    let rdata = unsafe { (*rhs).as_slice() };
     if rdata.len() != rhi - rlo {
         sci_runtime_error(&format!(
             "matrix column assignment length mismatch: target {} vs RHS {}",
@@ -2590,9 +2675,13 @@ pub extern "C-unwind" fn sci_mat_col_range_set(
         return;
     }
     let dst = unsafe { (*m).as_mut_slice() };
-    for (k, rv) in rdata.into_iter().enumerate() {
-        let idx = ci * mrows + (rlo + k);
-        dst[idx] = apply_assign_op(dst[idx], rv, op);
+    let col_off = ci * mrows;
+    if op == 0 {
+        dst[col_off + rlo..col_off + rhi].copy_from_slice(rdata);
+    } else {
+        for (d, &rv) in dst[col_off + rlo..col_off + rhi].iter_mut().zip(rdata.iter()) {
+            *d = apply_assign_op(*d, rv, op);
+        }
     }
 }
 
@@ -2715,18 +2804,29 @@ pub extern "C-unwind" fn sci_mat_scatter(
     };
     let nr = ridxs.len();
     let nc = cidxs.len();
-    let (rrows, rcols, rdata) = unsafe { ((*rhs).rows, (*rhs).cols, (*rhs).as_slice().to_vec()) };
+    let (rrows, rcols) = unsafe { ((*rhs).rows, (*rhs).cols) };
     if rrows != nr || rcols != nc {
         sci_runtime_error(&format!(
             "matrix indexed assignment shape mismatch: target ({nr}, {nc}) vs RHS ({rrows}, {rcols})"
         ));
         return;
     }
+    let rhs_owned: Option<Vec<f64>> = if m == rhs {
+        Some(unsafe { (*rhs).as_slice().to_vec() })
+    } else {
+        None
+    };
+    let rdata: &[f64] = match &rhs_owned {
+        Some(buf) => buf.as_slice(),
+        None => unsafe { (*rhs).as_slice() },
+    };
     let dst = unsafe { (*m).as_mut_slice() };
     for (cj, &c) in cidxs.iter().enumerate() {
+        let dst_col = c * mrows;
+        let src_col = cj * nr;
         for (ri, &r) in ridxs.iter().enumerate() {
-            let idx = c * mrows + r;
-            dst[idx] = apply_assign_op(dst[idx], rdata[cj * nr + ri], op);
+            let idx = dst_col + r;
+            dst[idx] = apply_assign_op(dst[idx], rdata[src_col + ri], op);
         }
     }
 }
@@ -2778,7 +2878,7 @@ pub extern "C-unwind" fn sci_mat_scatter_row(
     let Some(cidxs) = resolve_index_vec(cols, mcols, "matrix column") else {
         return;
     };
-    let rdata = unsafe { (*rhs).as_slice().to_vec() };
+    let rdata = unsafe { (*rhs).as_slice() };
     if rdata.len() != cidxs.len() {
         sci_runtime_error(&format!(
             "matrix row indexed assignment length mismatch: {} vs {}",
@@ -2788,7 +2888,7 @@ pub extern "C-unwind" fn sci_mat_scatter_row(
         return;
     }
     let dst = unsafe { (*m).as_mut_slice() };
-    for (c, rv) in cidxs.into_iter().zip(rdata) {
+    for (c, &rv) in cidxs.into_iter().zip(rdata.iter()) {
         let idx = c * mrows + ri;
         dst[idx] = apply_assign_op(dst[idx], rv, op);
     }
@@ -2839,7 +2939,7 @@ pub extern "C-unwind" fn sci_mat_scatter_col(
     let Some(ci) = resolve_idx_checked(col, mcols, "matrix column") else {
         return;
     };
-    let rdata = unsafe { (*rhs).as_slice().to_vec() };
+    let rdata = unsafe { (*rhs).as_slice() };
     if rdata.len() != ridxs.len() {
         sci_runtime_error(&format!(
             "matrix column indexed assignment length mismatch: {} vs {}",
@@ -2849,7 +2949,7 @@ pub extern "C-unwind" fn sci_mat_scatter_col(
         return;
     }
     let dst = unsafe { (*m).as_mut_slice() };
-    for (r, rv) in ridxs.into_iter().zip(rdata) {
+    for (r, &rv) in ridxs.into_iter().zip(rdata.iter()) {
         let idx = ci * mrows + r;
         dst[idx] = apply_assign_op(dst[idx], rv, op);
     }
@@ -2955,7 +3055,7 @@ pub extern "C-unwind" fn sci_mat_block_diag(blocks: *mut SciObjVec) -> *mut SciM
     let list = unsafe { &*blocks };
     let mut total_rows = 0usize;
     let mut total_cols = 0usize;
-    for &p in &list.elems {
+    for &p in list.as_slice() {
         if p.is_null() {
             sci_runtime_error("null matrix element in `block_diag`");
             return SciMat::from_col_major(0, 0, Vec::new());
@@ -2971,12 +3071,13 @@ pub extern "C-unwind" fn sci_mat_block_diag(blocks: *mut SciObjVec) -> *mut SciM
     let mut out = vec![0.0; total];
     let mut r_off = 0usize;
     let mut c_off = 0usize;
-    for &p in &list.elems {
+    for &p in list.as_slice() {
         let blk = unsafe { &*(p as *const SciMat) };
+        let bsrc = blk.as_slice();
         for c in 0..blk.cols {
-            for r in 0..blk.rows {
-                out[(c_off + c) * total_rows + (r_off + r)] = blk.get(r, c);
-            }
+            let dst_off = (c_off + c) * total_rows + r_off;
+            let src_off = c * blk.rows;
+            out[dst_off..dst_off + blk.rows].copy_from_slice(&bsrc[src_off..src_off + blk.rows]);
         }
         r_off += blk.rows;
         c_off += blk.cols;
@@ -2991,13 +3092,14 @@ pub extern "C-unwind" fn sci_mat_vstack(mats: *mut SciObjVec) -> *mut SciMat {
         return SciMat::from_col_major(0, 0, Vec::new());
     }
     let list = unsafe { &*mats };
-    if list.elems.is_empty() {
+    let elems = list.as_slice();
+    if elems.is_empty() {
         return SciMat::from_col_major(0, 0, Vec::new());
     }
-    let first = unsafe { &*(list.elems[0] as *const SciMat) };
+    let first = unsafe { &*(elems[0] as *const SciMat) };
     let cols = first.cols;
     let mut total_rows = 0usize;
-    for &p in &list.elems {
+    for &p in elems {
         if p.is_null() {
             sci_runtime_error("null matrix element in `vstack`");
             return SciMat::from_col_major(0, 0, Vec::new());
@@ -3014,12 +3116,13 @@ pub extern "C-unwind" fn sci_mat_vstack(mats: *mut SciObjVec) -> *mut SciMat {
     }
     let mut out = vec![0.0; total_rows * cols];
     let mut r_off = 0usize;
-    for &p in &list.elems {
+    for &p in elems {
         let m = unsafe { &*(p as *const SciMat) };
+        let msrc = m.as_slice();
         for c in 0..cols {
-            for r in 0..m.rows {
-                out[c * total_rows + (r_off + r)] = m.get(r, c);
-            }
+            let dst_off = c * total_rows + r_off;
+            let src_off = c * m.rows;
+            out[dst_off..dst_off + m.rows].copy_from_slice(&msrc[src_off..src_off + m.rows]);
         }
         r_off += m.rows;
     }
@@ -3033,13 +3136,14 @@ pub extern "C-unwind" fn sci_mat_hstack(mats: *mut SciObjVec) -> *mut SciMat {
         return SciMat::from_col_major(0, 0, Vec::new());
     }
     let list = unsafe { &*mats };
-    if list.elems.is_empty() {
+    let elems = list.as_slice();
+    if elems.is_empty() {
         return SciMat::from_col_major(0, 0, Vec::new());
     }
-    let first = unsafe { &*(list.elems[0] as *const SciMat) };
+    let first = unsafe { &*(elems[0] as *const SciMat) };
     let rows = first.rows;
     let mut total_cols = 0usize;
-    for &p in &list.elems {
+    for &p in elems {
         if p.is_null() {
             sci_runtime_error("null matrix element in `hstack`");
             return SciMat::from_col_major(0, 0, Vec::new());
@@ -3056,13 +3160,11 @@ pub extern "C-unwind" fn sci_mat_hstack(mats: *mut SciObjVec) -> *mut SciMat {
     }
     let mut out = vec![0.0; rows * total_cols];
     let mut c_off = 0usize;
-    for &p in &list.elems {
+    for &p in elems {
         let m = unsafe { &*(p as *const SciMat) };
-        for c in 0..m.cols {
-            for r in 0..rows {
-                out[(c_off + c) * rows + r] = m.get(r, c);
-            }
-        }
+        let msrc = m.as_slice();
+        let dst_off = c_off * rows;
+        out[dst_off..dst_off + msrc.len()].copy_from_slice(msrc);
         c_off += m.cols;
     }
     SciMat::from_col_major(rows, total_cols, out)
@@ -3075,14 +3177,26 @@ pub extern "C-unwind" fn sci_mat_hstack(mats: *mut SciObjVec) -> *mut SciMat {
 #[repr(C)]
 pub struct SciObjVec {
     hdr: RcHeader,
-    elems: Vec<*mut u8>,
+    ptr: *mut *mut u8,
+    len: usize,
+    cap: usize,
     is_rc: bool,
+}
+
+impl Drop for SciObjVec {
+    fn drop(&mut self) {
+        if self.cap > 0 {
+            unsafe {
+                drop(Vec::from_raw_parts(self.ptr, self.len, self.cap));
+            }
+        }
+    }
 }
 
 unsafe extern "C" fn sci_obj_vec_drop(hdr: *mut RcHeader) {
     let v = unsafe { Box::from_raw(hdr as *mut SciObjVec) };
     if v.is_rc {
-        for &p in &v.elems {
+        for &p in v.as_slice() {
             sci_release(p);
         }
     }
@@ -3090,34 +3204,28 @@ unsafe extern "C" fn sci_obj_vec_drop(hdr: *mut RcHeader) {
 
 unsafe extern "C" fn sci_obj_vec_copy_hdr(hdr: *mut RcHeader) -> *mut RcHeader {
     let src = unsafe { &*(hdr as *const SciObjVec) };
+    let elems = src.as_slice();
     if src.is_rc {
-        for &p in &src.elems {
+        for &p in elems {
             sci_retain(p);
         }
     }
-    Box::into_raw(Box::new(SciObjVec {
-        hdr: RcHeader::new(sci_obj_vec_drop, sci_obj_vec_copy_hdr, sci_obj_vec_deepcopy_hdr),
-        elems: src.elems.clone(),
-        is_rc: src.is_rc,
-    })) as *mut RcHeader
+    SciObjVec::from_elems(elems.to_vec(), src.is_rc) as *mut RcHeader
 }
 
 unsafe extern "C" fn sci_obj_vec_deepcopy_hdr(hdr: *mut RcHeader) -> *mut RcHeader {
     let src = unsafe { &*(hdr as *const SciObjVec) };
-    let n = src.elems.len();
-    let dst_ptr = Box::into_raw(Box::new(SciObjVec {
-        hdr: RcHeader::new(sci_obj_vec_drop, sci_obj_vec_copy_hdr, sci_obj_vec_deepcopy_hdr),
-        elems: vec![std::ptr::null_mut(); n],
-        is_rc: src.is_rc,
-    }));
+    let src_slice = src.as_slice();
+    let n = src_slice.len();
+    let dst_ptr = SciObjVec::from_elems(vec![std::ptr::null_mut(); n], src.is_rc);
     memo_insert(hdr, dst_ptr as *mut RcHeader);
-    let dst = unsafe { &mut *dst_ptr };
+    let dst_slice = unsafe { (*dst_ptr).as_mut_slice() };
     for i in 0..n {
-        let p = src.elems[i];
+        let p = src_slice[i];
         if src.is_rc && !p.is_null() {
-            dst.elems[i] = unsafe { deepcopy_inner(p as *mut RcHeader) as *mut u8 };
+            dst_slice[i] = unsafe { deepcopy_inner(p as *mut RcHeader) as *mut u8 };
         } else {
-            dst.elems[i] = p;
+            dst_slice[i] = p;
         }
     }
     dst_ptr as *mut RcHeader
@@ -3125,11 +3233,49 @@ unsafe extern "C" fn sci_obj_vec_deepcopy_hdr(hdr: *mut RcHeader) -> *mut RcHead
 
 impl SciObjVec {
     fn from_elems(elems: Vec<*mut u8>, is_rc: bool) -> *mut Self {
+        let mut md = std::mem::ManuallyDrop::new(elems);
+        let ptr = md.as_mut_ptr();
+        let len = md.len();
+        let cap = md.capacity();
         Box::into_raw(Box::new(Self {
             hdr: RcHeader::new(sci_obj_vec_drop, sci_obj_vec_copy_hdr, sci_obj_vec_deepcopy_hdr),
-            elems,
+            ptr,
+            len,
+            cap,
             is_rc,
         }))
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[*mut u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [*mut u8] {
+        if self.len == 0 {
+            &mut []
+        } else {
+            unsafe { slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
+    }
+
+    pub fn with_vec<R>(&mut self, f: impl FnOnce(&mut Vec<*mut u8>) -> R) -> R {
+        let mut v = if self.cap == 0 {
+            Vec::new()
+        } else {
+            unsafe { Vec::from_raw_parts(self.ptr, self.len, self.cap) }
+        };
+        let res = f(&mut v);
+        let mut md = std::mem::ManuallyDrop::new(v);
+        self.ptr = md.as_mut_ptr();
+        self.len = md.len();
+        self.cap = md.capacity();
+        res
     }
 }
 
@@ -3147,7 +3293,7 @@ pub extern "C" fn sci_obj_vec_len(v: *mut SciObjVec) -> i64 {
         sci_runtime_error("null vector pointer in `len`");
         return 0;
     }
-    unsafe { (*v).elems.len() as i64 }
+    unsafe { (*v).len as i64 }
 }
 
 #[unsafe(no_mangle)]
@@ -3157,10 +3303,11 @@ pub extern "C-unwind" fn sci_obj_vec_get(v: *mut SciObjVec, idx: i64) -> *mut u8
         return std::ptr::null_mut();
     }
     let vec = unsafe { &*v };
-    let Some(i) = resolve_idx_checked(idx, vec.elems.len(), "vector") else {
+    let elems = vec.as_slice();
+    let Some(i) = resolve_idx_checked(idx, elems.len(), "vector") else {
         return std::ptr::null_mut();
     };
-    let p = vec.elems[i];
+    let p = elems[i];
     if vec.is_rc {
         sci_retain(p);
     }
@@ -3174,15 +3321,17 @@ pub extern "C-unwind" fn sci_obj_vec_set(v: *mut SciObjVec, idx: i64, val: *mut 
         return;
     }
     let vec = unsafe { &mut *v };
-    let Some(i) = resolve_idx_checked(idx, vec.elems.len(), "vector") else {
+    let is_rc = vec.is_rc;
+    let elems = vec.as_mut_slice();
+    let Some(i) = resolve_idx_checked(idx, elems.len(), "vector") else {
         return;
     };
-    if vec.is_rc {
+    if is_rc {
         sci_retain(val);
-        let old = vec.elems[i];
+        let old = elems[i];
         sci_release(old);
     }
-    vec.elems[i] = val;
+    elems[i] = val;
 }
 
 #[unsafe(no_mangle)]
@@ -3195,7 +3344,7 @@ pub extern "C" fn sci_obj_vec_push(v: *mut SciObjVec, val: *mut u8) {
     if vec.is_rc {
         sci_retain(val);
     }
-    vec.elems.push(val);
+    vec.with_vec(|elems| elems.push(val));
 }
 
 #[unsafe(no_mangle)]
@@ -3212,7 +3361,8 @@ pub extern "C-unwind" fn sci_obj_vec_slice(
         return SciObjVec::from_elems(Vec::new(), true);
     }
     let vec = unsafe { &*v };
-    let len = vec.elems.len() as i64;
+    let elems = vec.as_slice();
+    let len = elems.len() as i64;
     let lo = if has_start != 0 {
         if start < 0 { len + start } else { start }
     } else {
@@ -3232,7 +3382,7 @@ pub extern "C-unwind" fn sci_obj_vec_slice(
         ));
         return SciObjVec::from_elems(Vec::new(), vec.is_rc);
     }
-    let sub = vec.elems[lo as usize..hi as usize].to_vec();
+    let sub = elems[lo as usize..hi as usize].to_vec();
     if vec.is_rc {
         for &p in &sub {
             sci_retain(p);
@@ -3249,9 +3399,10 @@ pub extern "C-unwind" fn sci_obj_vec_pop(v: *mut SciObjVec) -> *mut SciTuple {
         return opt;
     }
     let vec = unsafe { &mut *v };
-    if let Some(p) = vec.elems.pop() {
+    let is_rc = vec.is_rc;
+    if let Some(p) = vec.with_vec(|elems| elems.pop()) {
         sci_tuple_set_i64(opt, 0, 1);
-        if vec.is_rc {
+        if is_rc {
             sci_tuple_set_ptr(opt, 1, p);
             sci_release(p);
         } else {
@@ -3269,14 +3420,22 @@ pub extern "C-unwind" fn sci_obj_vec_extend(dst: *mut SciObjVec, src: *mut SciOb
         sci_runtime_error("null vector pointer in `extend`");
         return;
     }
-    let items: Vec<*mut u8> = unsafe { (*src).elems.clone() };
+    let owned: Option<Vec<*mut u8>> = if dst == src {
+        Some(unsafe { (*src).as_slice().to_vec() })
+    } else {
+        None
+    };
+    let items: &[*mut u8] = match &owned {
+        Some(buf) => buf.as_slice(),
+        None => unsafe { (*src).as_slice() },
+    };
     let dvec = unsafe { &mut *dst };
     if dvec.is_rc {
-        for &p in &items {
+        for &p in items {
             sci_retain(p);
         }
     }
-    dvec.elems.extend_from_slice(&items);
+    dvec.with_vec(|elems| elems.extend_from_slice(items));
 }
 
 #[unsafe(no_mangle)]
@@ -3287,11 +3446,11 @@ pub extern "C-unwind" fn sci_obj_vec_clear(v: *mut SciObjVec) {
     }
     let vec = unsafe { &mut *v };
     if vec.is_rc {
-        for &p in &vec.elems {
+        for &p in vec.as_slice() {
             sci_release(p);
         }
     }
-    vec.elems.clear();
+    vec.with_vec(|elems| elems.clear());
 }
 
 #[unsafe(no_mangle)]
@@ -3301,7 +3460,7 @@ pub extern "C-unwind" fn sci_obj_vec_insert(v: *mut SciObjVec, idx: i64, val: *m
         return;
     }
     let vec = unsafe { &mut *v };
-    let len = vec.elems.len();
+    let len = vec.len;
     let pos = if idx < 0 { len as i64 + idx } else { idx };
     if pos < 0 || (pos as usize) > len {
         sci_runtime_error(&format!(
@@ -3312,7 +3471,7 @@ pub extern "C-unwind" fn sci_obj_vec_insert(v: *mut SciObjVec, idx: i64, val: *m
     if vec.is_rc {
         sci_retain(val);
     }
-    vec.elems.insert(pos as usize, val);
+    vec.with_vec(|elems| elems.insert(pos as usize, val));
 }
 
 #[unsafe(no_mangle)]
@@ -3322,11 +3481,11 @@ pub extern "C-unwind" fn sci_obj_vec_remove(v: *mut SciObjVec, idx: i64) -> *mut
         return std::ptr::null_mut();
     }
     let vec = unsafe { &mut *v };
-    let Some(pos) = resolve_idx_checked(idx, vec.elems.len(), "vector") else {
+    let Some(pos) = resolve_idx_checked(idx, vec.len, "vector") else {
         return std::ptr::null_mut();
     };
     // Removing transfers the vector's owned (+1) reference directly to the caller!
-    vec.elems.remove(pos)
+    vec.with_vec(|elems| elems.remove(pos))
 }
 
 #[unsafe(no_mangle)]
@@ -3336,7 +3495,7 @@ pub extern "C-unwind" fn sci_obj_vec_reverse(v: *mut SciObjVec) {
         return;
     }
     unsafe {
-        (*v).elems.reverse();
+        (*v).as_mut_slice().reverse();
     }
 }
 
@@ -3348,11 +3507,17 @@ pub extern "C-unwind" fn sci_obj_vec_concat(vecs: *mut SciObjVec, elem_is_rc: i8
         return SciObjVec::from_elems(Vec::new(), is_rc);
     }
     let list = unsafe { &*vecs };
-    let mut out = Vec::new();
-    for &p in &list.elems {
+    let mut total = 0usize;
+    for &p in list.as_slice() {
+        if !p.is_null() {
+            total += unsafe { (*(p as *const SciObjVec)).len };
+        }
+    }
+    let mut out = Vec::with_capacity(total);
+    for &p in list.as_slice() {
         if !p.is_null() {
             let sub = unsafe { &*(p as *const SciObjVec) };
-            for &elem in &sub.elems {
+            for &elem in sub.as_slice() {
                 if is_rc {
                     sci_retain(elem);
                 }
@@ -3370,12 +3535,13 @@ pub extern "C-unwind" fn sci_obj_vec_gather(v: *mut SciObjVec, idxs: *mut SciVec
         return SciObjVec::from_elems(Vec::new(), true);
     }
     let vec = unsafe { &*v };
-    let Some(indices) = resolve_index_vec(idxs, vec.elems.len(), "vector") else {
+    let elems = vec.as_slice();
+    let Some(indices) = resolve_index_vec(idxs, elems.len(), "vector") else {
         return SciObjVec::from_elems(Vec::new(), vec.is_rc);
     };
     let mut out = Vec::with_capacity(indices.len());
     for i in indices {
-        let p = vec.elems[i];
+        let p = elems[i];
         if vec.is_rc {
             sci_retain(p);
         }
@@ -3391,12 +3557,13 @@ pub extern "C-unwind" fn sci_obj_vec_mask_get(v: *mut SciObjVec, mask: *mut SciV
         return SciObjVec::from_elems(Vec::new(), true);
     }
     let vec = unsafe { &*v };
-    let Some(indices) = resolve_mask_vec(mask, vec.elems.len(), "vector") else {
+    let elems = vec.as_slice();
+    let Some(indices) = resolve_mask_vec(mask, elems.len(), "vector") else {
         return SciObjVec::from_elems(Vec::new(), vec.is_rc);
     };
     let mut out = Vec::with_capacity(indices.len());
     for i in indices {
-        let p = vec.elems[i];
+        let p = elems[i];
         if vec.is_rc {
             sci_retain(p);
         }
@@ -3419,11 +3586,19 @@ pub extern "C-unwind" fn sci_obj_vec_slice_set(
         sci_runtime_error("null vector pointer in slice assignment");
         return;
     }
-    let len = unsafe { (*v).elems.len() };
+    let len = unsafe { (*v).len };
     let Some((lo, hi)) = resolve_range_checked(len, start, has_start, end, has_end, inclusive, "vector") else {
         return;
     };
-    let rhs_elems: Vec<*mut u8> = unsafe { (*rhs).elems.clone() };
+    let rhs_owned: Option<Vec<*mut u8>> = if v == rhs {
+        Some(unsafe { (*rhs).as_slice().to_vec() })
+    } else {
+        None
+    };
+    let rhs_elems: &[*mut u8] = match &rhs_owned {
+        Some(buf) => buf.as_slice(),
+        None => unsafe { (*rhs).as_slice() },
+    };
     if rhs_elems.len() != hi - lo {
         sci_runtime_error(&format!(
             "slice assignment length mismatch: target slice has length {}, RHS has length {}",
@@ -3433,15 +3608,17 @@ pub extern "C-unwind" fn sci_obj_vec_slice_set(
         return;
     }
     let dst = unsafe { &mut *v };
-    for (k, p) in rhs_elems.into_iter().enumerate() {
-        if dst.is_rc {
+    let is_rc = dst.is_rc;
+    let dst_elems = dst.as_mut_slice();
+    if is_rc {
+        for (k, &p) in rhs_elems.iter().enumerate() {
             sci_retain(p);
-            let old = dst.elems[lo + k];
-            dst.elems[lo + k] = p;
+            let old = dst_elems[lo + k];
+            dst_elems[lo + k] = p;
             sci_release(old);
-        } else {
-            dst.elems[lo + k] = p;
         }
+    } else {
+        dst_elems[lo..hi].copy_from_slice(rhs_elems);
     }
 }
 
@@ -3455,11 +3632,19 @@ pub extern "C-unwind" fn sci_obj_vec_scatter(
         sci_runtime_error("null vector pointer in indexed assignment");
         return;
     }
-    let len = unsafe { (*v).elems.len() };
+    let len = unsafe { (*v).len };
     let Some(indices) = resolve_index_vec(idxs, len, "vector") else {
         return;
     };
-    let rhs_elems: Vec<*mut u8> = unsafe { (*rhs).elems.clone() };
+    let rhs_owned: Option<Vec<*mut u8>> = if v == rhs {
+        Some(unsafe { (*rhs).as_slice().to_vec() })
+    } else {
+        None
+    };
+    let rhs_elems: &[*mut u8] = match &rhs_owned {
+        Some(buf) => buf.as_slice(),
+        None => unsafe { (*rhs).as_slice() },
+    };
     if rhs_elems.len() != indices.len() {
         sci_runtime_error(&format!(
             "indexed assignment length mismatch: {} indices vs {} values",
@@ -3469,14 +3654,16 @@ pub extern "C-unwind" fn sci_obj_vec_scatter(
         return;
     }
     let dst = unsafe { &mut *v };
-    for (idx, p) in indices.into_iter().zip(rhs_elems) {
-        if dst.is_rc {
+    let is_rc = dst.is_rc;
+    let dst_elems = dst.as_mut_slice();
+    for (idx, &p) in indices.into_iter().zip(rhs_elems.iter()) {
+        if is_rc {
             sci_retain(p);
-            let old = dst.elems[idx];
-            dst.elems[idx] = p;
+            let old = dst_elems[idx];
+            dst_elems[idx] = p;
             sci_release(old);
         } else {
-            dst.elems[idx] = p;
+            dst_elems[idx] = p;
         }
     }
 }
@@ -3491,11 +3678,19 @@ pub extern "C-unwind" fn sci_obj_vec_mask_set(
         sci_runtime_error("null vector pointer in mask assignment");
         return;
     }
-    let len = unsafe { (*v).elems.len() };
+    let len = unsafe { (*v).len };
     let Some(indices) = resolve_mask_vec(mask, len, "vector") else {
         return;
     };
-    let rhs_elems: Vec<*mut u8> = unsafe { (*rhs).elems.clone() };
+    let rhs_owned: Option<Vec<*mut u8>> = if v == rhs {
+        Some(unsafe { (*rhs).as_slice().to_vec() })
+    } else {
+        None
+    };
+    let rhs_elems: &[*mut u8] = match &rhs_owned {
+        Some(buf) => buf.as_slice(),
+        None => unsafe { (*rhs).as_slice() },
+    };
     if rhs_elems.len() != indices.len() {
         sci_runtime_error(&format!(
             "mask assignment length mismatch: {} selected elements vs {} values",
@@ -3505,14 +3700,16 @@ pub extern "C-unwind" fn sci_obj_vec_mask_set(
         return;
     }
     let dst = unsafe { &mut *v };
-    for (idx, p) in indices.into_iter().zip(rhs_elems) {
-        if dst.is_rc {
+    let is_rc = dst.is_rc;
+    let dst_elems = dst.as_mut_slice();
+    for (idx, &p) in indices.into_iter().zip(rhs_elems.iter()) {
+        if is_rc {
             sci_retain(p);
-            let old = dst.elems[idx];
-            dst.elems[idx] = p;
+            let old = dst_elems[idx];
+            dst_elems[idx] = p;
             sci_release(old);
         } else {
-            dst.elems[idx] = p;
+            dst_elems[idx] = p;
         }
     }
 }
@@ -3531,19 +3728,18 @@ pub extern "C-unwind" fn sci_str_vec_add(a: *mut SciObjVec, b: *mut SciObjVec) -
         sci_runtime_error("null string vector pointer in `+`");
         return SciObjVec::from_elems(Vec::new(), true);
     }
-    let (va, vb) = unsafe { (&*a, &*b) };
-    if va.elems.len() != vb.elems.len() {
+    let (va, vb) = unsafe { ((*a).as_slice(), (*b).as_slice()) };
+    if va.len() != vb.len() {
         sci_runtime_error(&format!(
             "string vector add length mismatch: {} vs {}",
-            va.elems.len(),
-            vb.elems.len()
+            va.len(),
+            vb.len()
         ));
         return SciObjVec::from_elems(Vec::new(), true);
     }
     let out: Vec<*mut u8> = va
-        .elems
         .iter()
-        .zip(&vb.elems)
+        .zip(vb.iter())
         .map(|(&pa, &pb)| {
             let sa = unsafe { obj_as_str(pa) };
             let sb = unsafe { obj_as_str(pb) };
@@ -3562,10 +3758,9 @@ pub extern "C" fn sci_str_vec_add_scalar(v: *mut SciObjVec, s: *mut SciStr) -> *
         sci_runtime_error("null string vector pointer in `.+`");
         return SciObjVec::from_elems(Vec::new(), true);
     }
-    let vec = unsafe { &*v };
+    let vec = unsafe { (*v).as_slice() };
     let suffix = if s.is_null() { "" } else { unsafe { (&*s).as_str() } };
     let out: Vec<*mut u8> = vec
-        .elems
         .iter()
         .map(|&p| {
             let sa = unsafe { obj_as_str(p) };
@@ -3584,10 +3779,9 @@ pub extern "C" fn sci_str_vec_prepend_scalar(s: *mut SciStr, v: *mut SciObjVec) 
         sci_runtime_error("null string vector pointer in `.+`");
         return SciObjVec::from_elems(Vec::new(), true);
     }
-    let vec = unsafe { &*v };
+    let vec = unsafe { (*v).as_slice() };
     let prefix = if s.is_null() { "" } else { unsafe { (&*s).as_str() } };
     let out: Vec<*mut u8> = vec
-        .elems
         .iter()
         .map(|&p| {
             let sb = unsafe { obj_as_str(p) };
@@ -3605,11 +3799,11 @@ pub extern "C" fn sci_str_vec_eq(a: *mut SciObjVec, b: *mut SciObjVec) -> i8 {
     if a.is_null() || b.is_null() {
         return i8::from(a.is_null() && b.is_null());
     }
-    let (va, vb) = unsafe { (&*a, &*b) };
-    if va.elems.len() != vb.elems.len() {
+    let (va, vb) = unsafe { ((*a).as_slice(), (*b).as_slice()) };
+    if va.len() != vb.len() {
         return 0;
     }
-    for (&pa, &pb) in va.elems.iter().zip(&vb.elems) {
+    for (&pa, &pb) in va.iter().zip(vb.iter()) {
         if unsafe { obj_as_str(pa) != obj_as_str(pb) } {
             return 0;
         }
@@ -3622,8 +3816,8 @@ pub extern "C" fn sci_obj_vec_eq(a: *mut SciObjVec, b: *mut SciObjVec) -> i8 {
     if a.is_null() || b.is_null() {
         return i8::from(a.is_null() && b.is_null());
     }
-    let (va, vb) = unsafe { (&*a, &*b) };
-    i8::from(va.elems == vb.elems)
+    let (va, vb) = unsafe { ((*a).as_slice(), (*b).as_slice()) };
+    i8::from(va == vb)
 }
 
 #[unsafe(no_mangle)]
@@ -3632,9 +3826,9 @@ pub extern "C" fn sci_print_str_vec(ptr: *mut SciObjVec) {
         print!("[]");
         return;
     }
-    let v = unsafe { &*ptr };
+    let v = unsafe { (*ptr).as_slice() };
     print!("[");
-    for (i, &p) in v.elems.iter().enumerate() {
+    for (i, &p) in v.iter().enumerate() {
         if i > 0 {
             print!(", ");
         }
@@ -3649,9 +3843,9 @@ pub extern "C" fn sci_str_from_str_vec(ptr: *mut SciObjVec) -> *mut SciStr {
     if ptr.is_null() {
         return SciStr::from_string("[]".to_owned());
     }
-    let v = unsafe { &*ptr };
+    let v = unsafe { (*ptr).as_slice() };
     let mut out = String::from("[");
-    for (i, &p) in v.elems.iter().enumerate() {
+    for (i, &p) in v.iter().enumerate() {
         if i > 0 {
             out.push_str(", ");
         }
@@ -3670,7 +3864,7 @@ pub extern "C" fn sci_print_obj_vec(ptr: *mut SciObjVec) {
         return;
     }
     let v = unsafe { &*ptr };
-    print!("[<{} item(s)>]", v.elems.len());
+    print!("[<{} item(s)>]", v.len);
 }
 
 #[unsafe(no_mangle)]
@@ -3679,7 +3873,7 @@ pub extern "C" fn sci_str_from_obj_vec(ptr: *mut SciObjVec) -> *mut SciStr {
         return SciStr::from_string("[]".to_owned());
     }
     let v = unsafe { &*ptr };
-    SciStr::from_string(format!("[<{} item(s)>]", v.elems.len()))
+    SciStr::from_string(format!("[<{} item(s)>]", v.len))
 }
 
 // ============================================================================

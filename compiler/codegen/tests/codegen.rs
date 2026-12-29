@@ -447,3 +447,144 @@ fn jit_and_object_inline_vec_mat_tuple_rc_and_check_eq_ops() {
     let obj = compile_object(&mir).expect("AOT object emission for inline ops");
     assert!(obj.len() > 128);
 }
+
+#[test]
+fn jit_and_object_new_inline_scalar_objvec_and_tuple_ptr_ops() {
+    // Exercises Floor, Ceil, IMin, IMax, FMin, FMax, Select, IDiv/IRem fast paths,
+    // ObjVecLen, ObjVecGet (with inline Retain), and TupleGetPtr (with inline Retain).
+    let f = MirFunction {
+        name: "exercise_new_inline".into(),
+        params: vec![],
+        ret_ty: MirTy::F64,
+        locals: vec![
+            MirTy::F64,  // 0: 2.7
+            MirTy::F64,  // 1: -1.2
+            MirTy::F64,  // 2: floor(2.7) = 2.0
+            MirTy::F64,  // 3: ceil(-1.2) = -1.0
+            MirTy::F64,  // 4: fmin(2.0, -1.0) = -1.0
+            MirTy::F64,  // 5: fmax(2.0, -1.0) = 2.0
+            MirTy::I64,  // 6: 17
+            MirTy::I64,  // 7: 5
+            MirTy::I64,  // 8: imin(17, 5) = 5
+            MirTy::I64,  // 9: imax(17, 5) = 17
+            MirTy::I64,  // 10: 17 / 5 = 3
+            MirTy::I64,  // 11: 17 % 5 = 2
+            MirTy::Bool, // 12: true
+            MirTy::F64,  // 13: select(true, 10.0, 99.0) = 10.0
+            MirTy::F64,  // 14: 10.0
+            MirTy::F64,  // 15: 99.0
+            MirTy::Ptr,  // 16: inner vec(2)
+            MirTy::Ptr,  // 17: tup(1) holding inner vec
+            MirTy::Ptr,  // 18: TupleGetPtr(tup, 0)
+            MirTy::Ptr,  // 19: obj_vec(1) holding inner vec
+            MirTy::I64,  // 20: ObjVecLen(obj_vec) = 1
+            MirTy::Ptr,  // 21: ObjVecGet(obj_vec, 0, is_rc=true)
+            MirTy::I64,  // 22: 0
+            MirTy::I64,  // 23: 1
+            MirTy::I64,  // 24: 2
+            MirTy::I64,  // 25: VecLen(21) = 2
+            MirTy::I64,  // 26: VecLen(18) = 2
+            MirTy::F64,  // 27: accumulator
+            MirTy::F64,  // 28: tmp float
+        ],
+        blocks: vec![MirBlock {
+            id: BlockId(0),
+            insts: vec![
+                MirInst::ConstFloat { dst: LocalId(0), val: 2.7 },
+                MirInst::ConstFloat { dst: LocalId(1), val: -1.2 },
+                MirInst::Unary { dst: LocalId(2), op: MirUnaryOp::Floor, src: LocalId(0) },
+                MirInst::Unary { dst: LocalId(3), op: MirUnaryOp::Ceil, src: LocalId(1) },
+                MirInst::Binary { dst: LocalId(4), op: MirBinOp::FMin, lhs: LocalId(2), rhs: LocalId(3) },
+                MirInst::Binary { dst: LocalId(5), op: MirBinOp::FMax, lhs: LocalId(2), rhs: LocalId(3) },
+                MirInst::ConstInt { dst: LocalId(6), val: 17 },
+                MirInst::ConstInt { dst: LocalId(7), val: 5 },
+                MirInst::Binary { dst: LocalId(8), op: MirBinOp::IMin, lhs: LocalId(6), rhs: LocalId(7) },
+                MirInst::Binary { dst: LocalId(9), op: MirBinOp::IMax, lhs: LocalId(6), rhs: LocalId(7) },
+                MirInst::Binary { dst: LocalId(10), op: MirBinOp::IDiv, lhs: LocalId(6), rhs: LocalId(7) },
+                MirInst::Binary { dst: LocalId(11), op: MirBinOp::IRem, lhs: LocalId(6), rhs: LocalId(7) },
+                MirInst::ConstBool { dst: LocalId(12), val: true },
+                MirInst::ConstFloat { dst: LocalId(14), val: 10.0 },
+                MirInst::ConstFloat { dst: LocalId(15), val: 99.0 },
+                MirInst::Select { dst: LocalId(13), cond: LocalId(12), then_val: LocalId(14), else_val: LocalId(15) },
+                MirInst::ConstInt { dst: LocalId(22), val: 0 },
+                MirInst::ConstInt { dst: LocalId(23), val: 1 },
+                MirInst::ConstInt { dst: LocalId(24), val: 2 },
+                // inner vec(2)
+                MirInst::RuntimeCall {
+                    dst: Some(LocalId(16)),
+                    symbol: "sci_vec_new".into(),
+                    args: vec![LocalId(24)],
+                    ret_ty: MirTy::Ptr,
+                },
+                // tup(1) with inner vec stored at slot 0, then loaded via TupleGetPtr
+                MirInst::RuntimeCall {
+                    dst: Some(LocalId(17)),
+                    symbol: "sci_tuple_new".into(),
+                    args: vec![LocalId(23)],
+                    ret_ty: MirTy::Ptr,
+                },
+                MirInst::RuntimeCall {
+                    dst: None,
+                    symbol: "sci_tuple_set_ptr".into(),
+                    args: vec![LocalId(17), LocalId(22), LocalId(16)],
+                    ret_ty: MirTy::Void,
+                },
+                MirInst::TupleGetPtr { dst: LocalId(18), tup: LocalId(17), idx: 0 },
+                MirInst::VecLen { dst: LocalId(26), vec: LocalId(18) },
+                // obj_vec(1, is_rc=true) holding inner vec, read via ObjVecLen & ObjVecGet
+                MirInst::RuntimeCall {
+                    dst: Some(LocalId(19)),
+                    symbol: "sci_obj_vec_new".into(),
+                    args: vec![LocalId(23), LocalId(12)],
+                    ret_ty: MirTy::Ptr,
+                },
+                MirInst::RuntimeCall {
+                    dst: None,
+                    symbol: "sci_obj_vec_set".into(),
+                    args: vec![LocalId(19), LocalId(22), LocalId(16)],
+                    ret_ty: MirTy::Void,
+                },
+                MirInst::ObjVecLen { dst: LocalId(20), vec: LocalId(19) },
+                MirInst::ObjVecGet { dst: LocalId(21), vec: LocalId(19), idx: LocalId(22), is_rc: true },
+                MirInst::VecLen { dst: LocalId(25), vec: LocalId(21) },
+                // Release every owned pointer
+                MirInst::Release { src: LocalId(21) },
+                MirInst::Release { src: LocalId(19) },
+                MirInst::Release { src: LocalId(18) },
+                MirInst::Release { src: LocalId(17) },
+                MirInst::Release { src: LocalId(16) },
+                // Sum: fmin(-1) + fmax(2) + select(10) + imin(5) + imax(17) + idiv(3) + irem(2) + obj_len(1) + vlen1(2) + vlen2(2) = 43.0
+                MirInst::Binary { dst: LocalId(27), op: MirBinOp::FAdd, lhs: LocalId(4), rhs: LocalId(5) },
+                MirInst::Binary { dst: LocalId(27), op: MirBinOp::FAdd, lhs: LocalId(27), rhs: LocalId(13) },
+                MirInst::Binary { dst: LocalId(8), op: MirBinOp::IAdd, lhs: LocalId(8), rhs: LocalId(9) },
+                MirInst::Binary { dst: LocalId(8), op: MirBinOp::IAdd, lhs: LocalId(8), rhs: LocalId(10) },
+                MirInst::Binary { dst: LocalId(8), op: MirBinOp::IAdd, lhs: LocalId(8), rhs: LocalId(11) },
+                MirInst::Binary { dst: LocalId(8), op: MirBinOp::IAdd, lhs: LocalId(8), rhs: LocalId(20) },
+                MirInst::Binary { dst: LocalId(8), op: MirBinOp::IAdd, lhs: LocalId(8), rhs: LocalId(25) },
+                MirInst::Binary { dst: LocalId(8), op: MirBinOp::IAdd, lhs: LocalId(8), rhs: LocalId(26) },
+                MirInst::Unary { dst: LocalId(28), op: MirUnaryOp::I2F, src: LocalId(8) },
+                MirInst::Binary { dst: LocalId(27), op: MirBinOp::FAdd, lhs: LocalId(27), rhs: LocalId(28) },
+            ],
+            term: MirTerm::Return(Some(LocalId(27))),
+        }],
+        is_exported: true,
+        is_test: false,
+    };
+
+    let mir = MirModule {
+        functions: vec![f],
+        strings: vec![],
+    };
+    sciscript_rt::reset_live_objects();
+    let jit = compile_jit(&mir).expect("JIT compile new inline ops");
+    let res = jit.call_f64("exercise_new_inline").expect("JIT run new inline ops");
+    assert!((res - 43.0).abs() < 1e-12, "got {res}");
+    assert_eq!(
+        sciscript_rt::sci_live_objects(),
+        0,
+        "new inline Retain/Release must leave zero live objects"
+    );
+
+    let obj = compile_object(&mir).expect("AOT object emission for new inline ops");
+    assert!(obj.len() > 128);
+}

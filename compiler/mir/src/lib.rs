@@ -84,6 +84,10 @@ pub enum MirBinOp {
     FLe,
     FGt,
     FGe,
+    IMin,
+    IMax,
+    FMin,
+    FMax,
     And,
     Or,
 }
@@ -103,6 +107,8 @@ pub enum MirUnaryOp {
     Ln,
     Sqrt,
     Abs,
+    Floor,
+    Ceil,
 }
 
 #[derive(Clone, Debug)]
@@ -141,6 +147,11 @@ pub enum MirInst {
     VecGet { dst: LocalId, vec: LocalId, idx: LocalId },
     /// Inline numeric vector element write (`SciVec[idx] = val`).
     VecSet { vec: LocalId, idx: LocalId, val: LocalId },
+    /// Inline object/string/nested-container vector length read (`SciObjVec.len`).
+    ObjVecLen { dst: LocalId, vec: LocalId },
+    /// Inline object/string/nested-container vector element read (`SciObjVec[idx] -> ptr`),
+    /// retaining the element inline when `is_rc` is true.
+    ObjVecGet { dst: LocalId, vec: LocalId, idx: LocalId, is_rc: bool },
     /// Inline matrix row count read (`SciMat.rows`).
     MatRows { dst: LocalId, mat: LocalId },
     /// Inline matrix column count read (`SciMat.cols`).
@@ -151,8 +162,12 @@ pub enum MirInst {
     MatSet { mat: LocalId, row: LocalId, col: LocalId, val: LocalId },
     /// Inline scalar tuple/struct/enum slot read (`F64`, `I64`, `Bool`, `RawPtr`) at constant index.
     TupleGetScalar { dst: LocalId, tup: LocalId, idx: u32, ty: MirTy },
+    /// Inline RC-managed pointer tuple/struct/enum slot read at constant index (returns +1 owned ptr).
+    TupleGetPtr { dst: LocalId, tup: LocalId, idx: u32 },
     /// Inline scalar tuple/struct/enum slot write (`F64`, `I64`, `Bool`, `RawPtr`) at constant index.
     TupleSetScalar { tup: LocalId, idx: u32, val: LocalId, ty: MirTy },
+    /// Branchless conditional selection (`cond ? then_val : else_val`).
+    Select { dst: LocalId, cond: LocalId, then_val: LocalId, else_val: LocalId },
     /// Cold runtime equality check used for fused broadcast shape verification (`kind`: 0=vec len, 1=mat rows, 2=mat cols).
     CheckEq { lhs: LocalId, rhs: LocalId, kind: u8 },
 }
@@ -181,6 +196,13 @@ enum BroadcastKind {
     Mat,
 }
 
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum ReduceOp {
+    Sum,
+    Min,
+    Max,
+}
+
 #[derive(Copy, Clone)]
 enum BroadcastUnaryOp {
     Neg,
@@ -191,12 +213,14 @@ enum BroadcastUnaryOp {
     Ln,
     Sqrt,
     Abs,
+    Floor,
+    Ceil,
     Log10,
 }
 
 enum BroadcastNode {
     Leaf(LocalId),
-    Scalar(LocalId),
+    Scalar(LocalId, Option<f64>),
     Unary {
         op: BroadcastUnaryOp,
         child: Box<BroadcastNode>,
@@ -208,10 +232,41 @@ enum BroadcastNode {
     },
 }
 
+fn const_f64_expr(expr: &Expr) -> Option<f64> {
+    match &expr.kind {
+        ExprKind::Int(n) => Some(*n as f64),
+        ExprKind::Float(f) => Some(*f),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => const_f64_expr(inner).map(|v| -v),
+        _ => None,
+    }
+}
+
+fn is_float_cmp_op(op: MirBinOp) -> bool {
+    matches!(
+        op,
+        MirBinOp::FEq
+            | MirBinOp::FNe
+            | MirBinOp::FLt
+            | MirBinOp::FLe
+            | MirBinOp::FGt
+            | MirBinOp::FGe
+    )
+}
+
 fn is_matching_numeric_container(ty: &Ty, kind: BroadcastKind) -> bool {
     match kind {
         BroadcastKind::Vec => matches!(ty, Ty::Vec(e, _) if e.is_numeric()),
         BroadcastKind::Mat => matches!(ty, Ty::Mat(e, _, _) if e.is_numeric()),
+    }
+}
+
+fn is_matching_broadcast_container(ty: &Ty, kind: BroadcastKind) -> bool {
+    match kind {
+        BroadcastKind::Vec => matches!(ty, Ty::Vec(e, _) if e.is_numeric() || **e == Ty::Bool),
+        BroadcastKind::Mat => matches!(ty, Ty::Mat(e, _, _) if e.is_numeric() || **e == Ty::Bool),
     }
 }
 
@@ -223,6 +278,12 @@ fn broadcast_bin_op(op: BinaryOp, lt: &Ty, rt: &Ty, kind: BroadcastKind) -> Opti
             BinaryOp::DotMul => Some(MirBinOp::FMul),
             BinaryOp::DotDiv => Some(MirBinOp::FDiv),
             BinaryOp::DotPow => Some(MirBinOp::FPow),
+            BinaryOp::DotEq => Some(MirBinOp::FEq),
+            BinaryOp::DotNe => Some(MirBinOp::FNe),
+            BinaryOp::DotLt => Some(MirBinOp::FLt),
+            BinaryOp::DotLe => Some(MirBinOp::FLe),
+            BinaryOp::DotGt => Some(MirBinOp::FGt),
+            BinaryOp::DotGe => Some(MirBinOp::FGe),
             _ => None,
         }
     } else if (is_matching_numeric_container(lt, kind) && rt.is_numeric())
@@ -234,6 +295,25 @@ fn broadcast_bin_op(op: BinaryOp, lt: &Ty, rt: &Ty, kind: BroadcastKind) -> Opti
             BinaryOp::DotAdd => Some(MirBinOp::FAdd),
             BinaryOp::DotSub => Some(MirBinOp::FSub),
             BinaryOp::DotPow => Some(MirBinOp::FPow),
+            BinaryOp::DotEq => Some(MirBinOp::FEq),
+            BinaryOp::DotNe => Some(MirBinOp::FNe),
+            BinaryOp::DotLt => Some(MirBinOp::FLt),
+            BinaryOp::DotLe => Some(MirBinOp::FLe),
+            BinaryOp::DotGt => Some(MirBinOp::FGt),
+            BinaryOp::DotGe => Some(MirBinOp::FGe),
+            _ => None,
+        }
+    } else if (is_matching_broadcast_container(lt, kind) && is_matching_broadcast_container(rt, kind))
+        || (is_matching_broadcast_container(lt, kind) && (rt.is_numeric() || *rt == Ty::Bool))
+        || ((lt.is_numeric() || *lt == Ty::Bool) && is_matching_broadcast_container(rt, kind))
+    {
+        match op {
+            BinaryOp::DotEq => Some(MirBinOp::FEq),
+            BinaryOp::DotNe => Some(MirBinOp::FNe),
+            BinaryOp::DotLt => Some(MirBinOp::FLt),
+            BinaryOp::DotLe => Some(MirBinOp::FLe),
+            BinaryOp::DotGt => Some(MirBinOp::FGt),
+            BinaryOp::DotGe => Some(MirBinOp::FGe),
             _ => None,
         }
     } else {
@@ -258,6 +338,8 @@ fn broadcast_call_op<'a>(
             "ln" => BroadcastUnaryOp::Ln,
             "sqrt" => BroadcastUnaryOp::Sqrt,
             "abs" => BroadcastUnaryOp::Abs,
+            "floor" => BroadcastUnaryOp::Floor,
+            "ceil" => BroadcastUnaryOp::Ceil,
             "log10" => BroadcastUnaryOp::Log10,
             _ => return None,
         };
@@ -1555,19 +1637,10 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     ty: mty,
                 });
             }
-            _ => {
-                let iloc = self.new_local(MirTy::I64);
-                self.emit(MirInst::ConstInt {
-                    dst: iloc,
-                    val: idx as i64,
-                });
-                self.emit(MirInst::RuntimeCall {
-                    dst: Some(dst),
-                    symbol: "sci_tuple_get_ptr".into(),
-                    args: vec![tup, iloc],
-                    ret_ty: mty,
-                });
+            MirTy::Ptr => {
+                self.emit(MirInst::TupleGetPtr { dst, tup, idx });
             }
+            MirTy::Void => {}
         }
         dst
     }
@@ -1647,6 +1720,41 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     fn lower_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
             StmtKind::Let { pat, ty, value } => {
+                // Fast path: destructured `let (r, c) = mat.shape()` avoids heap-allocating a SciTuple.
+                if let (
+                    Pattern::Tuple {
+                        elems: pats,
+                        rest_pos: None,
+                        ..
+                    },
+                    ExprKind::Call {
+                        callee,
+                        args,
+                        broadcast: false,
+                    },
+                ) = (pat, &value.kind)
+                {
+                    if pats.len() == 2 && args.is_empty() {
+                        if let ExprKind::Field { target, name, .. } = &callee.kind {
+                            if name == "shape"
+                                && matches!(
+                                    self.lookup_expr_ty(target.span),
+                                    Some(Ty::Mat(_, _, _))
+                                )
+                            {
+                                if let Some((mat, _)) = self.lower_expr(target) {
+                                    let r = self.new_local(MirTy::I64);
+                                    let c = self.new_local(MirTy::I64);
+                                    self.emit(MirInst::MatRows { dst: r, mat });
+                                    self.emit(MirInst::MatCols { dst: c, mat });
+                                    self.bind_pattern(&pats[0], r, Ty::Int);
+                                    self.bind_pattern(&pats[1], c, Ty::Int);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some((mut val, mut val_ty)) = self.lower_expr(value) {
                     let expected_ty = match pat {
                         Pattern::Ident(_, span) => self.lookup_expr_ty(*span),
@@ -1706,17 +1814,27 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         Some(Expr {
                             kind: ExprKind::Str(s),
                             ..
-                        }) => s.clone(),
-                        _ => String::new(),
+                        }) if !s.is_empty() => format!("SciScript assertion failed: {s}"),
+                        _ => "SciScript assertion failed".to_string(),
                     };
                     let str_id = self.ctx.intern_str(msg);
+                    let ok_bb = self.new_block();
+                    let fail_bb = self.new_block();
+                    self.terminate(MirTerm::Branch {
+                        cond: c,
+                        then_bb: ok_bb,
+                        else_bb: fail_bb,
+                    });
+                    self.switch_to(fail_bb);
                     self.emit(MirInst::RuntimeCallWithStr {
                         dst: None,
-                        symbol: "sci_assert".into(),
-                        prefix_args: vec![c],
+                        symbol: "sci_panic_static".into(),
+                        prefix_args: Vec::new(),
                         str_id,
                         ret_ty: MirTy::Void,
                     });
+                    self.terminate(MirTerm::Jump(ok_bb));
+                    self.switch_to(ok_bb);
                 }
             }
             StmtKind::While { cond, body } => {
@@ -3111,14 +3229,19 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 BinaryOp::Ge => (MirBinOp::IGe, Ty::Bool, MirTy::Bool),
                 BinaryOp::Pow => {
                     let lf = self.ensure_f64(lv, &lt);
-                    let rf = self.ensure_f64(rv, &rt);
-                    let pf = self.new_local(MirTy::F64);
-                    self.emit(MirInst::Binary {
-                        dst: pf,
-                        op: MirBinOp::FPow,
-                        lhs: lf,
-                        rhs: rf,
-                    });
+                    let pf = if let Some(exp) = const_f64_expr(rhs).and_then(|c| self.emit_const_fpow(lf, c)) {
+                        exp
+                    } else {
+                        let rf = self.ensure_f64(rv, &rt);
+                        let p = self.new_local(MirTy::F64);
+                        self.emit(MirInst::Binary {
+                            dst: p,
+                            op: MirBinOp::FPow,
+                            lhs: lf,
+                            rhs: rf,
+                        });
+                        p
+                    };
                     if inferred_ty == Ty::Int {
                         let pi = self.new_local(MirTy::I64);
                         self.emit(MirInst::Unary {
@@ -3204,6 +3327,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
 
         // Float scalar operations
         let lf = self.ensure_f64(lv, &lt);
+        if matches!(op, BinaryOp::Pow | BinaryOp::DotPow) {
+            if let Some(pf) = const_f64_expr(rhs).and_then(|c| self.emit_const_fpow(lf, c)) {
+                return Some((pf, inferred_ty));
+            }
+        }
         let rf = self.ensure_f64(rv, &rt);
         let (mop, res_ty, mty) = match op {
             BinaryOp::Add | BinaryOp::DotAdd => (MirBinOp::FAdd, inferred_ty, MirTy::F64),
@@ -3227,6 +3355,168 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             rhs: rf,
         });
         Some((dst, res_ty))
+    }
+
+    fn emit_const_fpow(&mut self, base: LocalId, exp: f64) -> Option<LocalId> {
+        if exp == 0.0 {
+            let one = self.new_local(MirTy::F64);
+            self.emit(MirInst::ConstFloat { dst: one, val: 1.0 });
+            return Some(one);
+        }
+        if exp == 1.0 {
+            return Some(base);
+        }
+        if exp == 2.0 {
+            let b2 = self.new_local(MirTy::F64);
+            self.emit(MirInst::Binary { dst: b2, op: MirBinOp::FMul, lhs: base, rhs: base });
+            return Some(b2);
+        }
+        if exp == 3.0 {
+            let b2 = self.new_local(MirTy::F64);
+            self.emit(MirInst::Binary { dst: b2, op: MirBinOp::FMul, lhs: base, rhs: base });
+            let b3 = self.new_local(MirTy::F64);
+            self.emit(MirInst::Binary { dst: b3, op: MirBinOp::FMul, lhs: b2, rhs: base });
+            return Some(b3);
+        }
+        if exp == 4.0 {
+            let b2 = self.new_local(MirTy::F64);
+            self.emit(MirInst::Binary { dst: b2, op: MirBinOp::FMul, lhs: base, rhs: base });
+            let b4 = self.new_local(MirTy::F64);
+            self.emit(MirInst::Binary { dst: b4, op: MirBinOp::FMul, lhs: b2, rhs: b2 });
+            return Some(b4);
+        }
+        if exp == 5.0 {
+            let b2 = self.new_local(MirTy::F64);
+            self.emit(MirInst::Binary { dst: b2, op: MirBinOp::FMul, lhs: base, rhs: base });
+            let b4 = self.new_local(MirTy::F64);
+            self.emit(MirInst::Binary { dst: b4, op: MirBinOp::FMul, lhs: b2, rhs: b2 });
+            let b5 = self.new_local(MirTy::F64);
+            self.emit(MirInst::Binary { dst: b5, op: MirBinOp::FMul, lhs: b4, rhs: base });
+            return Some(b5);
+        }
+        if exp == -1.0 {
+            let one = self.new_local(MirTy::F64);
+            self.emit(MirInst::ConstFloat { dst: one, val: 1.0 });
+            let inv = self.new_local(MirTy::F64);
+            self.emit(MirInst::Binary { dst: inv, op: MirBinOp::FDiv, lhs: one, rhs: base });
+            return Some(inv);
+        }
+        if exp == -2.0 {
+            let b2 = self.new_local(MirTy::F64);
+            self.emit(MirInst::Binary { dst: b2, op: MirBinOp::FMul, lhs: base, rhs: base });
+            let one = self.new_local(MirTy::F64);
+            self.emit(MirInst::ConstFloat { dst: one, val: 1.0 });
+            let inv = self.new_local(MirTy::F64);
+            self.emit(MirInst::Binary { dst: inv, op: MirBinOp::FDiv, lhs: one, rhs: b2 });
+            return Some(inv);
+        }
+        if exp == 0.5 {
+            let s = self.new_local(MirTy::F64);
+            self.emit(MirInst::Unary { dst: s, op: MirUnaryOp::Sqrt, src: base });
+            return Some(s);
+        }
+        None
+    }
+
+    fn emit_sign(&mut self, x: LocalId) -> LocalId {
+        let zero = self.new_local(MirTy::F64);
+        self.emit(MirInst::ConstFloat { dst: zero, val: 0.0 });
+        let one = self.new_local(MirTy::F64);
+        self.emit(MirInst::ConstFloat { dst: one, val: 1.0 });
+        let neg_one = self.new_local(MirTy::F64);
+        self.emit(MirInst::ConstFloat { dst: neg_one, val: -1.0 });
+        let nan = self.new_local(MirTy::F64);
+        self.emit(MirInst::ConstFloat { dst: nan, val: f64::NAN });
+
+        let is_eq = self.new_local(MirTy::Bool);
+        self.emit(MirInst::Binary { dst: is_eq, op: MirBinOp::FEq, lhs: x, rhs: zero });
+        let s0 = self.new_local(MirTy::F64);
+        self.emit(MirInst::Select { dst: s0, cond: is_eq, then_val: zero, else_val: nan });
+
+        let is_lt = self.new_local(MirTy::Bool);
+        self.emit(MirInst::Binary { dst: is_lt, op: MirBinOp::FLt, lhs: x, rhs: zero });
+        let s1 = self.new_local(MirTy::F64);
+        self.emit(MirInst::Select { dst: s1, cond: is_lt, then_val: neg_one, else_val: s0 });
+
+        let is_gt = self.new_local(MirTy::Bool);
+        self.emit(MirInst::Binary { dst: is_gt, op: MirBinOp::FGt, lhs: x, rhs: zero });
+        let dst = self.new_local(MirTy::F64);
+        self.emit(MirInst::Select { dst, cond: is_gt, then_val: one, else_val: s1 });
+        dst
+    }
+
+    fn emit_clamp_i64(&mut self, x: LocalId, lo: LocalId, hi: LocalId) -> LocalId {
+        let bad = self.new_local(MirTy::Bool);
+        self.emit(MirInst::Binary { dst: bad, op: MirBinOp::IGt, lhs: lo, rhs: hi });
+        let err_bb = self.new_block();
+        let ok_bb = self.new_block();
+        let done_bb = self.new_block();
+        let dst = self.new_local(MirTy::I64);
+        self.terminate(MirTerm::Branch { cond: bad, then_bb: err_bb, else_bb: ok_bb });
+
+        self.switch_to(err_bb);
+        let str_id = self.ctx.intern_str("clamp bounds invalid: lo > hi".into());
+        self.emit(MirInst::RuntimeCallWithStr {
+            dst: None,
+            symbol: "sci_panic_static".into(),
+            prefix_args: Vec::new(),
+            str_id,
+            ret_ty: MirTy::Void,
+        });
+        self.emit(MirInst::Copy { dst, src: x });
+        self.terminate(MirTerm::Jump(done_bb));
+
+        self.switch_to(ok_bb);
+        let lt_lo = self.new_local(MirTy::Bool);
+        self.emit(MirInst::Binary { dst: lt_lo, op: MirBinOp::ILt, lhs: x, rhs: lo });
+        let c1 = self.new_local(MirTy::I64);
+        self.emit(MirInst::Select { dst: c1, cond: lt_lo, then_val: lo, else_val: x });
+        let gt_hi = self.new_local(MirTy::Bool);
+        self.emit(MirInst::Binary { dst: gt_hi, op: MirBinOp::IGt, lhs: c1, rhs: hi });
+        let c2 = self.new_local(MirTy::I64);
+        self.emit(MirInst::Select { dst: c2, cond: gt_hi, then_val: hi, else_val: c1 });
+        self.emit(MirInst::Copy { dst, src: c2 });
+        self.terminate(MirTerm::Jump(done_bb));
+
+        self.switch_to(done_bb);
+        dst
+    }
+
+    fn emit_clamp_f64(&mut self, x: LocalId, lo: LocalId, hi: LocalId) -> LocalId {
+        let bad = self.new_local(MirTy::Bool);
+        self.emit(MirInst::Binary { dst: bad, op: MirBinOp::FGt, lhs: lo, rhs: hi });
+        let err_bb = self.new_block();
+        let ok_bb = self.new_block();
+        let done_bb = self.new_block();
+        let dst = self.new_local(MirTy::F64);
+        self.terminate(MirTerm::Branch { cond: bad, then_bb: err_bb, else_bb: ok_bb });
+
+        self.switch_to(err_bb);
+        let str_id = self.ctx.intern_str("clamp bounds invalid: lo > hi".into());
+        self.emit(MirInst::RuntimeCallWithStr {
+            dst: None,
+            symbol: "sci_panic_static".into(),
+            prefix_args: Vec::new(),
+            str_id,
+            ret_ty: MirTy::Void,
+        });
+        self.emit(MirInst::Copy { dst, src: x });
+        self.terminate(MirTerm::Jump(done_bb));
+
+        self.switch_to(ok_bb);
+        let lt_lo = self.new_local(MirTy::Bool);
+        self.emit(MirInst::Binary { dst: lt_lo, op: MirBinOp::FLt, lhs: x, rhs: lo });
+        let c1 = self.new_local(MirTy::F64);
+        self.emit(MirInst::Select { dst: c1, cond: lt_lo, then_val: lo, else_val: x });
+        let gt_hi = self.new_local(MirTy::Bool);
+        self.emit(MirInst::Binary { dst: gt_hi, op: MirBinOp::FGt, lhs: c1, rhs: hi });
+        let c2 = self.new_local(MirTy::F64);
+        self.emit(MirInst::Select { dst: c2, cond: gt_hi, then_val: hi, else_val: c1 });
+        self.emit(MirInst::Copy { dst, src: c2 });
+        self.terminate(MirTerm::Jump(done_bb));
+
+        self.switch_to(done_bb);
+        dst
     }
 
     fn is_broadcast_root(&self, expr: &Expr, kind: BroadcastKind) -> bool {
@@ -3325,7 +3615,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                             node = BroadcastNode::Binary {
                                 op: MirBinOp::FAdd,
                                 lhs: Box::new(node),
-                                rhs: Box::new(BroadcastNode::Scalar(off)),
+                                rhs: Box::new(BroadcastNode::Scalar(off, Some(-scale.offset))),
                             };
                         }
                         let factor = if inverse {
@@ -3342,7 +3632,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                             node = BroadcastNode::Binary {
                                 op: MirBinOp::FMul,
                                 lhs: Box::new(node),
-                                rhs: Box::new(BroadcastNode::Scalar(fac)),
+                                rhs: Box::new(BroadcastNode::Scalar(fac, Some(factor))),
                             };
                         }
                         if !inverse && scale.offset != 0.0 {
@@ -3354,7 +3644,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                             node = BroadcastNode::Binary {
                                 op: MirBinOp::FAdd,
                                 lhs: Box::new(node),
-                                rhs: Box::new(BroadcastNode::Scalar(off)),
+                                rhs: Box::new(BroadcastNode::Scalar(off, Some(scale.offset))),
                             };
                         }
                     }
@@ -3364,11 +3654,12 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             }
         }
 
+        let cval = const_f64_expr(expr);
         let (val, actual_ty) = self.lower_expr(expr)?;
-        if actual_ty.is_numeric() {
+        if actual_ty.is_numeric() || actual_ty == Ty::Bool {
             let f = self.ensure_f64(val, &actual_ty);
-            Some(BroadcastNode::Scalar(f))
-        } else if is_matching_numeric_container(&actual_ty, kind) {
+            Some(BroadcastNode::Scalar(f, cval))
+        } else if is_matching_broadcast_container(&actual_ty, kind) {
             if !leaves.contains(&val) {
                 leaves.push(val);
             }
@@ -3383,9 +3674,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         expr: &Expr,
         inferred_ty: &Ty,
     ) -> Option<(LocalId, Ty)> {
-        let kind = if is_matching_numeric_container(inferred_ty, BroadcastKind::Vec) {
+        let kind = if is_matching_broadcast_container(inferred_ty, BroadcastKind::Vec) {
             BroadcastKind::Vec
-        } else if is_matching_numeric_container(inferred_ty, BroadcastKind::Mat) {
+        } else if is_matching_broadcast_container(inferred_ty, BroadcastKind::Mat) {
             BroadcastKind::Mat
         } else {
             return None;
@@ -3408,6 +3699,26 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         Some((out, inferred_ty.clone()))
     }
 
+    fn emit_broadcast_binary(&mut self, op: MirBinOp, l: LocalId, r_node: &BroadcastNode, r: LocalId) -> LocalId {
+        if op == MirBinOp::FPow {
+            if let BroadcastNode::Scalar(_, Some(c)) = r_node {
+                if let Some(pf) = self.emit_const_fpow(l, *c) {
+                    return pf;
+                }
+            }
+        }
+        if is_float_cmp_op(op) {
+            let b = self.new_local(MirTy::Bool);
+            self.emit(MirInst::Binary { dst: b, op, lhs: l, rhs: r });
+            let f = self.new_local(MirTy::F64);
+            self.emit(MirInst::Unary { dst: f, op: MirUnaryOp::B2F, src: b });
+            return f;
+        }
+        let dst = self.new_local(MirTy::F64);
+        self.emit(MirInst::Binary { dst, op, lhs: l, rhs: r });
+        dst
+    }
+
     fn emit_broadcast_node_vec(
         &mut self,
         node: &BroadcastNode,
@@ -3415,7 +3726,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         loaded: &mut IndexMap<LocalId, LocalId>,
     ) -> LocalId {
         match node {
-            BroadcastNode::Scalar(s) => *s,
+            BroadcastNode::Scalar(s, _) => *s,
             BroadcastNode::Leaf(vec) => {
                 if let Some(&cached) = loaded.get(vec) {
                     return cached;
@@ -3435,15 +3746,15 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             }
             BroadcastNode::Binary { op, lhs, rhs } => {
                 let l = self.emit_broadcast_node_vec(lhs, idx, loaded);
+                if *op == MirBinOp::FPow {
+                    if let BroadcastNode::Scalar(_, Some(c)) = rhs.as_ref() {
+                        if let Some(pf) = self.emit_const_fpow(l, *c) {
+                            return pf;
+                        }
+                    }
+                }
                 let r = self.emit_broadcast_node_vec(rhs, idx, loaded);
-                let dst = self.new_local(MirTy::F64);
-                self.emit(MirInst::Binary {
-                    dst,
-                    op: *op,
-                    lhs: l,
-                    rhs: r,
-                });
-                dst
+                self.emit_broadcast_binary(*op, l, rhs, r)
             }
         }
     }
@@ -3456,7 +3767,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         loaded: &mut IndexMap<LocalId, LocalId>,
     ) -> LocalId {
         match node {
-            BroadcastNode::Scalar(s) => *s,
+            BroadcastNode::Scalar(s, _) => *s,
             BroadcastNode::Leaf(mat) => {
                 if let Some(&cached) = loaded.get(mat) {
                     return cached;
@@ -3477,15 +3788,15 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             }
             BroadcastNode::Binary { op, lhs, rhs } => {
                 let l = self.emit_broadcast_node_mat(lhs, row, col, loaded);
+                if *op == MirBinOp::FPow {
+                    if let BroadcastNode::Scalar(_, Some(c)) = rhs.as_ref() {
+                        if let Some(pf) = self.emit_const_fpow(l, *c) {
+                            return pf;
+                        }
+                    }
+                }
                 let r = self.emit_broadcast_node_mat(rhs, row, col, loaded);
-                let dst = self.new_local(MirTy::F64);
-                self.emit(MirInst::Binary {
-                    dst,
-                    op: *op,
-                    lhs: l,
-                    rhs: r,
-                });
-                dst
+                self.emit_broadcast_binary(*op, l, rhs, r)
             }
         }
     }
@@ -3511,6 +3822,8 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     BroadcastUnaryOp::Ln => MirUnaryOp::Ln,
                     BroadcastUnaryOp::Sqrt => MirUnaryOp::Sqrt,
                     BroadcastUnaryOp::Abs => MirUnaryOp::Abs,
+                    BroadcastUnaryOp::Floor => MirUnaryOp::Floor,
+                    BroadcastUnaryOp::Ceil => MirUnaryOp::Ceil,
                     BroadcastUnaryOp::Log10 => unreachable!(),
                 };
                 self.emit(MirInst::Unary {
@@ -3728,6 +4041,305 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         out_mat
     }
 
+    fn emit_fused_vec_reduction(
+        &mut self,
+        op: ReduceOp,
+        node: &BroadcastNode,
+        leaves: &[LocalId],
+    ) -> LocalId {
+        let out_len = self.new_local(MirTy::I64);
+        self.emit(MirInst::VecLen {
+            dst: out_len,
+            vec: leaves[0],
+        });
+        for &other in &leaves[1..] {
+            let olen = self.new_local(MirTy::I64);
+            self.emit(MirInst::VecLen {
+                dst: olen,
+                vec: other,
+            });
+            self.emit(MirInst::CheckEq {
+                lhs: out_len,
+                rhs: olen,
+                kind: 0,
+            });
+        }
+
+        let (init_val, step_op) = match op {
+            ReduceOp::Sum => (0.0, MirBinOp::FAdd),
+            ReduceOp::Min => (f64::INFINITY, MirBinOp::FMin),
+            ReduceOp::Max => (f64::NEG_INFINITY, MirBinOp::FMax),
+        };
+        let acc = self.new_local(MirTy::F64);
+        self.emit(MirInst::ConstFloat { dst: acc, val: init_val });
+
+        let idx = self.new_local(MirTy::I64);
+        self.emit(MirInst::ConstInt { dst: idx, val: 0 });
+        let head_bb = self.new_block();
+        let body_bb = self.new_block();
+        let exit_bb = self.new_block();
+        self.terminate(MirTerm::Jump(head_bb));
+
+        self.switch_to(head_bb);
+        let cmp = self.new_local(MirTy::Bool);
+        self.emit(MirInst::Binary {
+            dst: cmp,
+            op: MirBinOp::ILt,
+            lhs: idx,
+            rhs: out_len,
+        });
+        self.terminate(MirTerm::Branch {
+            cond: cmp,
+            then_bb: body_bb,
+            else_bb: exit_bb,
+        });
+
+        self.switch_to(body_bb);
+        let mut loaded = IndexMap::new();
+        let val = self.emit_broadcast_node_vec(node, idx, &mut loaded);
+        let next_acc = self.new_local(MirTy::F64);
+        self.emit(MirInst::Binary {
+            dst: next_acc,
+            op: step_op,
+            lhs: acc,
+            rhs: val,
+        });
+        self.emit(MirInst::Copy { dst: acc, src: next_acc });
+        let one = self.new_local(MirTy::I64);
+        self.emit(MirInst::ConstInt { dst: one, val: 1 });
+        let next = self.new_local(MirTy::I64);
+        self.emit(MirInst::Binary {
+            dst: next,
+            op: MirBinOp::IAdd,
+            lhs: idx,
+            rhs: one,
+        });
+        self.emit(MirInst::Copy { dst: idx, src: next });
+        self.terminate(MirTerm::Jump(head_bb));
+
+        self.switch_to(exit_bb);
+        acc
+    }
+
+    fn emit_fused_mat_reduction(
+        &mut self,
+        op: ReduceOp,
+        node: &BroadcastNode,
+        leaves: &[LocalId],
+    ) -> LocalId {
+        let rows = self.new_local(MirTy::I64);
+        let cols = self.new_local(MirTy::I64);
+        self.emit(MirInst::MatRows {
+            dst: rows,
+            mat: leaves[0],
+        });
+        self.emit(MirInst::MatCols {
+            dst: cols,
+            mat: leaves[0],
+        });
+        for &other in &leaves[1..] {
+            let orows = self.new_local(MirTy::I64);
+            let ocols = self.new_local(MirTy::I64);
+            self.emit(MirInst::MatRows {
+                dst: orows,
+                mat: other,
+            });
+            self.emit(MirInst::MatCols {
+                dst: ocols,
+                mat: other,
+            });
+            self.emit(MirInst::CheckEq {
+                lhs: rows,
+                rhs: orows,
+                kind: 1,
+            });
+            self.emit(MirInst::CheckEq {
+                lhs: cols,
+                rhs: ocols,
+                kind: 2,
+            });
+        }
+
+        let (init_val, step_op) = match op {
+            ReduceOp::Sum => (0.0, MirBinOp::FAdd),
+            ReduceOp::Min => (f64::INFINITY, MirBinOp::FMin),
+            ReduceOp::Max => (f64::NEG_INFINITY, MirBinOp::FMax),
+        };
+        let acc = self.new_local(MirTy::F64);
+        self.emit(MirInst::ConstFloat { dst: acc, val: init_val });
+
+        let c = self.new_local(MirTy::I64);
+        self.emit(MirInst::ConstInt { dst: c, val: 0 });
+        let col_head = self.new_block();
+        let col_body = self.new_block();
+        let row_head = self.new_block();
+        let row_body = self.new_block();
+        let col_step = self.new_block();
+        let exit_bb = self.new_block();
+        self.terminate(MirTerm::Jump(col_head));
+
+        self.switch_to(col_head);
+        let c_cmp = self.new_local(MirTy::Bool);
+        self.emit(MirInst::Binary {
+            dst: c_cmp,
+            op: MirBinOp::ILt,
+            lhs: c,
+            rhs: cols,
+        });
+        self.terminate(MirTerm::Branch {
+            cond: c_cmp,
+            then_bb: col_body,
+            else_bb: exit_bb,
+        });
+
+        self.switch_to(col_body);
+        let r = self.new_local(MirTy::I64);
+        self.emit(MirInst::ConstInt { dst: r, val: 0 });
+        self.terminate(MirTerm::Jump(row_head));
+
+        self.switch_to(row_head);
+        let r_cmp = self.new_local(MirTy::Bool);
+        self.emit(MirInst::Binary {
+            dst: r_cmp,
+            op: MirBinOp::ILt,
+            lhs: r,
+            rhs: rows,
+        });
+        self.terminate(MirTerm::Branch {
+            cond: r_cmp,
+            then_bb: row_body,
+            else_bb: col_step,
+        });
+
+        self.switch_to(row_body);
+        let mut loaded = IndexMap::new();
+        let val = self.emit_broadcast_node_mat(node, r, c, &mut loaded);
+        let next_acc = self.new_local(MirTy::F64);
+        self.emit(MirInst::Binary {
+            dst: next_acc,
+            op: step_op,
+            lhs: acc,
+            rhs: val,
+        });
+        self.emit(MirInst::Copy { dst: acc, src: next_acc });
+        let one_r = self.new_local(MirTy::I64);
+        self.emit(MirInst::ConstInt { dst: one_r, val: 1 });
+        let next_r = self.new_local(MirTy::I64);
+        self.emit(MirInst::Binary {
+            dst: next_r,
+            op: MirBinOp::IAdd,
+            lhs: r,
+            rhs: one_r,
+        });
+        self.emit(MirInst::Copy { dst: r, src: next_r });
+        self.terminate(MirTerm::Jump(row_head));
+
+        self.switch_to(col_step);
+        let one_c = self.new_local(MirTy::I64);
+        self.emit(MirInst::ConstInt { dst: one_c, val: 1 });
+        let next_c = self.new_local(MirTy::I64);
+        self.emit(MirInst::Binary {
+            dst: next_c,
+            op: MirBinOp::IAdd,
+            lhs: c,
+            rhs: one_c,
+        });
+        self.emit(MirInst::Copy { dst: c, src: next_c });
+        self.terminate(MirTerm::Jump(col_head));
+
+        self.switch_to(exit_bb);
+        acc
+    }
+
+    fn emit_cross(&mut self, a: LocalId, b: LocalId) -> LocalId {
+        let len_a = self.new_local(MirTy::I64);
+        self.emit(MirInst::VecLen { dst: len_a, vec: a });
+        let len_b = self.new_local(MirTy::I64);
+        self.emit(MirInst::VecLen { dst: len_b, vec: b });
+        let three = self.new_local(MirTy::I64);
+        self.emit(MirInst::ConstInt { dst: three, val: 3 });
+        let ok_a = self.new_local(MirTy::Bool);
+        self.emit(MirInst::Binary { dst: ok_a, op: MirBinOp::IEq, lhs: len_a, rhs: three });
+        let ok_b = self.new_local(MirTy::Bool);
+        self.emit(MirInst::Binary { dst: ok_b, op: MirBinOp::IEq, lhs: len_b, rhs: three });
+        let ok = self.new_local(MirTy::Bool);
+        self.emit(MirInst::Binary { dst: ok, op: MirBinOp::And, lhs: ok_a, rhs: ok_b });
+
+        let fast_bb = self.new_block();
+        let slow_bb = self.new_block();
+        let done_bb = self.new_block();
+        let res = self.new_local(MirTy::Ptr);
+        self.terminate(MirTerm::Branch { cond: ok, then_bb: fast_bb, else_bb: slow_bb });
+
+        self.switch_to(fast_bb);
+        let i0 = self.new_local(MirTy::I64);
+        let i1 = self.new_local(MirTy::I64);
+        let i2 = self.new_local(MirTy::I64);
+        self.emit(MirInst::ConstInt { dst: i0, val: 0 });
+        self.emit(MirInst::ConstInt { dst: i1, val: 1 });
+        self.emit(MirInst::ConstInt { dst: i2, val: 2 });
+        let a0 = self.new_local(MirTy::F64);
+        let a1 = self.new_local(MirTy::F64);
+        let a2 = self.new_local(MirTy::F64);
+        let b0 = self.new_local(MirTy::F64);
+        let b1 = self.new_local(MirTy::F64);
+        let b2 = self.new_local(MirTy::F64);
+        self.emit(MirInst::VecGet { dst: a0, vec: a, idx: i0 });
+        self.emit(MirInst::VecGet { dst: a1, vec: a, idx: i1 });
+        self.emit(MirInst::VecGet { dst: a2, vec: a, idx: i2 });
+        self.emit(MirInst::VecGet { dst: b0, vec: b, idx: i0 });
+        self.emit(MirInst::VecGet { dst: b1, vec: b, idx: i1 });
+        self.emit(MirInst::VecGet { dst: b2, vec: b, idx: i2 });
+
+        let p0a = self.new_local(MirTy::F64);
+        let p0b = self.new_local(MirTy::F64);
+        let c0 = self.new_local(MirTy::F64);
+        self.emit(MirInst::Binary { dst: p0a, op: MirBinOp::FMul, lhs: a1, rhs: b2 });
+        self.emit(MirInst::Binary { dst: p0b, op: MirBinOp::FMul, lhs: a2, rhs: b1 });
+        self.emit(MirInst::Binary { dst: c0, op: MirBinOp::FSub, lhs: p0a, rhs: p0b });
+
+        let p1a = self.new_local(MirTy::F64);
+        let p1b = self.new_local(MirTy::F64);
+        let c1 = self.new_local(MirTy::F64);
+        self.emit(MirInst::Binary { dst: p1a, op: MirBinOp::FMul, lhs: a2, rhs: b0 });
+        self.emit(MirInst::Binary { dst: p1b, op: MirBinOp::FMul, lhs: a0, rhs: b2 });
+        self.emit(MirInst::Binary { dst: c1, op: MirBinOp::FSub, lhs: p1a, rhs: p1b });
+
+        let p2a = self.new_local(MirTy::F64);
+        let p2b = self.new_local(MirTy::F64);
+        let c2 = self.new_local(MirTy::F64);
+        self.emit(MirInst::Binary { dst: p2a, op: MirBinOp::FMul, lhs: a0, rhs: b1 });
+        self.emit(MirInst::Binary { dst: p2b, op: MirBinOp::FMul, lhs: a1, rhs: b0 });
+        self.emit(MirInst::Binary { dst: c2, op: MirBinOp::FSub, lhs: p2a, rhs: p2b });
+
+        let out = self.new_local(MirTy::Ptr);
+        self.emit(MirInst::RuntimeCall {
+            dst: Some(out),
+            symbol: "sci_vec_new".into(),
+            args: vec![three],
+            ret_ty: MirTy::Ptr,
+        });
+        self.emit(MirInst::VecSet { vec: out, idx: i0, val: c0 });
+        self.emit(MirInst::VecSet { vec: out, idx: i1, val: c1 });
+        self.emit(MirInst::VecSet { vec: out, idx: i2, val: c2 });
+        self.emit(MirInst::Copy { dst: res, src: out });
+        self.terminate(MirTerm::Jump(done_bb));
+
+        self.switch_to(slow_bb);
+        let err_out = self.new_local(MirTy::Ptr);
+        self.emit(MirInst::RuntimeCall {
+            dst: Some(err_out),
+            symbol: "sci_vec_cross".into(),
+            args: vec![a, b],
+            ret_ty: MirTy::Ptr,
+        });
+        self.emit(MirInst::Copy { dst: res, src: err_out });
+        self.terminate(MirTerm::Jump(done_bb));
+
+        self.switch_to(done_bb);
+        res
+    }
+
     fn emit_compound_vec_op(
         &mut self,
         op: AssignOp,
@@ -3755,7 +4367,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             (BroadcastNode::Leaf(rhs_val), ls)
         } else {
             let sf = self.ensure_f64(rhs_val, rhs_ty);
-            (BroadcastNode::Scalar(sf), vec![lhs_vec])
+            (BroadcastNode::Scalar(sf, None), vec![lhs_vec])
         };
         let node = BroadcastNode::Binary {
             op: mop,
@@ -3792,7 +4404,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             (BroadcastNode::Leaf(rhs_val), ls)
         } else {
             let sf = self.ensure_f64(rhs_val, rhs_ty);
-            (BroadcastNode::Scalar(sf), vec![lhs_mat])
+            (BroadcastNode::Scalar(sf, None), vec![lhs_mat])
         };
         let node = BroadcastNode::Binary {
             op: mop,
@@ -4034,11 +4646,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                                             && matches!(&arr_ty, Ty::Vec(e, _) if **e == Ty::Str)
                                         {
                                             let cur = self.new_local(MirTy::Ptr);
-                                            self.emit(MirInst::RuntimeCall {
-                                                dst: Some(cur),
-                                                symbol: "sci_obj_vec_get".into(),
-                                                args: vec![arr_ptr, idx],
-                                                ret_ty: MirTy::Ptr,
+                                            self.emit(MirInst::ObjVecGet {
+                                                dst: cur,
+                                                vec: arr_ptr,
+                                                idx,
+                                                is_rc: true,
                                             });
                                             let next = self.new_local(MirTy::Ptr);
                                             self.emit(MirInst::RuntimeCall {
@@ -4411,11 +5023,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         let in_is_obj = self.ctx.is_obj_vec(&in_ty);
         let in_len = self.new_local(MirTy::I64);
         if in_is_obj {
-            self.emit(MirInst::RuntimeCall {
-                dst: Some(in_len),
-                symbol: "sci_obj_vec_len".into(),
-                args: vec![in_vec],
-                ret_ty: MirTy::I64,
+            self.emit(MirInst::ObjVecLen {
+                dst: in_len,
+                vec: in_vec,
             });
         } else {
             self.emit(MirInst::VecLen {
@@ -4483,11 +5093,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         let elem_local = if in_is_obj {
             let elem_mty = self.ctx.mir_ty_of(&inner_ty);
             let dst = self.new_local(elem_mty);
-            self.emit(MirInst::RuntimeCall {
-                dst: Some(dst),
-                symbol: "sci_obj_vec_get".into(),
-                args: vec![in_vec, idx],
-                ret_ty: elem_mty,
+            self.emit(MirInst::ObjVecGet {
+                dst,
+                vec: in_vec,
+                idx,
+                is_rc: elem_mty.is_rc(),
             });
             dst
         } else {
@@ -4988,11 +5598,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                             return Some((dst, inferred_ty));
                         }
                         let dst = self.new_local(elem_mty);
-                        self.emit(MirInst::RuntimeCall {
-                            dst: Some(dst),
-                            symbol: "sci_obj_vec_get".into(),
-                            args: vec![ptr, idx],
-                            ret_ty: elem_mty,
+                        self.emit(MirInst::ObjVecGet {
+                            dst,
+                            vec: ptr,
+                            idx,
+                            is_rc: elem_mty.is_rc(),
                         });
                         return Some((dst, (**elem_ty).clone()));
                     }
@@ -5441,6 +6051,8 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 "ln" => Some(MirUnaryOp::Ln),
                 "sqrt" => Some(MirUnaryOp::Sqrt),
                 "abs" => Some(MirUnaryOp::Abs),
+                "floor" => Some(MirUnaryOp::Floor),
+                "ceil" => Some(MirUnaryOp::Ceil),
                 _ => None,
             };
             if let (Some(uop), Some(arg0)) = (unary_math, args.first()) {
@@ -5464,6 +6076,13 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 return Some((dst, inferred_ty));
             }
 
+            if name == "sign" && args.len() == 1 {
+                let (v, vt) = self.lower_expr(&args[0].value)?;
+                let vf = self.ensure_f64(v, &vt);
+                let dst = self.emit_sign(vf);
+                return Some((dst, inferred_ty));
+            }
+
             // Additional scalar math intrinsics backed by `sciscript-rt`
             let rt_math = match name.as_str() {
                 "asin" => Some("sci_asin"),
@@ -5474,11 +6093,8 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 "tanh" => Some("sci_tanh"),
                 "log10" => Some("sci_log10"),
                 "log2" => Some("sci_log2"),
-                "floor" => Some("sci_floor"),
-                "ceil" => Some("sci_ceil"),
                 "round" => Some("sci_round"),
                 "cbrt" => Some("sci_cbrt"),
-                "sign" => Some("sci_sign"),
                 _ => None,
             };
             if let (Some(sym), Some(arg0)) = (rt_math, args.first()) {
@@ -5566,51 +6182,29 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     let (lo, lot) = self.lower_expr(&args[1].value)?;
                     let (hi, hit) = self.lower_expr(&args[2].value)?;
                     if inferred_ty == Ty::Int {
-                        let dst = self.new_local(MirTy::I64);
-                        self.emit(MirInst::RuntimeCall {
-                            dst: Some(dst),
-                            symbol: "sci_clamp_i64".into(),
-                            args: vec![x, lo, hi],
-                            ret_ty: MirTy::I64,
-                        });
+                        let dst = self.emit_clamp_i64(x, lo, hi);
                         return Some((dst, Ty::Int));
                     }
                     let xf = self.ensure_f64(x, &xt);
                     let lof = self.ensure_f64(lo, &lot);
                     let hif = self.ensure_f64(hi, &hit);
-                    let dst = self.new_local(MirTy::F64);
-                    self.emit(MirInst::RuntimeCall {
-                        dst: Some(dst),
-                        symbol: "sci_clamp_f64".into(),
-                        args: vec![xf, lof, hif],
-                        ret_ty: MirTy::F64,
-                    });
+                    let dst = self.emit_clamp_f64(xf, lof, hif);
                     return Some((dst, inferred_ty));
                 }
                 "min" | "max" if args.len() == 2 => {
                     let (a, at) = self.lower_expr(&args[0].value)?;
                     let (b, bt) = self.lower_expr(&args[1].value)?;
                     if inferred_ty == Ty::Int {
-                        let sym = if name == "min" { "sci_min_i64" } else { "sci_max_i64" };
+                        let op = if name == "min" { MirBinOp::IMin } else { MirBinOp::IMax };
                         let dst = self.new_local(MirTy::I64);
-                        self.emit(MirInst::RuntimeCall {
-                            dst: Some(dst),
-                            symbol: sym.into(),
-                            args: vec![a, b],
-                            ret_ty: MirTy::I64,
-                        });
+                        self.emit(MirInst::Binary { dst, op, lhs: a, rhs: b });
                         return Some((dst, Ty::Int));
                     }
                     let af = self.ensure_f64(a, &at);
                     let bf = self.ensure_f64(b, &bt);
-                    let sym = if name == "min" { "sci_min_f64" } else { "sci_max_f64" };
+                    let op = if name == "min" { MirBinOp::FMin } else { MirBinOp::FMax };
                     let dst = self.new_local(MirTy::F64);
-                    self.emit(MirInst::RuntimeCall {
-                        dst: Some(dst),
-                        symbol: sym.into(),
-                        args: vec![af, bf],
-                        ret_ty: MirTy::F64,
-                    });
+                    self.emit(MirInst::Binary { dst, op, lhs: af, rhs: bf });
                     return Some((dst, inferred_ty));
                 }
                 "eye" if args.len() == 1 => {
@@ -5702,11 +6296,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     let is_obj = self.ctx.is_obj_vec(&vec_ty);
                     let len_loc = self.new_local(MirTy::I64);
                     if is_obj {
-                        self.emit(MirInst::RuntimeCall {
-                            dst: Some(len_loc),
-                            symbol: "sci_obj_vec_len".into(),
-                            args: vec![vec_ptr],
-                            ret_ty: MirTy::I64,
+                        self.emit(MirInst::ObjVecLen {
+                            dst: len_loc,
+                            vec: vec_ptr,
                         });
                     } else {
                         self.emit(MirInst::VecLen { dst: len_loc, vec: vec_ptr });
@@ -5789,11 +6381,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     let len_a = self.emit_vec_len(va, &ta);
                     let len_b = self.emit_vec_len(vb, &tb);
                     let len_loc = self.new_local(MirTy::I64);
-                    self.emit(MirInst::RuntimeCall {
-                        dst: Some(len_loc),
-                        symbol: "sci_min_i64".into(),
-                        args: vec![len_a, len_b],
-                        ret_ty: MirTy::I64,
+                    self.emit(MirInst::Binary {
+                        dst: len_loc,
+                        op: MirBinOp::IMin,
+                        lhs: len_a,
+                        rhs: len_b,
                     });
                     let rc_true = self.new_local(MirTy::Bool);
                     self.emit(MirInst::ConstBool { dst: rc_true, val: true });
@@ -5878,27 +6470,15 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 "cross" if args.len() == 2 => {
                     let (a, _) = self.lower_expr(&args[0].value)?;
                     let (b, _) = self.lower_expr(&args[1].value)?;
-                    let dst = self.new_local(MirTy::Ptr);
-                    self.emit(MirInst::RuntimeCall {
-                        dst: Some(dst),
-                        symbol: "sci_vec_cross".into(),
-                        args: vec![a, b],
-                        ret_ty: MirTy::Ptr,
-                    });
+                    let dst = self.emit_cross(a, b);
                     return Some((dst, inferred_ty));
                 }
-                "norm" | "sum" | "min" | "max" if args.len() == 1 => {
+                "norm" if args.len() == 1 => {
                     let (a, at) = self.lower_expr(&args[0].value)?;
-                    let is_mat = matches!(at, Ty::Mat(_, _, _));
-                    let sym = match (name.as_str(), is_mat) {
-                        ("norm", false) => "sci_vec_norm",
-                        ("sum", false) => "sci_vec_sum",
-                        ("min", false) => "sci_vec_min",
-                        (_, false) => "sci_vec_max",
-                        ("norm", true) => "sci_mat_norm",
-                        ("sum", true) => "sci_mat_sum",
-                        ("min", true) => "sci_mat_min",
-                        (_, true) => "sci_mat_max",
+                    let sym = if matches!(at, Ty::Mat(_, _, _)) {
+                        "sci_mat_norm"
+                    } else {
+                        "sci_vec_norm"
                     };
                     let dst = self.new_local(MirTy::F64);
                     self.emit(MirInst::RuntimeCall {
@@ -5907,6 +6487,63 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         args: vec![a],
                         ret_ty: MirTy::F64,
                     });
+                    return Some((dst, inferred_ty));
+                }
+                "sum" | "min" | "max" if args.len() == 1 => {
+                    let rop = match name.as_str() {
+                        "sum" => ReduceOp::Sum,
+                        "min" => ReduceOp::Min,
+                        _ => ReduceOp::Max,
+                    };
+                    let arg_expr = &args[0].value;
+                    let arg_ty = self.lookup_expr_ty(arg_expr.span);
+                    let dst = if let Some(ref at) = arg_ty {
+                        let kind = if is_matching_broadcast_container(at, BroadcastKind::Vec) {
+                            Some(BroadcastKind::Vec)
+                        } else if is_matching_broadcast_container(at, BroadcastKind::Mat) {
+                            Some(BroadcastKind::Mat)
+                        } else {
+                            None
+                        };
+                        if let Some(k) = kind {
+                            if self.is_broadcast_root(arg_expr, k) {
+                                let mut leaves = Vec::new();
+                                if let Some(node) = self.build_broadcast_node(arg_expr, k, &mut leaves) {
+                                    if !leaves.is_empty() {
+                                        let acc = match k {
+                                            BroadcastKind::Vec => self.emit_fused_vec_reduction(rop, &node, &leaves),
+                                            BroadcastKind::Mat => self.emit_fused_mat_reduction(rop, &node, &leaves),
+                                        };
+                                        if inferred_ty == Ty::Int {
+                                            let idst = self.new_local(MirTy::I64);
+                                            self.emit(MirInst::Unary {
+                                                dst: idst,
+                                                op: MirUnaryOp::F2I,
+                                                src: acc,
+                                            });
+                                            return Some((idst, Ty::Int));
+                                        }
+                                        return Some((acc, inferred_ty));
+                                    }
+                                }
+                            }
+                        }
+                        let (a, actual_ty) = self.lower_expr(arg_expr)?;
+                        let leaf = BroadcastNode::Leaf(a);
+                        if matches!(actual_ty, Ty::Mat(_, _, _)) {
+                            self.emit_fused_mat_reduction(rop, &leaf, &[a])
+                        } else {
+                            self.emit_fused_vec_reduction(rop, &leaf, &[a])
+                        }
+                    } else {
+                        let (a, actual_ty) = self.lower_expr(arg_expr)?;
+                        let leaf = BroadcastNode::Leaf(a);
+                        if matches!(actual_ty, Ty::Mat(_, _, _)) {
+                            self.emit_fused_mat_reduction(rop, &leaf, &[a])
+                        } else {
+                            self.emit_fused_vec_reduction(rop, &leaf, &[a])
+                        }
+                    };
                     if inferred_ty == Ty::Int {
                         let idst = self.new_local(MirTy::I64);
                         self.emit(MirInst::Unary {
@@ -6570,12 +7207,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     fn emit_vec_len(&mut self, vec: LocalId, vec_ty: &Ty) -> LocalId {
         let dst = self.new_local(MirTy::I64);
         if self.ctx.is_obj_vec(vec_ty) {
-            self.emit(MirInst::RuntimeCall {
-                dst: Some(dst),
-                symbol: "sci_obj_vec_len".into(),
-                args: vec![vec],
-                ret_ty: MirTy::I64,
-            });
+            self.emit(MirInst::ObjVecLen { dst, vec });
         } else {
             self.emit(MirInst::VecLen { dst, vec });
         }
@@ -6590,11 +7222,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         if self.ctx.is_obj_vec(vec_ty) {
             let mty = self.ctx.mir_ty_of(elem_ty);
             let dst = self.new_local(mty);
-            self.emit(MirInst::RuntimeCall {
-                dst: Some(dst),
-                symbol: "sci_obj_vec_get".into(),
-                args: vec![vec, idx],
-                ret_ty: mty,
+            self.emit(MirInst::ObjVecGet {
+                dst,
+                vec,
+                idx,
+                is_rc: mty.is_rc(),
             });
             dst
         } else {
@@ -8802,11 +9434,41 @@ pub fn synthesize_forward_ad_checked(
                                     });
                                 }
                                 MirUnaryOp::Abs => {
-                                    insts.push(MirInst::RuntimeCall {
-                                        dst: Some(ddst),
-                                        symbol: "sci_ad_abs_deriv".into(),
-                                        args: vec![*src, dsrc],
-                                        ret_ty: MirTy::F64,
+                                    // Branchless d(|u|) = u > 0 ? du : (u < 0 ? -du : 0.0)
+                                    let zero = alloc(&mut locals, MirTy::F64);
+                                    insts.push(MirInst::ConstFloat { dst: zero, val: 0.0 });
+                                    let neg_du = alloc(&mut locals, MirTy::F64);
+                                    insts.push(MirInst::Unary {
+                                        dst: neg_du,
+                                        op: MirUnaryOp::FNeg,
+                                        src: dsrc,
+                                    });
+                                    let is_lt = alloc(&mut locals, MirTy::Bool);
+                                    insts.push(MirInst::Binary {
+                                        dst: is_lt,
+                                        op: MirBinOp::FLt,
+                                        lhs: *src,
+                                        rhs: zero,
+                                    });
+                                    let s1 = alloc(&mut locals, MirTy::F64);
+                                    insts.push(MirInst::Select {
+                                        dst: s1,
+                                        cond: is_lt,
+                                        then_val: neg_du,
+                                        else_val: zero,
+                                    });
+                                    let is_gt = alloc(&mut locals, MirTy::Bool);
+                                    insts.push(MirInst::Binary {
+                                        dst: is_gt,
+                                        op: MirBinOp::FGt,
+                                        lhs: *src,
+                                        rhs: zero,
+                                    });
+                                    insts.push(MirInst::Select {
+                                        dst: ddst,
+                                        cond: is_gt,
+                                        then_val: dsrc,
+                                        else_val: s1,
                                     });
                                 }
                                 _ => {
@@ -8920,6 +9582,36 @@ pub fn synthesize_forward_ad_checked(
                                     symbol: "sci_ad_pow_deriv".into(),
                                     args: vec![*lhs, dl, *rhs, dr],
                                     ret_ty: MirTy::F64,
+                                });
+                            }
+                            MirBinOp::FMin => {
+                                let lt = alloc(&mut locals, MirTy::Bool);
+                                insts.push(MirInst::Binary {
+                                    dst: lt,
+                                    op: MirBinOp::FLt,
+                                    lhs: *lhs,
+                                    rhs: *rhs,
+                                });
+                                insts.push(MirInst::Select {
+                                    dst: ddst,
+                                    cond: lt,
+                                    then_val: dl,
+                                    else_val: dr,
+                                });
+                            }
+                            MirBinOp::FMax => {
+                                let gt = alloc(&mut locals, MirTy::Bool);
+                                insts.push(MirInst::Binary {
+                                    dst: gt,
+                                    op: MirBinOp::FGt,
+                                    lhs: *lhs,
+                                    rhs: *rhs,
+                                });
+                                insts.push(MirInst::Select {
+                                    dst: ddst,
+                                    cond: gt,
+                                    then_val: dl,
+                                    else_val: dr,
                                 });
                             }
                             _ => {
@@ -9165,6 +9857,31 @@ pub fn synthesize_forward_ad_checked(
                         insts.push(MirInst::ConstFloat { dst: ddst, val: 0.0 });
                     }
                 }
+                MirInst::Select {
+                    dst,
+                    cond,
+                    then_val,
+                    else_val,
+                } => {
+                    if let Some(&ddst) = tangent_of.get(dst) {
+                        let dt = tangent_of.get(then_val).copied().unwrap_or_else(|| {
+                            let z = alloc(&mut locals, MirTy::F64);
+                            insts.push(MirInst::ConstFloat { dst: z, val: 0.0 });
+                            z
+                        });
+                        let de = tangent_of.get(else_val).copied().unwrap_or_else(|| {
+                            let z = alloc(&mut locals, MirTy::F64);
+                            insts.push(MirInst::ConstFloat { dst: z, val: 0.0 });
+                            z
+                        });
+                        insts.push(MirInst::Select {
+                            dst: ddst,
+                            cond: *cond,
+                            then_val: dt,
+                            else_val: de,
+                        });
+                    }
+                }
                 MirInst::TupleGetScalar { dst, tup, .. } => {
                     if let Some(&ddst) = tangent_of.get(dst) {
                         if active.contains(tup) {
@@ -9221,10 +9938,14 @@ fn inst_dst(inst: &MirInst) -> Option<LocalId> {
         | MirInst::ExternFnAddr { dst, .. }
         | MirInst::VecLen { dst, .. }
         | MirInst::VecGet { dst, .. }
+        | MirInst::ObjVecLen { dst, .. }
+        | MirInst::ObjVecGet { dst, .. }
         | MirInst::MatRows { dst, .. }
         | MirInst::MatCols { dst, .. }
         | MirInst::MatGet { dst, .. }
-        | MirInst::TupleGetScalar { dst, .. } => Some(*dst),
+        | MirInst::TupleGetScalar { dst, .. }
+        | MirInst::TupleGetPtr { dst, .. }
+        | MirInst::Select { dst, .. } => Some(*dst),
         MirInst::Call { dst, .. }
         | MirInst::RuntimeCall { dst, .. }
         | MirInst::RuntimeCallWithStr { dst, .. } => *dst,
@@ -9248,8 +9969,8 @@ fn for_each_use(inst: &MirInst, mut f: impl FnMut(LocalId)) {
             f(*lhs);
             f(*rhs);
         }
-        MirInst::VecLen { vec, .. } => f(*vec),
-        MirInst::VecGet { vec, idx, .. } => {
+        MirInst::VecLen { vec, .. } | MirInst::ObjVecLen { vec, .. } => f(*vec),
+        MirInst::VecGet { vec, idx, .. } | MirInst::ObjVecGet { vec, idx, .. } => {
             f(*vec);
             f(*idx);
         }
@@ -9270,10 +9991,20 @@ fn for_each_use(inst: &MirInst, mut f: impl FnMut(LocalId)) {
             f(*col);
             f(*val);
         }
-        MirInst::TupleGetScalar { tup, .. } => f(*tup),
+        MirInst::TupleGetScalar { tup, .. } | MirInst::TupleGetPtr { tup, .. } => f(*tup),
         MirInst::TupleSetScalar { tup, val, .. } => {
             f(*tup);
             f(*val);
+        }
+        MirInst::Select {
+            cond,
+            then_val,
+            else_val,
+            ..
+        } => {
+            f(*cond);
+            f(*then_val);
+            f(*else_val);
         }
         MirInst::Call { args, .. } | MirInst::RuntimeCall { args, .. } => {
             for &a in args {
@@ -9533,6 +10264,63 @@ pub fn insert_rc_pass(func: &mut MirFunction) {
                         new_insts.push(MirInst::Release { src: dst });
                         new_insts.push(MirInst::Copy { dst, src: tmp });
                     }
+                }
+                MirInst::TupleGetPtr { dst, tup, idx } if owned_set.contains(&dst) => {
+                    if guaranteed_null_before_def(dst) {
+                        new_insts.push(MirInst::TupleGetPtr { dst, tup, idx });
+                    } else {
+                        let tmp = LocalId((base_local_len + extra_locals.len()) as u32);
+                        extra_locals.push(MirTy::Ptr);
+                        new_insts.push(MirInst::TupleGetPtr { dst: tmp, tup, idx });
+                        new_insts.push(MirInst::Release { src: dst });
+                        new_insts.push(MirInst::Copy { dst, src: tmp });
+                    }
+                }
+                MirInst::ObjVecGet {
+                    dst,
+                    vec,
+                    idx,
+                    is_rc,
+                } if owned_set.contains(&dst) => {
+                    if guaranteed_null_before_def(dst) {
+                        new_insts.push(MirInst::ObjVecGet {
+                            dst,
+                            vec,
+                            idx,
+                            is_rc,
+                        });
+                    } else {
+                        let tmp = LocalId((base_local_len + extra_locals.len()) as u32);
+                        extra_locals.push(MirTy::Ptr);
+                        new_insts.push(MirInst::ObjVecGet {
+                            dst: tmp,
+                            vec,
+                            idx,
+                            is_rc,
+                        });
+                        new_insts.push(MirInst::Release { src: dst });
+                        new_insts.push(MirInst::Copy { dst, src: tmp });
+                    }
+                }
+                MirInst::Select {
+                    dst,
+                    cond,
+                    then_val,
+                    else_val,
+                } if owned_set.contains(&dst) => {
+                    let tmp = LocalId((base_local_len + extra_locals.len()) as u32);
+                    extra_locals.push(MirTy::Ptr);
+                    new_insts.push(MirInst::Select {
+                        dst: tmp,
+                        cond,
+                        then_val,
+                        else_val,
+                    });
+                    new_insts.push(MirInst::Retain { src: tmp });
+                    if !guaranteed_null_before_def(dst) {
+                        new_insts.push(MirInst::Release { src: dst });
+                    }
+                    new_insts.push(MirInst::Copy { dst, src: tmp });
                 }
                 other => new_insts.push(other),
             }

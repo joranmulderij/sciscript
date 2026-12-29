@@ -5,15 +5,6 @@ use faer::linalg::matmul::matmul;
 use faer::linalg::solvers::{DenseSolveCore, Solve};
 use faer::{Accum, ColRef, MatMut, MatRef, Par};
 
-#[inline]
-fn select_par(work: usize) -> Par {
-    if work >= 256 * 256 * 256 {
-        faer::get_global_parallelism()
-    } else {
-        Par::Seq
-    }
-}
-
 /// Dot (inner) product of two equal-length vectors.
 pub fn dot(a: &[f64], b: &[f64]) -> f64 {
     assert_eq!(a.len(), b.len(), "dot product length mismatch");
@@ -55,7 +46,7 @@ pub fn mat_mul_vec(rows: usize, cols: usize, a_col_major: &[f64], v: &[f64]) -> 
     let a = MatRef::from_column_major_slice(a_col_major, rows, cols);
     let rhs = MatRef::from_column_major_slice(v, cols, 1);
     let dst = MatMut::from_column_major_slice_mut(&mut out, rows, 1);
-    matmul(dst, Accum::Replace, a, rhs, 1.0, select_par(rows * cols));
+    matmul(dst, Accum::Replace, a, rhs, 1.0, Par::Seq);
     out
 }
 
@@ -76,14 +67,7 @@ pub fn mat_mul_mat(
     let a = MatRef::from_column_major_slice(a_col_major, m, k);
     let b = MatRef::from_column_major_slice(b_col_major, b_rows, n);
     let dst = MatMut::from_column_major_slice_mut(&mut out, m, n);
-    matmul(
-        dst,
-        Accum::Replace,
-        a,
-        b,
-        1.0,
-        select_par(m.saturating_mul(k).saturating_mul(n)),
-    );
+    matmul(dst, Accum::Replace, a, b, 1.0, Par::Seq);
     out
 }
 
