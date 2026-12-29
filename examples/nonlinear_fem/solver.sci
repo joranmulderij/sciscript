@@ -69,7 +69,7 @@ impl Solver {
         assert n_model_elems > 0, "Model must contain at least one element."
 
         // Pass 1: count solver nodes and subdivided elements
-        var seen = [false | _ in 0..n_model_nodes]
+        var seen = [for _ in 0..n_model_nodes { false }]
         var nnodes = 0
         var ne = 0
         for e in 0..n_model_elems {
@@ -90,15 +90,15 @@ impl Solver {
 
         // Pass 2: build subdivided node and element arrays in exact model traversal order
         let dummy_node = Node { x: 0.0, y: 0.0 }
-        var new_nodes = [dummy_node | _ in 0..nnodes]
-        var node_labels = ["" | _ in 0..nnodes]
-        var node_ids = [-1 | _ in 0..nnodes]
-        var model_node_to_solver_node = [-1 | _ in 0..n_model_nodes]
+        var new_nodes = [for _ in 0..nnodes { dummy_node }]
+        var node_labels = [for _ in 0..nnodes { "" }]
+        var node_ids = [for _ in 0..nnodes { -1 }]
+        var model_node_to_solver_node = [for _ in 0..n_model_nodes { -1 }]
 
         let dummy_behavior = ElementBehavior.RigidTruss
-        var element_behaviors = [dummy_behavior | _ in 0..ne]
-        var enodes1 = [0 | _ in 0..ne]
-        var enodes2 = [0 | _ in 0..ne]
+        var element_behaviors = [for _ in 0..ne { dummy_behavior }]
+        var enodes1 = [for _ in 0..ne { 0 }]
+        var enodes2 = [for _ in 0..ne { 0 }]
 
         var n_cursor = 0
         var e_cursor = 0
@@ -156,7 +156,7 @@ impl Solver {
         let ndof = nnodes * 3
         var x0 = zeros(ndof)
         var forces = zeros(ndof)
-        var fixed = [false | _ in 0..ndof]
+        var fixed = [for _ in 0..ndof { false }]
 
         for i in 0..nnodes {
             let nd = new_nodes[i]
@@ -170,18 +170,18 @@ impl Solver {
             fixed[3 * i + 2] = nd.fix_rot
         }
 
-        let pidx = [i | i in 0..ndof, fixed[i] == true]
-        let fidx = [i | i in 0..ndof, fixed[i] == false]
+        let pidx = [for i in 0..ndof if fixed[i] == true { i }]
+        let fidx = [for i in 0..ndof if fixed[i] == false { i }]
         let nf = fidx.len()
 
         // Transform elements into DOF maps, initial geometry, and elemental stiffness blocks
-        var edofs = [[0, 0, 0, 0, 0, 0] | _ in 0..ne]
-        var e_epsilon_start = [0 | _ in 0..ne]
-        var e_epsilon_len = [0 | _ in 0..ne]
+        var edofs = [for _ in 0..ne { [0, 0, 0, 0, 0, 0] }]
+        var e_epsilon_start = [for _ in 0..ne { 0 }]
+        var e_epsilon_len = [for _ in 0..ne { 0 }]
         var L0 = zeros(ne)
         var beta0 = zeros(ne)
         let dummy_mat: Mat<float, ?, ?> = zeros(1, 1)
-        var Se_list: Vec<Mat<float, ?, ?>, ?> = [dummy_mat | _ in 0..ne]
+        var Se_list: Vec<Mat<float, ?, ?>, ?> = [for _ in 0..ne { dummy_mat }]
 
         var n_epsilon = 0
         for i in 0..ne {
@@ -214,7 +214,7 @@ impl Solver {
             Se_list[i] = el_behavior.stiffness_matrix(len0)
         }
 
-        var free_strains = [false | _ in 0..n_epsilon]
+        var free_strains = [for _ in 0..n_epsilon { false }]
         for i in 0..ne {
             let elem_free = element_behaviors[i].free_generalized_strains()
             let start = e_epsilon_start[i]
@@ -224,8 +224,8 @@ impl Solver {
         }
 
         let S = util.block_diag(Se_list)
-        let epidx = [i | i in 0..n_epsilon, free_strains[i] == false]
-        let efidx = [i | i in 0..n_epsilon, free_strains[i] == true]
+        let epidx = [for i in 0..n_epsilon if free_strains[i] == false { i }]
+        let efidx = [for i in 0..n_epsilon if free_strains[i] == true { i }]
         let nep = epidx.len()
         let nef = efidx.len()
         let Sff = util.submat(S, efidx, efidx)
@@ -332,7 +332,7 @@ impl Solver {
             epsilon: zeros(0),
             sigma: zeros(0),
         }
-        var element_outputs = [dummy_el | _ in 0..self.ne]
+        var element_outputs = [for _ in 0..self.ne { dummy_el }]
         for i in 0..self.ne {
             let beh = self.element_behaviors[i]
             let s0 = self.e_epsilon_start[i]
@@ -365,7 +365,7 @@ impl Solver {
             label: "",
             node_id: -1,
         }
-        var node_outputs = [dummy_nd | _ in 0..self.nnodes]
+        var node_outputs = [for _ in 0..self.nnodes { dummy_nd }]
         for i in 0..self.nnodes {
             node_outputs[i] = NodeOutput {
                 x: x[3 * i],
@@ -391,7 +391,7 @@ impl Solver {
         var p = self.initial_p()
         let step0 = self.assemble_step_output(p, false, zeros(0, 0), 0)
 
-        var step_outputs = [step0 | _ in 0..(options.load_steps + 1)]
+        var step_outputs = [for _ in 0..(options.load_steps + 1) { step0 }]
         for i in 0..options.load_steps {
             let mu = ((i + 1) as float) / (options.load_steps as float)
             let (p_next, J, its) = self.solve_step(p, mu, options)

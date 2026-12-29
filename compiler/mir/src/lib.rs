@@ -3037,6 +3037,8 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             return None;
         }
         let (pat, iter) = &generators[0];
+        let is_obj = self.ctx.is_obj_vec(&inferred_ty);
+
         if let ExprKind::Range {
             start,
             end,
@@ -3052,7 +3054,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 lhs: e_val,
                 rhs: s_val,
             });
-            let final_len = if *inclusive {
+            let raw_len = if *inclusive {
                 let one = self.new_local(MirTy::I64);
                 self.emit(MirInst::ConstInt { dst: one, val: 1 });
                 let l = self.new_local(MirTy::I64);
@@ -3066,14 +3068,47 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             } else {
                 len
             };
+
             let init_len = if filter.is_some() {
                 let z = self.new_local(MirTy::I64);
                 self.emit(MirInst::ConstInt { dst: z, val: 0 });
                 z
             } else {
-                final_len
+                // Clamp negative length (e.g. `5..2`) to 0 so we produce an empty vector cleanly.
+                let zero = self.new_local(MirTy::I64);
+                self.emit(MirInst::ConstInt { dst: zero, val: 0 });
+                let is_neg = self.new_local(MirTy::Bool);
+                self.emit(MirInst::Binary {
+                    dst: is_neg,
+                    op: MirBinOp::ILt,
+                    lhs: raw_len,
+                    rhs: zero,
+                });
+                let clamped = self.new_local(MirTy::I64);
+                let neg_bb = self.new_block();
+                let pos_bb = self.new_block();
+                let done_bb = self.new_block();
+                self.terminate(MirTerm::Branch {
+                    cond: is_neg,
+                    then_bb: neg_bb,
+                    else_bb: pos_bb,
+                });
+                self.switch_to(neg_bb);
+                self.emit(MirInst::Copy {
+                    dst: clamped,
+                    src: zero,
+                });
+                self.terminate(MirTerm::Jump(done_bb));
+                self.switch_to(pos_bb);
+                self.emit(MirInst::Copy {
+                    dst: clamped,
+                    src: raw_len,
+                });
+                self.terminate(MirTerm::Jump(done_bb));
+                self.switch_to(done_bb);
+                clamped
             };
-            let is_obj = self.ctx.is_obj_vec(&inferred_ty);
+
             let vec_ptr = self.new_local(MirTy::Ptr);
             if is_obj {
                 let is_rc_loc = self.new_local(MirTy::Bool);
@@ -3130,72 +3165,8 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
 
             self.switch_to(body_bb);
             self.scopes.push(IndexMap::new());
-            if let Pattern::Ident(name, _) = pat {
-                self.bind_var(name.clone(), i_var, Ty::Int);
-            }
-            if let Some(filt) = filter {
-                let emit_bb = self.new_block();
-                let cond = self.lower_expr(filt).map(|(l, _)| l).unwrap_or_else(|| {
-                    let f = self.new_local(MirTy::Bool);
-                    self.emit(MirInst::ConstBool { dst: f, val: false });
-                    f
-                });
-                self.terminate(MirTerm::Branch {
-                    cond,
-                    then_bb: emit_bb,
-                    else_bb: step_bb,
-                });
-                self.switch_to(emit_bb);
-                if let Some((ev, et)) = self.lower_expr(body) {
-                    if is_obj {
-                        self.emit(MirInst::RuntimeCall {
-                            dst: None,
-                            symbol: "sci_obj_vec_push".into(),
-                            args: vec![vec_ptr, ev],
-                            ret_ty: MirTy::Void,
-                        });
-                    } else {
-                        let fv = self.ensure_f64(ev, &et);
-                        self.emit(MirInst::RuntimeCall {
-                            dst: None,
-                            symbol: "sci_vec_push".into(),
-                            args: vec![vec_ptr, fv],
-                            ret_ty: MirTy::Void,
-                        });
-                    }
-                }
-                self.terminate(MirTerm::Jump(step_bb));
-            } else {
-                if let Some((ev, et)) = self.lower_expr(body) {
-                    if is_obj {
-                        self.emit(MirInst::RuntimeCall {
-                            dst: None,
-                            symbol: "sci_obj_vec_set".into(),
-                            args: vec![vec_ptr, pos, ev],
-                            ret_ty: MirTy::Void,
-                        });
-                    } else {
-                        let fv = self.ensure_f64(ev, &et);
-                        self.emit(MirInst::RuntimeCall {
-                            dst: None,
-                            symbol: "sci_vec_set".into(),
-                            args: vec![vec_ptr, pos, fv],
-                            ret_ty: MirTy::Void,
-                        });
-                    }
-                }
-                let one = self.new_local(MirTy::I64);
-                self.emit(MirInst::ConstInt { dst: one, val: 1 });
-                let np = self.new_local(MirTy::I64);
-                self.emit(MirInst::Binary {
-                    dst: np,
-                    op: MirBinOp::IAdd,
-                    lhs: pos,
-                    rhs: one,
-                });
-                self.emit(MirInst::Copy { dst: pos, src: np });
-                self.terminate(MirTerm::Jump(step_bb));
-            }
+            self.bind_pattern(pat, i_var, Ty::Int);
+            self.lower_comprehension_emit(body, filter, is_obj, vec_ptr, pos, step_bb);
             self.scopes.pop();
 
             self.switch_to(step_bb);
@@ -3214,7 +3185,218 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             self.switch_to(exit_bb);
             return Some((vec_ptr, inferred_ty));
         }
-        None
+
+        // Iterating over a `Vec<T, ...>`
+        let (in_vec, in_ty) = self.lower_expr(iter)?;
+        let inner_ty = match &in_ty {
+            Ty::Vec(inner, _) => (**inner).clone(),
+            _ => return None,
+        };
+        let in_is_obj = self.ctx.is_obj_vec(&in_ty);
+        let in_len = self.new_local(MirTy::I64);
+        self.emit(MirInst::RuntimeCall {
+            dst: Some(in_len),
+            symbol: if in_is_obj {
+                "sci_obj_vec_len".into()
+            } else {
+                "sci_vec_len".into()
+            },
+            args: vec![in_vec],
+            ret_ty: MirTy::I64,
+        });
+
+        let init_len = if filter.is_some() {
+            let z = self.new_local(MirTy::I64);
+            self.emit(MirInst::ConstInt { dst: z, val: 0 });
+            z
+        } else {
+            in_len
+        };
+
+        let vec_ptr = self.new_local(MirTy::Ptr);
+        if is_obj {
+            let is_rc_loc = self.new_local(MirTy::Bool);
+            self.emit(MirInst::ConstBool {
+                dst: is_rc_loc,
+                val: self.ctx.obj_vec_elem_is_rc(&inferred_ty),
+            });
+            self.emit(MirInst::RuntimeCall {
+                dst: Some(vec_ptr),
+                symbol: "sci_obj_vec_new".into(),
+                args: vec![init_len, is_rc_loc],
+                ret_ty: MirTy::Ptr,
+            });
+        } else {
+            self.emit(MirInst::RuntimeCall {
+                dst: Some(vec_ptr),
+                symbol: "sci_vec_new".into(),
+                args: vec![init_len],
+                ret_ty: MirTy::Ptr,
+            });
+        }
+
+        let idx = self.new_local(MirTy::I64);
+        self.emit(MirInst::ConstInt { dst: idx, val: 0 });
+        let pos = self.new_local(MirTy::I64);
+        self.emit(MirInst::ConstInt { dst: pos, val: 0 });
+
+        let head_bb = self.new_block();
+        let body_bb = self.new_block();
+        let step_bb = self.new_block();
+        let exit_bb = self.new_block();
+        self.terminate(MirTerm::Jump(head_bb));
+
+        self.switch_to(head_bb);
+        let cmp = self.new_local(MirTy::Bool);
+        self.emit(MirInst::Binary {
+            dst: cmp,
+            op: MirBinOp::ILt,
+            lhs: idx,
+            rhs: in_len,
+        });
+        self.terminate(MirTerm::Branch {
+            cond: cmp,
+            then_bb: body_bb,
+            else_bb: exit_bb,
+        });
+
+        self.switch_to(body_bb);
+        let elem_local = if in_is_obj {
+            let elem_mty = self.ctx.mir_ty_of(&inner_ty);
+            let dst = self.new_local(elem_mty);
+            self.emit(MirInst::RuntimeCall {
+                dst: Some(dst),
+                symbol: "sci_obj_vec_get".into(),
+                args: vec![in_vec, idx],
+                ret_ty: elem_mty,
+            });
+            dst
+        } else {
+            let raw_f = self.new_local(MirTy::F64);
+            self.emit(MirInst::RuntimeCall {
+                dst: Some(raw_f),
+                symbol: "sci_vec_get".into(),
+                args: vec![in_vec, idx],
+                ret_ty: MirTy::F64,
+            });
+            if inner_ty == Ty::Int {
+                let idst = self.new_local(MirTy::I64);
+                self.emit(MirInst::Unary {
+                    dst: idst,
+                    op: MirUnaryOp::F2I,
+                    src: raw_f,
+                });
+                idst
+            } else if inner_ty == Ty::Bool {
+                let zero = self.new_local(MirTy::F64);
+                self.emit(MirInst::ConstFloat { dst: zero, val: 0.0 });
+                let bdst = self.new_local(MirTy::Bool);
+                self.emit(MirInst::Binary {
+                    dst: bdst,
+                    op: MirBinOp::FNe,
+                    lhs: raw_f,
+                    rhs: zero,
+                });
+                bdst
+            } else {
+                raw_f
+            }
+        };
+
+        self.scopes.push(IndexMap::new());
+        self.bind_pattern(pat, elem_local, inner_ty);
+        self.lower_comprehension_emit(body, filter, is_obj, vec_ptr, pos, step_bb);
+        self.scopes.pop();
+
+        self.switch_to(step_bb);
+        let one = self.new_local(MirTy::I64);
+        self.emit(MirInst::ConstInt { dst: one, val: 1 });
+        let ni = self.new_local(MirTy::I64);
+        self.emit(MirInst::Binary {
+            dst: ni,
+            op: MirBinOp::IAdd,
+            lhs: idx,
+            rhs: one,
+        });
+        self.emit(MirInst::Copy { dst: idx, src: ni });
+        self.terminate(MirTerm::Jump(head_bb));
+
+        self.switch_to(exit_bb);
+        Some((vec_ptr, inferred_ty))
+    }
+
+    fn lower_comprehension_emit(
+        &mut self,
+        body: &Expr,
+        filter: Option<&Expr>,
+        is_obj: bool,
+        vec_ptr: LocalId,
+        pos: LocalId,
+        step_bb: BlockId,
+    ) {
+        if let Some(filt) = filter {
+            let emit_bb = self.new_block();
+            let cond = self.lower_expr(filt).map(|(l, _)| l).unwrap_or_else(|| {
+                let f = self.new_local(MirTy::Bool);
+                self.emit(MirInst::ConstBool { dst: f, val: false });
+                f
+            });
+            self.terminate(MirTerm::Branch {
+                cond,
+                then_bb: emit_bb,
+                else_bb: step_bb,
+            });
+            self.switch_to(emit_bb);
+            if let Some((ev, et)) = self.lower_expr(body) {
+                if is_obj {
+                    self.emit(MirInst::RuntimeCall {
+                        dst: None,
+                        symbol: "sci_obj_vec_push".into(),
+                        args: vec![vec_ptr, ev],
+                        ret_ty: MirTy::Void,
+                    });
+                } else {
+                    let fv = self.ensure_f64(ev, &et);
+                    self.emit(MirInst::RuntimeCall {
+                        dst: None,
+                        symbol: "sci_vec_push".into(),
+                        args: vec![vec_ptr, fv],
+                        ret_ty: MirTy::Void,
+                    });
+                }
+            }
+            self.terminate(MirTerm::Jump(step_bb));
+        } else {
+            if let Some((ev, et)) = self.lower_expr(body) {
+                if is_obj {
+                    self.emit(MirInst::RuntimeCall {
+                        dst: None,
+                        symbol: "sci_obj_vec_set".into(),
+                        args: vec![vec_ptr, pos, ev],
+                        ret_ty: MirTy::Void,
+                    });
+                } else {
+                    let fv = self.ensure_f64(ev, &et);
+                    self.emit(MirInst::RuntimeCall {
+                        dst: None,
+                        symbol: "sci_vec_set".into(),
+                        args: vec![vec_ptr, pos, fv],
+                        ret_ty: MirTy::Void,
+                    });
+                }
+            }
+            let one = self.new_local(MirTy::I64);
+            self.emit(MirInst::ConstInt { dst: one, val: 1 });
+            let np = self.new_local(MirTy::I64);
+            self.emit(MirInst::Binary {
+                dst: np,
+                op: MirBinOp::IAdd,
+                lhs: pos,
+                rhs: one,
+            });
+            self.emit(MirInst::Copy { dst: pos, src: np });
+            self.terminate(MirTerm::Jump(step_bb));
+        }
     }
 
     fn lower_index(

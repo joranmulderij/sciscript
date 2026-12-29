@@ -733,11 +733,11 @@ fn main() {
 "#,
         "undefined",
     );
-    // Set-builder variable MUST NOT leak out of comprehension
+    // Comprehension variable MUST NOT leak out of comprehension
     assert_errors(
         r#"
 fn main() {
-    let sq = [k * k | k in 0..5]
+    let sq = [for k in 0..5 { k * k }]
     let leaked = k
 }
 "#,
@@ -1140,7 +1140,7 @@ fn main() {
     let zr: float = z.re
     let zi: float = z.im
     let zmag: float = abs(z)
-    let filt = [i * 2 | i in 0..=6, i % 2 == 0]
+    let filt = [for i in 0..=6 if i % 2 == 0 { i * 2 }]
     assert b
 }
 "#,
@@ -1163,8 +1163,8 @@ fn main() {
     assert_errors("fn main() { while 1 { break } }", "bool");
     assert_errors("fn main() { assert 123 }", "bool");
     assert_errors("fn main() { for x in 42 { print(x) } }", "iter");
-    assert_errors("fn main() { let _ = [x | x in 42] }", "iter");
-    assert_errors("fn main() { let _ = [i | i in 0..5, i + 1] }", "bool");
+    assert_errors("fn main() { let _ = [for x in 42 { x }] }", "iter");
+    assert_errors("fn main() { let _ = [for i in 0..5 if i + 1 { i }] }", "bool");
     assert_errors(
         "const V: Vec<float, 2> = [1.0, 2.0]\nfn main() { V[0] = 3.0 }",
         "const",
@@ -2060,5 +2060,105 @@ fn shadow_fn(x: float) -> float {
     return x * y
 }
 "#,
+    );
+}
+
+#[test]
+fn brace_comprehension_typechecking_and_scoping() {
+    assert_ok(
+        r#"
+struct Pt {
+    pub x: float
+    pub y: float
+}
+
+fn main() {
+    // Range comprehensions with units, expected int->float promotion, multi-statement blocks
+    let dists: Vec<float[m], ?> = [for i in 0..5 { (i as float) * 2.5 [m] }]
+    let promoted: Vec<float, ?> = [for i in 0..5 { i }]
+    let multi: Vec<float, ?> = [for i in 0..5 if i % 2 == 0 {
+        let f = i as float
+        f * f + 1.0
+    }]
+
+    // Iterating over typed vectors (numeric, strings, structs, tuples)
+    let scaled: Vec<float[m], ?> = [for d in dists { d * 2.0 }]
+    let names = ["a", "bb", "ccc"]
+    let greetings: Vec<str, ?> = [for s in names { s + "!" }]
+    let pts: Vec<Pt, ?> = [for i in 0..3 { Pt { x: i as float, y: 1.0 } }]
+    let xs: Vec<float, ?> = [for p in pts if p.x > 0.0 { p.x }]
+    let pairs = [(1, 2.0), (3, 4.0)]
+    let sums: Vec<float, ?> = [for (a, b) in pairs { (a as float) + b }]
+
+    // Nested comprehensions
+    let grid: Vec<Vec<int, ?>, ?> = [for i in 0..3 { [for j in 0..4 { i * 4 + j }] }]
+
+    let _ = (promoted.len(), multi.len(), scaled.len(), greetings.len(), xs.len(), sums.len(), grid.len())
+}
+"#,
+    );
+
+    // Block body producing unit `()` (e.g. accidental trailing semicolon or empty block) must error
+    assert_errors(
+        "fn main() { let _ = [for i in 0..5 { let x = i; }] }",
+        "must produce a value",
+    );
+    assert_errors(
+        "fn main() { let _ = [for i in 0..5 { }] }",
+        "must produce a value",
+    );
+
+    // Inner block local MUST NOT leak outside comprehension
+    assert_errors(
+        r#"
+fn main() {
+    let _ = [for i in 0..5 { let tmp = i * 2; tmp }]
+    let leaked = tmp
+}
+"#,
+        "undefined",
+    );
+
+    // `break` and `continue` inside a comprehension inside an outer loop MUST be rejected
+    assert_errors(
+        r#"
+fn main() {
+    for outer in 0..3 {
+        let _ = [for i in 0..5 {
+            if i == 2 { break }
+            i
+        }]
+    }
+}
+"#,
+        "inside a loop",
+    );
+    assert_errors(
+        r#"
+fn main() {
+    while true {
+        let _ = [for i in 0..5 {
+            if i == 2 { continue }
+            i
+        }]
+        break
+    }
+}
+"#,
+        "inside a loop",
+    );
+
+    // `ad.deriv` still rejects comprehensions that depend on the differentiation variable
+    assert_errors(
+        r#"
+fn bad_comp(x: float) -> float {
+    let v = [for i in 0..3 { x * (i as float) }]
+    sum(v)
+}
+fn main() {
+    let _ = ad.deriv(bad_comp, 1.0)
+}
+"#,
+        "comprehensions with dependent values",
     );
 }

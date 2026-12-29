@@ -3543,7 +3543,7 @@ impl TypeChecker {
                         other => {
                             self.diags.push(
                                 Diagnostic::error(format!(
-                                    "cannot iterate over `{other}` in set-builder expression"
+                                    "cannot iterate over `{other}` in comprehension"
                                 ))
                                 .with_code("E0204")
                                 .with_label(iter.span, "expected range or `Vec`"),
@@ -3558,7 +3558,7 @@ impl TypeChecker {
                     if ft != Ty::Bool && ft != Ty::Error {
                         self.diags.push(
                             Diagnostic::error(format!(
-                                "set-builder guard must be `bool`, found `{ft}`"
+                                "comprehension `if` filter must be `bool`, found `{ft}`"
                             ))
                             .with_code("E0205")
                             .with_label(f.span, "expected `bool`"),
@@ -3570,7 +3570,22 @@ impl TypeChecker {
                     (n, Some(Ty::Vec(e, _))) if n != 2 => Some(e.as_ref()),
                     _ => None,
                 };
-                let elem_ty = promote_int_elem(self.check_expr_expected(body, exp_elem), exp_elem);
+                let saved_loop_depth = self.loop_depth;
+                self.loop_depth = 0;
+                let raw_elem_ty = self.check_expr_expected(body, exp_elem);
+                self.loop_depth = saved_loop_depth;
+                let elem_ty = if raw_elem_ty == Ty::Unit {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "comprehension body must produce a value, found `()`",
+                        )
+                        .with_code("E0204")
+                        .with_label(body.span, "expected a value expression at end of block"),
+                    );
+                    Ty::Error
+                } else {
+                    promote_int_elem(raw_elem_ty, exp_elem)
+                };
                 self.pop_scope();
                 if generators.len() == 2 {
                     Ty::Mat(Box::new(elem_ty), ShapeDim::Dynamic, ShapeDim::Dynamic)
@@ -6867,7 +6882,7 @@ impl TypeChecker {
                         expr.span,
                         deriv_span,
                         format!(
-                            "cannot differentiate `{fn_name}`: set-builder expressions with dependent values are not supported by `ad.deriv`"
+                            "cannot differentiate `{fn_name}`: comprehensions with dependent values are not supported by `ad.deriv`"
                         ),
                         "unsupported expression in `ad.deriv`",
                         reported,

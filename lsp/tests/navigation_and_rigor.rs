@@ -499,7 +499,7 @@ fn exhaustive_language_constructs_go_to_definition_and_hover() {
         "    let d = ad.deriv(sq, 3.0)\n",
         "    let f = |t: float| t + p2\n",
         "    let fc = f(1.0)\n",
-        "    let sb = [sq(k as float) | k in 0..N, k > 0]\n",
+        "    let sb = [for k in 0..N if k > 0 { sq(k as float) }]\n",
         "    for idx in 0..N {\n",
         "        let _ = sqs[idx]\n",
         "    }\n",
@@ -553,8 +553,10 @@ fn exhaustive_language_constructs_go_to_definition_and_hover() {
     // Closure parameter, captured variable, closure call
     assert_def(&srv, app_uri, app_src, "|t: float| t + p2", "p2", "app.sci", app_src, "let (p1, p2) = pair()", "p2");
     assert_def(&srv, app_uri, app_src, "= f(1.0)", "f", "app.sci", app_src, "let f = |t: float|", "f");
-    // Set-builder comprehension & for-loop variable
-    assert_def(&srv, app_uri, app_src, "[sq(k as float) | k in 0..N, k > 0]", "sq", "app.sci", app_src, "fn sq(x: float)", "sq");
+    // Brace comprehension & for-loop variable
+    assert_def(&srv, app_uri, app_src, "[for k in 0..N if k > 0 { sq(k as float) }]", "sq", "app.sci", app_src, "fn sq(x: float)", "sq");
+    assert_def(&srv, app_uri, app_src, "[for k in 0..N if k > 0 { sq(k as float) }]", "N", "app.sci", app_src, "const N: int = 3", "N");
+    assert_def(&srv, app_uri, app_src, "sq(k as float)", "k", "app.sci", app_src, "for k in 0..N", "k");
     assert_def(&srv, app_uri, app_src, "sqs[idx]", "idx", "app.sci", app_src, "for idx in 0..N", "idx");
 
     // Hover checks on imported bare fn, imported const, method, enum variant, struct literal, `use` item

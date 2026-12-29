@@ -55,7 +55,7 @@ fn main() {
     let K = [2.0, -1.0; -1.0, 2.0]
     let f = [1.0, 0.0]
     let u = K \ f
-    let sq = [i^2 | i in 0..5]
+    let sq = [for i in 0..5 { i^2 }]
     print("u0 = ${u[0]:.3f}")
 }
 "#;
@@ -113,7 +113,7 @@ fn demo(mut x: float, y: float = 1.0) -> float {
         acc += (i as float)
     }
     let slice = [1.0, 2.0, 3.0][0..2]
-    let filt = [i * 2 | i in 0..5, i > 1]
+    let filt = [for i in 0..5 if i > 1 { i * 2 }]
     piped + acc
 }
 "#;
@@ -234,6 +234,66 @@ fn parser_recovers_from_malformed_syntax_without_panicking() {
     ];
     for src in bad_cases {
         let (_prog, diags) = parse(FileId(0), src);
+        assert!(diags.has_errors(), "expected parse error for `{src}`");
+    }
+}
+
+#[test]
+fn parses_brace_comprehensions_and_rejects_old_pipe_syntax() {
+    let valid_cases = [
+        "[for i in 0..5 { i^2 }]",
+        "[for i in 1..=5 { i * 2 }]",
+        "[for _ in 0..n { false }]",
+        "[for i in 0..10 if i % 2 == 0 { i }]",
+        // Identifier iter and identifier filter MUST NOT be parsed as struct literals!
+        "[for x in xs { x * 2.0 }]",
+        "[for x in xs if ok { x }]",
+        // Struct literal INSIDE comprehension body MUST still parse cleanly
+        "[for i in 0..3 { Point { x: i as float, y: 0.0 } }]",
+        // Multi-statement block body
+        "[for i in 0..5 { let a = i * 2; a + 1 }]",
+        // Multi-line comprehension with newlines around `for`, `if`, `{`, `]`
+        "[\n    for i in 0..10\n    if i % 2 == 0 {\n        let x = i as float\n        x * x\n    }\n]",
+        // Nested comprehensions
+        "[for i in 0..3 { [for j in 0..4 { i * 4 + j }] }]",
+        // Tuple pattern destructuring
+        "[for (a, b) in pairs { a + b }]",
+        // Unary minus / parenthesized / array literal in body (unambiguous thanks to braces)
+        "[for i in 0..5 { -i }]",
+        "[for i in 0..5 { (i + 1) }]",
+        "[for _ in 0..5 { [0, 0, 0] }]",
+    ];
+
+    for src in valid_cases {
+        let (expr, diags) = parse_expr_str(FileId(0), src);
+        assert!(!diags.has_errors(), "failed to parse `{src}`: {:?}", diags);
+        match expr.unwrap().kind {
+            ExprKind::SetBuilder { body, generators, .. } => {
+                assert_eq!(generators.len(), 1, "expected 1 generator for `{src}`");
+                assert!(
+                    matches!(body.kind, ExprKind::Block(_)),
+                    "expected Block body for `{src}`"
+                );
+            }
+            other => panic!("expected SetBuilder for `{src}`, got {other:?}"),
+        }
+    }
+
+    // Array of closures still parses cleanly (leading `|` is a closure, not old set-builder)
+    let (closure_arr, closure_diags) = parse_expr_str(FileId(0), "[|x: float| x + 1.0]");
+    assert!(!closure_diags.has_errors(), "{:?}", closure_diags);
+    assert!(matches!(closure_arr.unwrap().kind, ExprKind::Array { .. }));
+
+    // Old pipe comprehension syntax and missing braces must be rejected cleanly
+    let invalid_cases = [
+        "[i^2 | i in 0..5]",
+        "[i * 2 | i in 0..5, i > 1]",
+        "[for i in 0..5 i * 2]",
+        "[for i in 0..5 if i > 0 i]",
+        "[for i in 0..5 { i }",
+    ];
+    for src in invalid_cases {
+        let (_expr, diags) = parse_expr_str(FileId(0), src);
         assert!(diags.has_errors(), "expected parse error for `{src}`");
     }
 }

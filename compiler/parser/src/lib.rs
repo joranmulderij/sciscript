@@ -1766,44 +1766,67 @@ impl Parser {
             };
         }
 
-        let first = self.parse_expr();
-        self.skip_newlines();
-
-        // Set-builder comprehension: `[expr | pat in iter, ...]`
-        if self.eat(&TokenKind::Pipe) {
-            let mut generators = Vec::new();
-            let mut filter = None;
+        // Comprehension: `[for pat in iter [if cond] { body }]`
+        if self.at(&TokenKind::KwFor) {
+            self.bump(); // `for`
+            let pat = self.parse_pattern();
+            self.expect(&TokenKind::KwIn, "`in`");
+            let prev = self.disallow_struct_lit;
+            self.disallow_struct_lit = true;
+            let iter = self.parse_expr();
+            self.disallow_struct_lit = prev;
             self.skip_newlines();
-            loop {
-                // Check if next clause is `pat in expr` or a filter expression
-                let saved = self.pos;
-                let saved_diags = self.diags.items().len();
-                let pat = self.parse_pattern();
-                if self.eat(&TokenKind::KwIn) {
-                    let iter = self.parse_expr();
-                    generators.push((pat, iter));
-                } else {
-                    // Roll back and parse as filter predicate
-                    self.pos = saved;
-                    while self.diags.items().len() > saved_diags {
-                        // keep clean; fall through
-                        break;
-                    }
-                    filter = Some(Box::new(self.parse_expr()));
-                }
-                self.skip_newlines();
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
-                self.skip_newlines();
-            }
+            let filter = if self.eat(&TokenKind::KwIf) {
+                let prev = self.disallow_struct_lit;
+                self.disallow_struct_lit = true;
+                let cond = self.parse_expr();
+                self.disallow_struct_lit = prev;
+                Some(Box::new(cond))
+            } else {
+                None
+            };
+            self.skip_newlines();
+            let blk = self.parse_block();
+            let body_span = blk.span;
+            self.skip_newlines();
             let end = self.expect(&TokenKind::RBracket, "`]`").span;
             return Expr {
                 kind: ExprKind::SetBuilder {
-                    body: Box::new(first),
-                    generators,
+                    body: Box::new(Expr {
+                        kind: ExprKind::Block(blk),
+                        span: body_span,
+                    }),
+                    generators: vec![(pat, iter)],
                     filter,
                 },
+                span: start.merge(end),
+            };
+        }
+
+        let first = self.parse_expr();
+        self.skip_newlines();
+
+        if self.at(&TokenKind::Pipe) {
+            let pipe_span = self.cur().span;
+            self.diags.push(
+                Diagnostic::error(
+                    "unexpected `|` in array literal; use `[for pat in iter { expr }]` for comprehensions",
+                )
+                .with_code("E0102")
+                .with_label(pipe_span, "old set-builder `|` syntax is not supported"),
+            );
+            let mut depth = 1usize;
+            while !self.at(&TokenKind::Eof) && depth > 0 {
+                match self.cur().kind {
+                    TokenKind::LBracket => depth += 1,
+                    TokenKind::RBracket => depth -= 1,
+                    _ => {}
+                }
+                self.bump();
+            }
+            let end = self.tokens[self.pos.saturating_sub(1)].span;
+            return Expr {
+                kind: ExprKind::Array { rows: vec![vec![first]] },
                 span: start.merge(end),
             };
         }

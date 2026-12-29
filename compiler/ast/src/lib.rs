@@ -467,7 +467,7 @@ pub enum ExprKind {
     Array {
         rows: Vec<Vec<Expr>>,
     },
-    /// Mathematical set-builder `[expr | pat in iter, ...]`
+    /// Comprehension `[for pat in iter [if filter] { body }]`
     SetBuilder {
         body: Box<Expr>,
         generators: Vec<(Pattern, Expr)>,

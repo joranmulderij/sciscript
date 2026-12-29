@@ -157,7 +157,7 @@ fn jit_loops_broadcasting_and_set_builder() {
     let src = r#"
 fn compute() -> float {
     // Sum of squares 0..10 = 285
-    let sq = [i^2 | i in 0..10]
+    let sq = [for i in 0..10 { i^2 }]
     let s1 = sum(sq)
 
     // Broadcasted sin^2 + cos^2 == 1.0 over 50 points -> sum == 50.0
@@ -765,7 +765,7 @@ fn main() {
 fn aot_loops_broadcasting_and_set_builder() {
     let src = r#"
 fn main() {
-    let sq = [i^2 | i in 0..10]
+    let sq = [for i in 0..10 { i^2 }]
     let s1 = sum(sq)
     let xs = linspace(0.0, 3.14159, 50)
     let ones = (sin.(xs) .^ 2) .+ (cos.(xs) .^ 2)
@@ -816,7 +816,7 @@ fn jit_string_and_int_interpolation_and_equality() {
     let src = r#"
 fn main() {
     let name = "SciScript"
-    let sq = [i^2 | i in 0..10]
+    let sq = [for i in 0..10 { i^2 }]
     let s1 = sum(sq)
     let msg = "${name}: sum=${s1}, fmt=${s1:.1f}, elem=${sq[4]}, ok=${true}"
     assert msg == "SciScript: sum=285, fmt=285.0, elem=16, ok=true"
@@ -1472,9 +1472,9 @@ fn eval_features() -> int {
         _ => 1,
     }
 
-    // Inclusive and filtered set builders
-    let inc = [i * 2 | i in 1..=4]          // [2, 4, 6, 8] -> sum 20
-    let evens = [i | i in 0..8, i % 2 == 0] // [0, 2, 4, 6] -> sum 12
+    // Inclusive and filtered comprehensions
+    let inc = [for i in 1..=4 { i * 2 }]            // [2, 4, 6, 8] -> sum 20
+    let evens = [for i in 0..8 if i % 2 == 0 { i }] // [0, 2, 4, 6] -> sum 12
 
     // Float-to-int cast, unary int neg, user extern "C" fn
     let truncated = (3.9 as int)
@@ -2079,7 +2079,7 @@ fn run_str_arrays() -> int {
     let words = ['one', 'two', 'three', 'four']
     assert words[1..3] == ['two', 'three']
     assert words[0..=1] == ['one', 'two']
-    let built = ['k=${i}' | i in 0..3]
+    let built = [for i in 0..3 { 'k=${i}' }]
     assert built == ['k=0', 'k=1', 'k=2']
 
     // 3. Copy & deepcopy on Vec<Item> (struct containing Vec<float, 2> + str)
@@ -2602,4 +2602,130 @@ fn d_piped(x: float) -> float = ad.deriv(piped, x)
     let got_piped = jit.call_f64_1("d_piped", x).unwrap();
     let exp_piped = -x.sin().sin() * x.cos();
     assert!((got_piped - exp_piped).abs() < 1e-12, "{got_piped} vs {exp_piped}");
+}
+
+#[test]
+fn jit_and_aot_comprehensive_brace_comprehensions() {
+    let src = r#"
+struct Item {
+    pub id: int
+    pub label: str
+    pub value: float
+}
+
+fn check_all() -> int {
+    // 1. Range comprehensions: exclusive, inclusive, empty, reversed
+    let sq = [for i in 0..5 { i * i }]
+    assert sq == [0, 1, 4, 9, 16]
+
+    let inc = [for i in 1..=4 { i * 10 }]
+    assert inc == [10, 20, 30, 40]
+
+    let empty_eq = [for i in 3..3 { i }]
+    assert empty_eq.len() == 0
+
+    let empty_rev = [for i in 5..2 { i }]
+    assert empty_rev.len() == 0
+
+    let empty_rev_inc = [for i in 5..=2 { i }]
+    assert empty_rev_inc.len() == 0
+
+    // 2. Filtered range comprehensions (partial match, zero match, identifier filter)
+    let evens = [for i in 0..10 if i % 2 == 0 { i }]
+    assert evens == [0, 2, 4, 6, 8]
+
+    let none_match = [for i in 0..5 if i > 100 { i }]
+    assert none_match.len() == 0
+
+    let keep = true
+    let all_kept = [for i in 0..3 if keep { i + 1 }]
+    assert all_kept == [1, 2, 3]
+
+    // 3. Multi-statement block bodies with local variables and branching
+    let multi = [for i in 0..5 {
+        let doubled = i * 2
+        if doubled >= 4 {
+            doubled + 1
+        } else {
+            -doubled
+        }
+    }]
+    assert multi == [0, -2, 5, 7, 9]
+
+    // 4. Nested comprehensions (Vec<Vec<int, ?>, ?>)
+    let grid = [for r in 0..3 {
+        [for c in 0..2 { r * 10 + c }]
+    }]
+    assert grid.len() == 3
+    assert grid[0] == [0, 1]
+    assert grid[1] == [10, 11]
+    assert grid[2] == [20, 21]
+
+    // 5. Iterating over Vec<float>, Vec<int>, Vec<bool>, Vec<str>
+    let fs = [1.5, 2.5, 3.5]
+    let fs_doubled = [for x in fs { x * 2.0 }]
+    assert abs(sum(fs_doubled) - 15.0) < 1e-12
+
+    let fs_big = [for x in fs if x > 2.0 { x + 10.0 }]
+    assert fs_big.len() == 2
+    assert abs(fs_big[0] - 12.5) < 1e-12
+    assert abs(fs_big[1] - 13.5) < 1e-12
+
+    let ints = [2, 3, 4, 5]
+    let odd_sq = [for n in ints if n % 2 == 1 { n * n }]
+    assert odd_sq == [9, 25]
+
+    let flags = [true, false, true]
+    let inverted = [for b in flags { !b }]
+    assert inverted[0] == false && inverted[1] == true && inverted[2] == false
+
+    let words = ["a", "bb", "ccc"]
+    let excited = [for w in words { w + "!" }]
+    assert excited == ["a!", "bb!", "ccc!"]
+
+    let filtered_words = [for w in words if w != "bb" { "[" + w + "]" }]
+    assert filtered_words == ["[a]", "[ccc]"]
+
+    // 6. Struct literals inside body & iterating over Vec<Struct>
+    let items = [for i in 0..4 {
+        Item { id: i, label: "item-${i}", value: (i as float) * 1.5 }
+    }]
+    assert items.len() == 4
+    assert items[2].label == "item-2"
+
+    let big_labels = [for it in items if it.id >= 2 { it.label + ":ok" }]
+    assert big_labels == ["item-2:ok", "item-3:ok"]
+
+    // 7. Iterating over Vec<(int, float)> with tuple destructuring
+    let pairs = [(1, 0.5), (2, 1.5), (3, 2.5)]
+    let pair_sums = [for (a, b) in pairs if a != 2 { (a as float) + b }]
+    assert pair_sums.len() == 2
+    assert abs(pair_sums[0] - 1.5) < 1e-12
+    assert abs(pair_sums[1] - 5.5) < 1e-12
+
+    // 8. Physical units preserved across range & vector comprehensions
+    let lens = [for i in 1..=3 { (i as float) * 2.0 [m] }]
+    let cm_vals = [for l in lens { l in [cm] }]
+    assert abs(sum(cm_vals) - 1200.0) < 1e-9
+
+    sum(sq) + sum(inc) + sum(evens) + sum(multi) + sum(odd_sq)
+}
+
+fn main() {
+    print("${check_all()}")
+}
+"#;
+    // sum(sq)=30 + sum(inc)=100 + sum(evens)=20 + sum(multi)=19 + sum(odd_sq)=34 = 203
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    let jit = compile_to_jit("brace_comprehensions.sci", src).expect("JIT should compile");
+    let res = jit.call_i64("check_all").expect("JIT should run");
+    assert_eq!(res, 203);
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "brace comprehensions must not leak RC-managed objects"
+    );
+
+    let out = compile_and_run_aot("brace_comprehensions_aot", src, None, &[]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "203");
 }

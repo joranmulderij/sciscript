@@ -33,7 +33,7 @@ let v = [1.0, 2.0, 3.0]                       // 1D vector literal
 let A = [1.0, 2.0; 3.0, 4.0]                  // 2x2 matrix (`;` separates rows)
 let Z = zeros(4, 4)                           // Mat<float, 4, 4>
 let O = ones(5)                               // Vec<float, 5>
-let sq = [i * i | i in 0..6]                  // comprehension -> Vec<int, ?> (stored as SciVec)
+let sq = [for i in 0..6 { i * i }]            // comprehension -> Vec<int, ?> (stored as SciVec)
 let names = ["alpha", "beta", "gamma"]        // Vec<str, 3> (SciObjVec)
 ```
 

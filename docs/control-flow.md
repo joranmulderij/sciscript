@@ -1,7 +1,7 @@
 ---
 title = "Functions, Control Flow & Modules"
 eyebrow = "Language Reference"
-description = "Functions, named and default arguments, pipes (|>), if/while/for loops, match pattern matching, set-builder comprehensions, and auto-discovered use imports."
+description = "Functions, named and default arguments, pipes (|>), if/while/for loops, match pattern matching, comprehensions, and auto-discovered use imports."
 lead = "Clean expression-oriented control flow, ergonomic function calls with named/default parameters, and zero-config local module discovery."
 ---
 
@@ -104,13 +104,18 @@ fn quadrant(x: int, y: int) -> str {
 }
 ```
 
-## Comprehensions (Set-Builder Syntax)
+## Comprehensions
 
-Build vectors concisely with single-generator range comprehensions and optional filter predicates:
+Build vectors concisely with `for` comprehensions over ranges or vectors, with optional `if` filters and full `{ ... }` block bodies:
 
 ```sci
-let squares = [(i * i) as float | i in 0..10]
-let evens   = [i as float | i in 0..20, i % 2 == 0]
+let squares = [for i in 0..10 { (i * i) as float }]
+let evens   = [for i in 0..20 if i % 2 == 0 { i as float }]
+let doubled = [for x in squares { x * 2.0 }]
+let shifted = [for i in 0..5 {
+    let f = i as float
+    f * f + 1.0
+}]
 ```
 
 ## Modules, Visibility & Imports (`use` / `pub`)
