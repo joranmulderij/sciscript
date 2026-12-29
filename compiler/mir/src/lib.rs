@@ -5,6 +5,8 @@ use std::collections::HashSet;
 
 use indexmap::IndexMap;
 use sciscript_ast::*;
+use sciscript_diag::{DiagBag, Diagnostic};
+use sciscript_span::Span;
 use sciscript_ty::{CheckedProgram, Ty};
 use sciscript_units::{UnitRegistry, UnitScale};
 
@@ -168,16 +170,29 @@ pub fn lower_program(prog: &Program, checked: &CheckedProgram) -> MirModule {
     lower_program_with_packages(prog, checked, &[])
 }
 
+pub fn lower_program_checked(prog: &Program, checked: &CheckedProgram) -> (MirModule, DiagBag) {
+    lower_program_with_packages_checked(prog, checked, &[])
+}
+
 pub fn lower_program_with_packages(
     prog: &Program,
     checked: &CheckedProgram,
     packages: &[PackageSource],
 ) -> MirModule {
+    lower_program_with_packages_checked(prog, checked, packages).0
+}
+
+pub fn lower_program_with_packages_checked(
+    prog: &Program,
+    checked: &CheckedProgram,
+    packages: &[PackageSource],
+) -> (MirModule, DiagBag) {
     let mut ctx = LowerCtx {
         checked,
         strings: Vec::new(),
         functions: Vec::new(),
         ad_requests: Vec::new(),
+        diags: DiagBag::new(),
         user_fns: IndexMap::new(),
         pkg_fns: IndexMap::new(),
         pkg_private_fns: IndexMap::new(),
@@ -574,10 +589,28 @@ pub fn lower_program_with_packages(
 
     // 5. Run Forward-Mode Automatic Differentiation MIR pass for every requested `ad.deriv(fn)`!
     let ad_reqs = std::mem::take(&mut ctx.ad_requests);
-    for (target_fn, jvp_name) in ad_reqs {
+    for (target_fn, jvp_name, call_span) in ad_reqs {
         if let Some(orig) = ctx.functions.iter().find(|f| f.name == target_fn).cloned() {
-            let jvp_fn = synthesize_forward_ad(&orig, &jvp_name);
-            ctx.functions.push(jvp_fn);
+            match synthesize_forward_ad_checked(&orig, &jvp_name) {
+                Ok(jvp_fn) => ctx.functions.push(jvp_fn),
+                Err(reason) => {
+                    ctx.diags.push(
+                        Diagnostic::error(format!(
+                            "cannot synthesize analytical derivative for `{target_fn}`: {reason}"
+                        ))
+                        .with_code("E0211")
+                        .with_label(call_span, "non-differentiable target"),
+                    );
+                }
+            }
+        } else {
+            ctx.diags.push(
+                Diagnostic::error(format!(
+                    "cannot synthesize analytical derivative for `{target_fn}`: function body is not available in MIR"
+                ))
+                .with_code("E0211")
+                .with_label(call_span, "no MIR body available for `ad.deriv`"),
+            );
         }
     }
 
@@ -586,10 +619,13 @@ pub fn lower_program_with_packages(
         insert_rc_pass(func);
     }
 
-    MirModule {
-        functions: ctx.functions,
-        strings: ctx.strings,
-    }
+    (
+        MirModule {
+            functions: ctx.functions,
+            strings: ctx.strings,
+        },
+        ctx.diags,
+    )
 }
 
 fn resolve_ast_ty_for_mir(ty: &TypeExpr) -> Ty {
@@ -646,7 +682,8 @@ struct LowerCtx<'a> {
     checked: &'a CheckedProgram,
     strings: Vec<String>,
     functions: Vec<MirFunction>,
-    ad_requests: Vec<(String, String)>,
+    ad_requests: Vec<(String, String, Span)>,
+    diags: DiagBag,
     user_fns: IndexMap<String, LoweredFnSig>,
     pkg_fns: IndexMap<(String, String), LoweredFnSig>,
     pkg_private_fns: IndexMap<String, IndexMap<String, LoweredFnSig>>,
@@ -667,10 +704,11 @@ impl<'a> LowerCtx<'a> {
         id
     }
 
-    fn request_jvp(&mut self, fn_name: &str) -> String {
+    fn request_jvp(&mut self, fn_name: &str, span: Span) -> String {
         let jvp_name = format!("{fn_name}__jvp");
-        if !self.ad_requests.iter().any(|(_, j)| j == &jvp_name) {
-            self.ad_requests.push((fn_name.to_string(), jvp_name.clone()));
+        if !self.ad_requests.iter().any(|(_, j, _)| j == &jvp_name) {
+            self.ad_requests
+                .push((fn_name.to_string(), jvp_name.clone(), span));
         }
         jvp_name
     }
@@ -3681,21 +3719,41 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         if let ExprKind::Field { target, name, .. } = &callee.kind {
             if let ExprKind::Ident(m) = &target.kind {
                 // Compiler-intrinsic `ad.deriv(f, x)` -> invokes synthesized `f__jvp(x, 1.0)`
-                if m == "ad" && name == "deriv" && args.len() == 2 {
-                    if let ExprKind::Ident(fn_name) = &args[0].value.kind {
-                        let jvp_name = self.ctx.request_jvp(fn_name);
-                        let (x, xt) = self.lower_expr(&args[1].value)?;
-                        let xf = self.ensure_f64(x, &xt);
-                        let one = self.new_local(MirTy::F64);
-                        self.emit(MirInst::ConstFloat { dst: one, val: 1.0 });
-                        let dst = self.new_local(MirTy::F64);
-                        self.emit(MirInst::Call {
-                            dst: Some(dst),
-                            callee: jvp_name,
-                            args: vec![xf, one],
-                        });
-                        return Some((dst, inferred_ty));
+                if m == "ad" && name == "deriv" {
+                    if args.len() == 2 {
+                        if let ExprKind::Ident(fn_name) = &args[0].value.kind {
+                            let jvp_name = self.ctx.request_jvp(fn_name, callee.span);
+                            let (x, xt) = self.lower_expr(&args[1].value)?;
+                            let xf = self.ensure_f64(x, &xt);
+                            let one = self.new_local(MirTy::F64);
+                            self.emit(MirInst::ConstFloat { dst: one, val: 1.0 });
+                            let dst = self.new_local(MirTy::F64);
+                            self.emit(MirInst::Call {
+                                dst: Some(dst),
+                                callee: jvp_name,
+                                args: vec![xf, one],
+                            });
+                            return Some((dst, inferred_ty));
+                        }
                     }
+                    self.ctx.diags.push(
+                        Diagnostic::error(
+                            "cannot lower `ad.deriv`: target must be the name of a top-level SciScript function",
+                        )
+                        .with_code("E0211")
+                        .with_label(callee.span, "unsupported `ad.deriv` target"),
+                    );
+                    return None;
+                }
+                if m == "ad" && name == "grad" {
+                    self.ctx.diags.push(
+                        Diagnostic::error(
+                            "`ad.grad` is not yet supported in MIR/codegen; use `ad.deriv` for scalar derivatives",
+                        )
+                        .with_code("E0211")
+                        .with_label(callee.span, "`ad.grad` cannot be lowered yet"),
+                    );
+                    return None;
                 }
                 // Generic package module function call (loaded from `.sci` package files)
                 if let Some(canonical) = self
@@ -4698,7 +4756,87 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
 
 /// Transforms a scalar MIR function `f(x: f64) -> f64` into its exact
 /// tangent function `f__jvp(x: f64, dx: f64) -> f64` using dual-number MIR propagation!
+///
+/// Panics if `orig` cannot be analytically differentiated; prefer
+/// [`synthesize_forward_ad_checked`] for fallible compilation.
 pub fn synthesize_forward_ad(orig: &MirFunction, jvp_name: &str) -> MirFunction {
+    synthesize_forward_ad_checked(orig, jvp_name)
+        .unwrap_or_else(|e| panic!("synthesize_forward_ad failed for `{}`: {e}", orig.name))
+}
+
+/// Fallible version of [`synthesize_forward_ad`] that returns an error whenever
+/// `orig` has an unsupported signature or contains an active operation without
+/// an analytical derivative rule.
+pub fn synthesize_forward_ad_checked(
+    orig: &MirFunction,
+    jvp_name: &str,
+) -> Result<MirFunction, String> {
+    if orig.params.len() != 1 {
+        return Err(format!(
+            "expected 1 parameter, found {}",
+            orig.params.len()
+        ));
+    }
+    let (p0, p0_ty) = orig.params[0];
+    if p0_ty != MirTy::F64 {
+        return Err(format!(
+            "parameter must be scalar float (`F64`), found `{p0_ty:?}`"
+        ));
+    }
+    if orig.ret_ty != MirTy::F64 {
+        return Err(format!(
+            "return type must be scalar float (`F64`), found `{:?}`",
+            orig.ret_ty
+        ));
+    }
+
+    // Compute the set of locals that depend on `p0` (fixed-point across CFG/loops).
+    let mut active: HashSet<LocalId> = HashSet::new();
+    active.insert(p0);
+    loop {
+        let before = active.len();
+        for blk in &orig.blocks {
+            for inst in &blk.insts {
+                // Comparisons produce `Bool` and control branching rather than carrying tangents.
+                if let MirInst::Binary { op, .. } = inst {
+                    if matches!(
+                        op,
+                        MirBinOp::IEq
+                            | MirBinOp::INe
+                            | MirBinOp::ILt
+                            | MirBinOp::ILe
+                            | MirBinOp::IGt
+                            | MirBinOp::IGe
+                            | MirBinOp::FEq
+                            | MirBinOp::FNe
+                            | MirBinOp::FLt
+                            | MirBinOp::FLe
+                            | MirBinOp::FGt
+                            | MirBinOp::FGe
+                            | MirBinOp::And
+                            | MirBinOp::Or
+                    ) {
+                        continue;
+                    }
+                }
+                let mut uses_active = false;
+                for_each_use(inst, |u| {
+                    if active.contains(&u) {
+                        uses_active = true;
+                    }
+                });
+                if uses_active {
+                    if let Some(dst) = inst_dst(inst) {
+                        active.insert(dst);
+                    }
+                }
+            }
+        }
+        if active.len() == before {
+            break;
+        }
+    }
+
     let mut locals = orig.locals.clone();
     // Map each F64 primal LocalId -> its shadow tangent LocalId (F64)
     let mut tangent_of: IndexMap<LocalId, LocalId> = IndexMap::new();
@@ -4712,10 +4850,8 @@ pub fn synthesize_forward_ad(orig: &MirFunction, jvp_name: &str) -> MirFunction 
 
     let mut params = orig.params.clone();
     // Append tangent parameter `dx` paired with param 0
-    if let Some(&(p0, MirTy::F64)) = orig.params.first() {
-        let dp0 = tangent_of[&p0];
-        params.push((dp0, MirTy::F64));
-    }
+    let dp0 = tangent_of[&p0];
+    params.push((dp0, MirTy::F64));
 
     let alloc = |locals: &mut Vec<MirTy>, ty: MirTy| -> LocalId {
         let id = LocalId(locals.len() as u32);
@@ -4749,6 +4885,12 @@ pub fn synthesize_forward_ad(orig: &MirFunction, jvp_name: &str) -> MirFunction 
                     }
                 }
                 MirInst::Unary { dst, op, src } => {
+                    if *op == MirUnaryOp::F2I && active.contains(src) {
+                        return Err(
+                            "converting a dependent float to `int` has no analytical derivative"
+                                .to_string(),
+                        );
+                    }
                     if let Some(&ddst) = tangent_of.get(dst) {
                         if let Some(&dsrc) = tangent_of.get(src) {
                             match op {
@@ -4862,6 +5004,11 @@ pub fn synthesize_forward_ad(orig: &MirFunction, jvp_name: &str) -> MirFunction 
                                     });
                                 }
                                 _ => {
+                                    if active.contains(src) {
+                                        return Err(format!(
+                                            "unary operation `{op:?}` has no analytical derivative"
+                                        ));
+                                    }
                                     insts.push(MirInst::ConstFloat {
                                         dst: ddst,
                                         val: 0.0,
@@ -4969,7 +5116,13 @@ pub fn synthesize_forward_ad(orig: &MirFunction, jvp_name: &str) -> MirFunction 
                                     ret_ty: MirTy::F64,
                                 });
                             }
-                            _ => {}
+                            _ => {
+                                if active.contains(lhs) || active.contains(rhs) {
+                                    return Err(format!(
+                                        "binary operation `{op:?}` has no analytical derivative"
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -5130,8 +5283,64 @@ pub fn synthesize_forward_ad(orig: &MirFunction, jvp_name: &str) -> MirFunction 
                                     rhs: denom,
                                 });
                             }
-                            _ => {}
+                            _ => {
+                                if active.contains(&u) {
+                                    return Err(format!(
+                                        "runtime function `{symbol}` has no analytical derivative"
+                                    ));
+                                }
+                            }
                         }
+                    } else if active.contains(&u)
+                        && !symbol.starts_with("sci_print_")
+                        && !symbol.starts_with("sci_fmt_")
+                        && symbol != "sci_assert"
+                    {
+                        return Err(format!(
+                            "runtime function `{symbol}` has no analytical derivative"
+                        ));
+                    }
+                }
+                MirInst::RuntimeCall {
+                    dst, symbol, args, ..
+                } => {
+                    if args.iter().any(|a| active.contains(a))
+                        && !symbol.starts_with("sci_print_")
+                        && !symbol.starts_with("sci_fmt_")
+                        && symbol != "sci_assert"
+                        && (dst.is_some()
+                            || symbol.contains("_set")
+                            || symbol.contains("_push")
+                            || symbol.contains("_store"))
+                    {
+                        return Err(format!(
+                            "runtime function `{symbol}` has no analytical derivative"
+                        ));
+                    }
+                }
+                MirInst::RuntimeCallWithStr {
+                    dst: Some(dst),
+                    symbol,
+                    prefix_args,
+                    ..
+                } => {
+                    if tangent_of.contains_key(dst)
+                        && prefix_args.iter().any(|a| active.contains(a))
+                    {
+                        return Err(format!(
+                            "runtime function `{symbol}` has no analytical derivative"
+                        ));
+                    }
+                }
+                MirInst::Call {
+                    dst: Some(_),
+                    callee,
+                    args,
+                } => {
+                    if args.iter().any(|a| active.contains(a)) {
+                        return Err(format!(
+                            "call to `{callee}` with a dependent argument has no analytical derivative"
+                        ));
                     }
                 }
                 _ => {}
@@ -5154,7 +5363,7 @@ pub fn synthesize_forward_ad(orig: &MirFunction, jvp_name: &str) -> MirFunction 
         });
     }
 
-    MirFunction {
+    Ok(MirFunction {
         name: jvp_name.to_string(),
         params,
         ret_ty: MirTy::F64,
@@ -5162,7 +5371,7 @@ pub fn synthesize_forward_ad(orig: &MirFunction, jvp_name: &str) -> MirFunction 
         blocks: new_blocks,
         is_exported: false,
         is_test: false,
-    }
+    })
 }
 
 // ============================================================================

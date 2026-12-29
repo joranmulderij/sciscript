@@ -5,10 +5,11 @@ edition.workspace = true
 
 [dependencies]
 sciscript-ast.workspace = true
+sciscript-diag.workspace = true
+sciscript-span.workspace = true
 sciscript-ty.workspace = true
 sciscript-units.workspace = true
 indexmap.workspace = true
 
 [dev-dependencies]
 sciscript-parser.workspace = true
-sciscript-span.workspace = true

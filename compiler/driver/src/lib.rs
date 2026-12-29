@@ -11,7 +11,7 @@ pub use sciscript_ast::PackageSource;
 
 use sciscript_codegen::{compile_jit_with_symbols, compile_object, CompiledJit};
 use sciscript_diag::{DiagBag, Diagnostic};
-use sciscript_mir::{lower_program_with_packages, MirInst, MirModule};
+use sciscript_mir::{lower_program_with_packages_checked, MirInst, MirModule};
 use sciscript_parser::parse;
 use sciscript_span::{FileId, SourceMap};
 use sciscript_ty::{check_with_packages, CheckedProgram};
@@ -77,11 +77,14 @@ where
     let (checked, ty_diags) = check_with_packages(&prog, &discovered.packages);
     diags.extend(ty_diags);
     let mir = if !diags.has_errors() {
-        Some(lower_program_with_packages(
-            &prog,
-            &checked,
-            &discovered.packages,
-        ))
+        let (mir_mod, mir_diags) =
+            lower_program_with_packages_checked(&prog, &checked, &discovered.packages);
+        diags.extend(mir_diags);
+        if diags.has_errors() {
+            None
+        } else {
+            Some(mir_mod)
+        }
     } else {
         None
     };

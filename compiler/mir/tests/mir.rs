@@ -1,4 +1,7 @@
-use sciscript_mir::{lower_program, BlockId, MirInst, MirModule, MirTerm};
+use sciscript_mir::{
+    lower_program, lower_program_checked, synthesize_forward_ad_checked, BlockId, LocalId, MirBinOp,
+    MirBlock, MirFunction, MirInst, MirModule, MirTerm, MirTy, MirUnaryOp,
+};
 use sciscript_parser::parse;
 use sciscript_span::FileId;
 use sciscript_ty::check;
@@ -300,4 +303,163 @@ fn main() {
     assert!(syms.contains(&"sci_print_sci_str"));
     assert!(syms.contains(&"sci_str_from_i64"));
     assert!(syms.contains(&"sci_str_from_bool"));
+}
+
+#[test]
+fn mir_ad_checked_rejects_unlowerable_and_non_differentiable_ir() {
+    // 1. `ad.grad` type-checks in `ty`, but MIR must emit an error diagnostic instead of silently dropping it.
+    let src = r#"
+fn g(v: Vec<float, 2>) -> float = dot(v, v)
+fn main() {
+    let _ = ad.grad(g, [1.0, 2.0])
+}
+"#;
+    let (prog, p_diags) = sciscript_parser::parse(sciscript_span::FileId(0), src);
+    assert!(!p_diags.has_errors());
+    let (checked, t_diags) = sciscript_ty::check(&prog);
+    assert!(!t_diags.has_errors());
+    let (_mir, mir_diags) = lower_program_checked(&prog, &checked);
+    assert!(
+        mir_diags.has_errors(),
+        "expected MIR diagnostic for unsupported `ad.grad`"
+    );
+
+    // 2. `synthesize_forward_ad_checked` rejects wrong arity / non-F64 signature
+    let bad_arity = MirFunction {
+        name: "bad_arity".into(),
+        params: vec![(LocalId(0), MirTy::F64), (LocalId(1), MirTy::F64)],
+        ret_ty: MirTy::F64,
+        locals: vec![MirTy::F64, MirTy::F64],
+        blocks: vec![MirBlock {
+            id: BlockId(0),
+            insts: vec![],
+            term: MirTerm::Return(Some(LocalId(0))),
+        }],
+        is_exported: false,
+        is_test: false,
+    };
+    assert!(synthesize_forward_ad_checked(&bad_arity, "bad_arity__jvp").is_err());
+
+    let bad_ret = MirFunction {
+        name: "bad_ret".into(),
+        params: vec![(LocalId(0), MirTy::F64)],
+        ret_ty: MirTy::I64,
+        locals: vec![MirTy::F64, MirTy::I64],
+        blocks: vec![MirBlock {
+            id: BlockId(0),
+            insts: vec![MirInst::ConstInt {
+                dst: LocalId(1),
+                val: 1,
+            }],
+            term: MirTerm::Return(Some(LocalId(1))),
+        }],
+        is_exported: false,
+        is_test: false,
+    };
+    assert!(synthesize_forward_ad_checked(&bad_ret, "bad_ret__jvp").is_err());
+
+    // 3. Rejects active unknown RuntimeCall (`sci_floor`)
+    let active_floor = MirFunction {
+        name: "active_floor".into(),
+        params: vec![(LocalId(0), MirTy::F64)],
+        ret_ty: MirTy::F64,
+        locals: vec![MirTy::F64, MirTy::F64],
+        blocks: vec![MirBlock {
+            id: BlockId(0),
+            insts: vec![MirInst::RuntimeCall {
+                dst: Some(LocalId(1)),
+                symbol: "sci_floor".into(),
+                args: vec![LocalId(0)],
+                ret_ty: MirTy::F64,
+            }],
+            term: MirTerm::Return(Some(LocalId(1))),
+        }],
+        is_exported: false,
+        is_test: false,
+    };
+    let err = synthesize_forward_ad_checked(&active_floor, "active_floor__jvp")
+        .expect_err("active sci_floor must be rejected");
+    assert!(err.contains("sci_floor"), "unexpected error: {err}");
+
+    // 4. Rejects active helper MirInst::Call
+    let active_call = MirFunction {
+        name: "active_call".into(),
+        params: vec![(LocalId(0), MirTy::F64)],
+        ret_ty: MirTy::F64,
+        locals: vec![MirTy::F64, MirTy::F64],
+        blocks: vec![MirBlock {
+            id: BlockId(0),
+            insts: vec![MirInst::Call {
+                dst: Some(LocalId(1)),
+                callee: "helper".into(),
+                args: vec![LocalId(0)],
+            }],
+            term: MirTerm::Return(Some(LocalId(1))),
+        }],
+        is_exported: false,
+        is_test: false,
+    };
+    let err = synthesize_forward_ad_checked(&active_call, "active_call__jvp")
+        .expect_err("active helper call must be rejected");
+    assert!(err.contains("helper"), "unexpected error: {err}");
+
+    // 5. Rejects active F2I conversion
+    let active_f2i = MirFunction {
+        name: "active_f2i".into(),
+        params: vec![(LocalId(0), MirTy::F64)],
+        ret_ty: MirTy::F64,
+        locals: vec![MirTy::F64, MirTy::I64, MirTy::F64],
+        blocks: vec![MirBlock {
+            id: BlockId(0),
+            insts: vec![
+                MirInst::Unary {
+                    dst: LocalId(1),
+                    op: MirUnaryOp::F2I,
+                    src: LocalId(0),
+                },
+                MirInst::Unary {
+                    dst: LocalId(2),
+                    op: MirUnaryOp::I2F,
+                    src: LocalId(1),
+                },
+            ],
+            term: MirTerm::Return(Some(LocalId(2))),
+        }],
+        is_exported: false,
+        is_test: false,
+    };
+    assert!(synthesize_forward_ad_checked(&active_f2i, "active_f2i__jvp").is_err());
+
+    // 6. Allows inactive `sci_floor` (on a constant) multiplied by active `x`
+    let inactive_floor = MirFunction {
+        name: "inactive_floor".into(),
+        params: vec![(LocalId(0), MirTy::F64)],
+        ret_ty: MirTy::F64,
+        locals: vec![MirTy::F64, MirTy::F64, MirTy::F64, MirTy::F64],
+        blocks: vec![MirBlock {
+            id: BlockId(0),
+            insts: vec![
+                MirInst::ConstFloat {
+                    dst: LocalId(1),
+                    val: 3.7,
+                },
+                MirInst::RuntimeCall {
+                    dst: Some(LocalId(2)),
+                    symbol: "sci_floor".into(),
+                    args: vec![LocalId(1)],
+                    ret_ty: MirTy::F64,
+                },
+                MirInst::Binary {
+                    dst: LocalId(3),
+                    op: MirBinOp::FMul,
+                    lhs: LocalId(0),
+                    rhs: LocalId(2),
+                },
+            ],
+            term: MirTerm::Return(Some(LocalId(3))),
+        }],
+        is_exported: false,
+        is_test: false,
+    };
+    assert!(synthesize_forward_ad_checked(&inactive_floor, "inactive_floor__jvp").is_ok());
 }

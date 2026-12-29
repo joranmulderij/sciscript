@@ -560,6 +560,9 @@ struct TypeChecker {
     active_dim_params: Vec<String>,
     active_type_params: Vec<String>,
     active_self_ty: Option<Ty>,
+    /// Deferred `(fn_name, call_span)` pairs from `ad.deriv(fn_name, x)` calls,
+    /// validated for analytical differentiability once all function bodies are type-checked.
+    ad_deriv_requests: Vec<(String, Span)>,
 }
 
 impl TypeChecker {
@@ -598,6 +601,7 @@ impl TypeChecker {
             active_dim_params: Vec::new(),
             active_type_params: Vec::new(),
             active_self_ty: None,
+            ad_deriv_requests: Vec::new(),
         };
         tc.register_builtins();
         tc
@@ -1300,6 +1304,9 @@ impl TypeChecker {
                 _ => {}
             }
         }
+
+        // Pass 4: verify analytical differentiability for every `ad.deriv(f, x)` target
+        self.validate_ad_requests(prog);
     }
 
     fn eval_const_unit_expr(&self, expr: &Expr) -> Option<ResolvedUnit> {
@@ -3845,8 +3852,119 @@ impl TypeChecker {
                                 if let (Ty::Fn { params, ret, .. }, x_ty) =
                                     (&arg_tys[0], &arg_tys[1])
                                 {
-                                    if let Some(p0) = params.first() {
+                                    let mut sig_ok = true;
+                                    if params.len() != 1 {
+                                        self.diags.push(
+                                            Diagnostic::error(format!(
+                                                "`ad.deriv` requires a function of 1 parameter, found {} parameters",
+                                                params.len()
+                                            ))
+                                            .with_code("E0211")
+                                            .with_label(
+                                                args[0].value.span,
+                                                "expected `fn(float) -> float`",
+                                            ),
+                                        );
+                                        sig_ok = false;
+                                    } else {
+                                        let p0 = &params[0];
+                                        if *p0 != Ty::Error && !matches!(p0, Ty::Float(_)) {
+                                            self.diags.push(
+                                                Diagnostic::error(format!(
+                                                    "`ad.deriv` requires a scalar `float` parameter, found `{p0}`"
+                                                ))
+                                                .with_code("E0211")
+                                                .with_label(
+                                                    args[0].value.span,
+                                                    "non-scalar parameter cannot be differentiated with `ad.deriv`",
+                                                ),
+                                            );
+                                            sig_ok = false;
+                                        }
                                         self.expect_compatible(p0, x_ty, args[1].value.span);
+                                    }
+                                    if **ret != Ty::Error && !matches!(ret.as_ref(), Ty::Float(_)) {
+                                        self.diags.push(
+                                            Diagnostic::error(format!(
+                                                "`ad.deriv` requires a scalar `float` return type, found `{ret}`"
+                                            ))
+                                            .with_code("E0211")
+                                            .with_label(
+                                                args[0].value.span,
+                                                "non-scalar return type cannot be differentiated with `ad.deriv`",
+                                            ),
+                                        );
+                                        sig_ok = false;
+                                    }
+                                    if sig_ok {
+                                        match &args[0].value.kind {
+                                            ExprKind::Ident(fn_name) => {
+                                                if self.lookup_var(fn_name).is_some() {
+                                                    self.diags.push(
+                                                        Diagnostic::error(format!(
+                                                            "cannot differentiate local function value `{fn_name}`: `ad.deriv` requires a statically known top-level SciScript function"
+                                                        ))
+                                                        .with_code("E0211")
+                                                        .with_label(
+                                                            args[0].value.span,
+                                                            "local variable or parameter has no statically known analytical derivative",
+                                                        ),
+                                                    );
+                                                } else if self.extern_fns.contains_key(fn_name) {
+                                                    self.diags.push(
+                                                        Diagnostic::error(format!(
+                                                            "cannot differentiate extern function `{fn_name}`: no analytical derivative is available"
+                                                        ))
+                                                        .with_code("E0211")
+                                                        .with_label(
+                                                            args[0].value.span,
+                                                            "extern function has no analytical derivative",
+                                                        ),
+                                                    );
+                                                } else if let Some(finfo) =
+                                                    self.functions.get(fn_name)
+                                                {
+                                                    if !finfo.generics.is_empty() {
+                                                        self.diags.push(
+                                                            Diagnostic::error(format!(
+                                                                "cannot differentiate generic function `{fn_name}` with `ad.deriv`"
+                                                            ))
+                                                            .with_code("E0211")
+                                                            .with_label(
+                                                                args[0].value.span,
+                                                                "generic function cannot be differentiated directly",
+                                                            ),
+                                                        );
+                                                    } else {
+                                                        self.ad_deriv_requests
+                                                            .push((fn_name.clone(), span));
+                                                    }
+                                                } else {
+                                                    self.diags.push(
+                                                        Diagnostic::error(format!(
+                                                            "cannot differentiate `{fn_name}`: `ad.deriv` requires a top-level SciScript function"
+                                                        ))
+                                                        .with_code("E0211")
+                                                        .with_label(
+                                                            args[0].value.span,
+                                                            "no analytical derivative available",
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                            _ => {
+                                                self.diags.push(
+                                                    Diagnostic::error(
+                                                        "cannot differentiate expression: `ad.deriv` requires the name of a top-level SciScript function",
+                                                    )
+                                                    .with_code("E0211")
+                                                    .with_label(
+                                                        args[0].value.span,
+                                                        "expected a top-level function name",
+                                                    ),
+                                                );
+                                            }
+                                        }
                                     }
                                     let dy = ret.elem_dim().unwrap_or(Dimension::DIMENSIONLESS);
                                     let dx = params
@@ -3883,6 +4001,21 @@ impl TypeChecker {
                                 }
                                 for a in args.iter().skip(2) {
                                     arg_tys.push(self.check_expr(&a.value));
+                                }
+                                if arg_tys.len() != 2 {
+                                    self.arity_error("ad.grad", 2, arg_tys.len(), span);
+                                    return Ty::Error;
+                                }
+                                if !matches!(arg_tys[0], Ty::Fn { .. } | Ty::Error) {
+                                    self.diags.push(
+                                        Diagnostic::error(format!(
+                                            "`ad.grad` first argument must be a function, found `{}`",
+                                            arg_tys[0]
+                                        ))
+                                        .with_code("E0204")
+                                        .with_label(args[0].value.span, "expected function"),
+                                    );
+                                    return Ty::Error;
                                 }
                                 arg_tys.get(1).cloned().unwrap_or(Ty::Vec(
                                     Box::new(Ty::float_dimless()),
@@ -4812,6 +4945,647 @@ impl TypeChecker {
             .with_label(span, "shape mismatch"),
         );
     }
+
+    // ------------------------------------------------------------------------
+    // Pass 4: Compile-Time Analytical Differentiability Validation (`ad.deriv`)
+    // ------------------------------------------------------------------------
+
+    fn validate_ad_requests(&mut self, prog: &Program) {
+        let requests = std::mem::take(&mut self.ad_deriv_requests);
+        if requests.is_empty() {
+            return;
+        }
+        let mut fn_decls: IndexMap<&str, &FnDecl> = IndexMap::new();
+        for item in &prog.items {
+            if let ItemKind::Fn(f) = &item.kind {
+                fn_decls.insert(f.name.as_str(), f);
+            }
+        }
+        let mut checked = std::collections::HashSet::new();
+        for (fn_name, deriv_span) in requests {
+            if !checked.insert(fn_name.clone()) {
+                continue;
+            }
+            if let Some(&f) = fn_decls.get(fn_name.as_str()) {
+                let mut active = std::collections::HashSet::new();
+                if let Some(p0) = f.params.first() {
+                    active.insert(p0.name.clone());
+                }
+                let mut reported = std::collections::HashSet::new();
+                self.check_ad_block(&f.body, &f.name, deriv_span, &mut active, &mut reported);
+            }
+        }
+    }
+
+    fn emit_ad_error(
+        &mut self,
+        span: Span,
+        deriv_span: Span,
+        msg: String,
+        label: impl Into<String>,
+        reported: &mut std::collections::HashSet<(u32, u32)>,
+    ) {
+        if reported.insert((span.start, span.end)) {
+            self.diags.push(
+                Diagnostic::error(msg)
+                    .with_code("E0211")
+                    .with_label(span, label)
+                    .with_secondary(deriv_span, "differentiated here via `ad.deriv`"),
+            );
+        }
+    }
+
+    fn check_ad_block(
+        &mut self,
+        blk: &Block,
+        fn_name: &str,
+        deriv_span: Span,
+        active: &mut std::collections::HashSet<String>,
+        reported: &mut std::collections::HashSet<(u32, u32)>,
+    ) -> bool {
+        let mut shadowed: Vec<(String, bool)> = Vec::new();
+        for stmt in &blk.stmts {
+            match &stmt.kind {
+                StmtKind::Let { pat, value, .. } => {
+                    let v_act = self.check_ad_expr(value, fn_name, deriv_span, active, reported);
+                    match pat {
+                        Pattern::Ident(name, _) => {
+                            let was_active = active.contains(name);
+                            shadowed.push((name.clone(), was_active));
+                            if v_act {
+                                active.insert(name.clone());
+                            } else {
+                                active.remove(name);
+                            }
+                        }
+                        Pattern::Wildcard(_) => {}
+                        _ if v_act => {
+                            self.emit_ad_error(
+                                stmt.span,
+                                deriv_span,
+                                format!(
+                                    "cannot differentiate `{fn_name}`: destructuring a dependent value is not supported by `ad.deriv`"
+                                ),
+                                "unsupported destructuring in `ad.deriv`",
+                                reported,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                StmtKind::Var { name, value, .. } => {
+                    let v_act = self.check_ad_expr(value, fn_name, deriv_span, active, reported);
+                    let was_active = active.contains(name);
+                    shadowed.push((name.clone(), was_active));
+                    if v_act {
+                        active.insert(name.clone());
+                    } else {
+                        active.remove(name);
+                    }
+                }
+                StmtKind::Return(Some(e)) => {
+                    self.check_ad_expr(e, fn_name, deriv_span, active, reported);
+                }
+                StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
+                StmtKind::Assert { cond, message } => {
+                    self.check_ad_expr(cond, fn_name, deriv_span, active, reported);
+                    if let Some(m) = message {
+                        self.check_ad_expr(m, fn_name, deriv_span, active, reported);
+                    }
+                }
+                StmtKind::For { iter, body, .. } => {
+                    self.check_ad_expr(iter, fn_name, deriv_span, active, reported);
+                    for _ in 0..16 {
+                        let before = active.len();
+                        self.check_ad_block(body, fn_name, deriv_span, active, reported);
+                        if active.len() == before {
+                            break;
+                        }
+                    }
+                }
+                StmtKind::While { cond, body } => {
+                    for _ in 0..16 {
+                        let before = active.len();
+                        self.check_ad_expr(cond, fn_name, deriv_span, active, reported);
+                        self.check_ad_block(body, fn_name, deriv_span, active, reported);
+                        if active.len() == before {
+                            break;
+                        }
+                    }
+                }
+                StmtKind::Expr(e) => {
+                    self.check_ad_expr(e, fn_name, deriv_span, active, reported);
+                }
+            }
+        }
+        let tail_active = blk
+            .tail
+            .as_deref()
+            .is_some_and(|e| self.check_ad_expr(e, fn_name, deriv_span, active, reported));
+        for (name, was_active) in shadowed.into_iter().rev() {
+            if was_active {
+                active.insert(name);
+            } else {
+                active.remove(&name);
+            }
+        }
+        tail_active
+    }
+
+    fn check_ad_expr(
+        &mut self,
+        expr: &Expr,
+        fn_name: &str,
+        deriv_span: Span,
+        active: &mut std::collections::HashSet<String>,
+        reported: &mut std::collections::HashSet<(u32, u32)>,
+    ) -> bool {
+        match &expr.kind {
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Imag(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Bytes(_) => false,
+            ExprKind::InterpStr(parts) => {
+                for p in parts {
+                    if let InterpPart::Expr { expr: e, .. } = p {
+                        self.check_ad_expr(e, fn_name, deriv_span, active, reported);
+                    }
+                }
+                false
+            }
+            ExprKind::Ident(name) => active.contains(name),
+            ExprKind::UnitAttach { expr: inner, .. }
+            | ExprKind::UnitConvert { expr: inner, .. } => {
+                self.check_ad_expr(inner, fn_name, deriv_span, active, reported)
+            }
+            ExprKind::Unary { op, expr: inner } => {
+                let act = self.check_ad_expr(inner, fn_name, deriv_span, active, reported);
+                if !act {
+                    return false;
+                }
+                match op {
+                    UnaryOp::Neg | UnaryOp::Pos => true,
+                    UnaryOp::Not | UnaryOp::BitNot => {
+                        self.emit_ad_error(
+                            expr.span,
+                            deriv_span,
+                            format!(
+                                "cannot differentiate `{fn_name}`: unary operator is not differentiable in `ad.deriv`"
+                            ),
+                            "non-differentiable operation",
+                            reported,
+                        );
+                        false
+                    }
+                }
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                if *op == BinaryOp::Pipe {
+                    let mut new_args = vec![CallArg {
+                        name: None,
+                        value: (**lhs).clone(),
+                    }];
+                    return match &rhs.kind {
+                        ExprKind::Call {
+                            callee,
+                            args,
+                            broadcast,
+                        } => {
+                            new_args.extend(args.iter().cloned());
+                            self.check_ad_call(
+                                callee,
+                                &new_args,
+                                *broadcast,
+                                expr.span,
+                                fn_name,
+                                deriv_span,
+                                active,
+                                reported,
+                            )
+                        }
+                        _ => self.check_ad_call(
+                            rhs, &new_args, false, expr.span, fn_name, deriv_span, active, reported,
+                        ),
+                    };
+                }
+                let l_act = self.check_ad_expr(lhs, fn_name, deriv_span, active, reported);
+                let r_act = self.check_ad_expr(rhs, fn_name, deriv_span, active, reported);
+                if !l_act && !r_act {
+                    return false;
+                }
+                match op {
+                    BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Pow => {
+                        let res_ty = self.expr_types.get(&(expr.span.start, expr.span.end));
+                        if matches!(res_ty, Some(Ty::Float(_)) | Some(Ty::Error) | None) {
+                            true
+                        } else {
+                            let ty_desc = res_ty.map(|t| t.to_string()).unwrap_or_default();
+                            self.emit_ad_error(
+                                expr.span,
+                                deriv_span,
+                                format!(
+                                    "cannot differentiate `{fn_name}`: non-scalar arithmetic on `{ty_desc}` is not supported by `ad.deriv`"
+                                ),
+                                "non-scalar operation cannot be differentiated",
+                                reported,
+                            );
+                            false
+                        }
+                    }
+                    BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge
+                    | BinaryOp::And
+                    | BinaryOp::Or => false,
+                    BinaryOp::Rem => {
+                        self.emit_ad_error(
+                            expr.span,
+                            deriv_span,
+                            format!(
+                                "cannot differentiate `{fn_name}`: remainder operator `%` has no analytical derivative in `ad.deriv`"
+                            ),
+                            "`%` is not differentiable",
+                            reported,
+                        );
+                        false
+                    }
+                    _ => {
+                        self.emit_ad_error(
+                            expr.span,
+                            deriv_span,
+                            format!(
+                                "cannot differentiate `{fn_name}`: operator is not supported by `ad.deriv`"
+                            ),
+                            "non-differentiable operation",
+                            reported,
+                        );
+                        false
+                    }
+                }
+            }
+            ExprKind::Assign { op, target, value } => {
+                let v_act = self.check_ad_expr(value, fn_name, deriv_span, active, reported);
+                match &target.kind {
+                    ExprKind::Ident(name) => {
+                        let is_scalar_op = matches!(
+                            op,
+                            AssignOp::Assign
+                                | AssignOp::AddAssign
+                                | AssignOp::SubAssign
+                                | AssignOp::MulAssign
+                                | AssignOp::DivAssign
+                        );
+                        let t_act = active.contains(name);
+                        if !is_scalar_op && (v_act || t_act) {
+                            self.emit_ad_error(
+                                expr.span,
+                                deriv_span,
+                                format!(
+                                    "cannot differentiate `{fn_name}`: broadcast assignment is not supported by `ad.deriv`"
+                                ),
+                                "unsupported assignment in `ad.deriv`",
+                                reported,
+                            );
+                        } else if v_act {
+                            active.insert(name.clone());
+                        }
+                    }
+                    _ => {
+                        self.check_ad_expr(target, fn_name, deriv_span, active, reported);
+                        if v_act {
+                            self.emit_ad_error(
+                                expr.span,
+                                deriv_span,
+                                format!(
+                                    "cannot differentiate `{fn_name}`: mutating a container element or struct field with a dependent value is not supported by `ad.deriv`"
+                                ),
+                                "mutation of aggregate cannot be tracked by `ad.deriv`",
+                                reported,
+                            );
+                        }
+                    }
+                }
+                false
+            }
+            ExprKind::Cast { expr: inner, .. } => {
+                let act = self.check_ad_expr(inner, fn_name, deriv_span, active, reported);
+                if !act {
+                    return false;
+                }
+                let res_ty = self
+                    .expr_types
+                    .get(&(expr.span.start, expr.span.end))
+                    .cloned();
+                if matches!(res_ty, Some(Ty::Float(_)) | Some(Ty::Error) | None) {
+                    true
+                } else {
+                    let ty_desc = res_ty.map(|t| t.to_string()).unwrap_or_default();
+                    self.emit_ad_error(
+                        expr.span,
+                        deriv_span,
+                        format!(
+                            "cannot differentiate `{fn_name}`: casting a dependent value to `{ty_desc}` is not differentiable"
+                        ),
+                        format!("cast to `{ty_desc}` loses derivative"),
+                        reported,
+                    );
+                    false
+                }
+            }
+            ExprKind::Call {
+                callee,
+                args,
+                broadcast,
+            } => self.check_ad_call(
+                callee, args, *broadcast, expr.span, fn_name, deriv_span, active, reported,
+            ),
+            ExprKind::Field { target, .. } => {
+                let t_act = self.check_ad_expr(target, fn_name, deriv_span, active, reported);
+                if t_act {
+                    self.emit_ad_error(
+                        expr.span,
+                        deriv_span,
+                        format!(
+                            "cannot differentiate `{fn_name}`: field access on a dependent value is not supported by `ad.deriv`"
+                        ),
+                        "unsupported field access in `ad.deriv`",
+                        reported,
+                    );
+                }
+                false
+            }
+            ExprKind::Index { target, indices } => {
+                let t_act = self.check_ad_expr(target, fn_name, deriv_span, active, reported);
+                let mut idx_act = false;
+                for idx in indices {
+                    match idx {
+                        IndexArg::Expr(e) => {
+                            idx_act |=
+                                self.check_ad_expr(e, fn_name, deriv_span, active, reported);
+                        }
+                        IndexArg::Range { start, end, .. } => {
+                            if let Some(s) = start {
+                                idx_act |=
+                                    self.check_ad_expr(s, fn_name, deriv_span, active, reported);
+                            }
+                            if let Some(e) = end {
+                                idx_act |=
+                                    self.check_ad_expr(e, fn_name, deriv_span, active, reported);
+                            }
+                        }
+                        IndexArg::FullRange => {}
+                    }
+                }
+                if t_act || idx_act {
+                    self.emit_ad_error(
+                        expr.span,
+                        deriv_span,
+                        format!(
+                            "cannot differentiate `{fn_name}`: indexing with a dependent value is not supported by `ad.deriv`"
+                        ),
+                        "unsupported indexing in `ad.deriv`",
+                        reported,
+                    );
+                }
+                false
+            }
+            ExprKind::Try(inner) => {
+                self.check_ad_expr(inner, fn_name, deriv_span, active, reported)
+            }
+            ExprKind::Tuple(elems) => {
+                let mut any_act = false;
+                for e in elems {
+                    any_act |= self.check_ad_expr(e, fn_name, deriv_span, active, reported);
+                }
+                if any_act {
+                    self.emit_ad_error(
+                        expr.span,
+                        deriv_span,
+                        format!(
+                            "cannot differentiate `{fn_name}`: tracking derivatives through tuples is not supported by `ad.deriv`"
+                        ),
+                        "composite value cannot carry derivative",
+                        reported,
+                    );
+                }
+                false
+            }
+            ExprKind::Array { rows } => {
+                let mut any_act = false;
+                for row in rows {
+                    for e in row {
+                        any_act |= self.check_ad_expr(e, fn_name, deriv_span, active, reported);
+                    }
+                }
+                if any_act {
+                    self.emit_ad_error(
+                        expr.span,
+                        deriv_span,
+                        format!(
+                            "cannot differentiate `{fn_name}`: tracking derivatives through vectors or matrices is not supported by `ad.deriv`"
+                        ),
+                        "composite value cannot carry derivative",
+                        reported,
+                    );
+                }
+                false
+            }
+            ExprKind::StructInit { fields, .. } => {
+                let mut any_act = false;
+                for (_, e) in fields {
+                    any_act |= self.check_ad_expr(e, fn_name, deriv_span, active, reported);
+                }
+                if any_act {
+                    self.emit_ad_error(
+                        expr.span,
+                        deriv_span,
+                        format!(
+                            "cannot differentiate `{fn_name}`: tracking derivatives through structs is not supported by `ad.deriv`"
+                        ),
+                        "composite value cannot carry derivative",
+                        reported,
+                    );
+                }
+                false
+            }
+            ExprKind::SetBuilder {
+                body,
+                generators,
+                filter,
+            } => {
+                let mut any_act = false;
+                for (_, iter) in generators {
+                    any_act |= self.check_ad_expr(iter, fn_name, deriv_span, active, reported);
+                }
+                if let Some(f) = filter {
+                    any_act |= self.check_ad_expr(f, fn_name, deriv_span, active, reported);
+                }
+                any_act |= self.check_ad_expr(body, fn_name, deriv_span, active, reported);
+                if any_act {
+                    self.emit_ad_error(
+                        expr.span,
+                        deriv_span,
+                        format!(
+                            "cannot differentiate `{fn_name}`: set-builder expressions with dependent values are not supported by `ad.deriv`"
+                        ),
+                        "unsupported expression in `ad.deriv`",
+                        reported,
+                    );
+                }
+                false
+            }
+            ExprKind::Closure { body, .. } => {
+                self.check_ad_expr(body, fn_name, deriv_span, active, reported);
+                false
+            }
+            ExprKind::Block(blk) => {
+                self.check_ad_block(blk, fn_name, deriv_span, active, reported)
+            }
+            ExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.check_ad_expr(cond, fn_name, deriv_span, active, reported);
+                let t_act =
+                    self.check_ad_block(then_branch, fn_name, deriv_span, active, reported);
+                let e_act = else_branch.as_deref().is_some_and(|eb| {
+                    self.check_ad_expr(eb, fn_name, deriv_span, active, reported)
+                });
+                t_act || e_act
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let s_act = self.check_ad_expr(scrutinee, fn_name, deriv_span, active, reported);
+                let mut any_act = false;
+                for arm in arms {
+                    let bound_name = match &arm.pat {
+                        Pattern::Ident(n, _) => Some(n.clone()),
+                        _ => None,
+                    };
+                    let prev = bound_name.as_ref().map(|n| active.contains(n));
+                    if let Some(n) = &bound_name {
+                        if s_act {
+                            active.insert(n.clone());
+                        } else {
+                            active.remove(n);
+                        }
+                    }
+                    if let Some(g) = &arm.guard {
+                        self.check_ad_expr(g, fn_name, deriv_span, active, reported);
+                    }
+                    any_act |= self.check_ad_expr(&arm.body, fn_name, deriv_span, active, reported);
+                    if let (Some(n), Some(was_active)) = (bound_name, prev) {
+                        if was_active {
+                            active.insert(n);
+                        } else {
+                            active.remove(&n);
+                        }
+                    }
+                }
+                any_act
+            }
+            ExprKind::Range { start, end, .. } => {
+                self.check_ad_expr(start, fn_name, deriv_span, active, reported);
+                self.check_ad_expr(end, fn_name, deriv_span, active, reported);
+                false
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_ad_call(
+        &mut self,
+        callee: &Expr,
+        args: &[CallArg],
+        broadcast: bool,
+        call_span: Span,
+        fn_name: &str,
+        deriv_span: Span,
+        active: &mut std::collections::HashSet<String>,
+        reported: &mut std::collections::HashSet<(u32, u32)>,
+    ) -> bool {
+        let mut any_arg_active = false;
+        for a in args {
+            any_arg_active |= self.check_ad_expr(&a.value, fn_name, deriv_span, active, reported);
+        }
+        if !any_arg_active {
+            return false;
+        }
+        if !broadcast {
+            if let ExprKind::Ident(name) = &callee.kind {
+                if name == "print" || name == "println" {
+                    return false;
+                }
+                if is_differentiable_scalar_builtin(name) && args.len() == 1 {
+                    let res_ty = self.expr_types.get(&(call_span.start, call_span.end));
+                    if matches!(res_ty, Some(Ty::Float(_)) | Some(Ty::Error) | None) {
+                        return true;
+                    }
+                }
+                let msg = if self.extern_fns.contains_key(name) {
+                    format!(
+                        "cannot differentiate `{fn_name}`: call to extern function `{name}` has no analytical derivative"
+                    )
+                } else if self.functions.contains_key(name) {
+                    format!(
+                        "cannot differentiate `{fn_name}`: calling helper function `{name}` with a dependent argument is not supported by `ad.deriv`"
+                    )
+                } else {
+                    format!(
+                        "cannot differentiate `{fn_name}`: `{name}` has no analytical derivative in `ad.deriv`"
+                    )
+                };
+                self.emit_ad_error(
+                    call_span,
+                    deriv_span,
+                    msg,
+                    format!("no analytical derivative rule for `{name}`"),
+                    reported,
+                );
+                return false;
+            }
+        }
+        self.emit_ad_error(
+            call_span,
+            deriv_span,
+            format!(
+                "cannot differentiate `{fn_name}`: call has no analytical derivative in `ad.deriv`"
+            ),
+            "no analytical derivative rule for this call",
+            reported,
+        );
+        false
+    }
+}
+
+fn is_differentiable_scalar_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "sin"
+            | "cos"
+            | "tan"
+            | "exp"
+            | "ln"
+            | "sqrt"
+            | "abs"
+            | "asin"
+            | "acos"
+            | "atan"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "log10"
+            | "log2"
+    )
 }
 
 fn promote_int_elem(ty: Ty, expected: Option<&Ty>) -> Ty {

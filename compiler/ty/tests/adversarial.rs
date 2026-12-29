@@ -1795,3 +1795,269 @@ fn main() {
 "#,
     );
 }
+
+#[test]
+fn autodiff_rejects_non_differentiable_targets_and_bodies() {
+    // 1. Extern function passed directly to ad.deriv
+    assert_errors(
+        r#"
+@link_name("sci_floor")
+extern "C" fn raw_floor(x: float) -> float
+
+fn main() {
+    let _ = ad.deriv(raw_floor, 1.5)
+}
+"#,
+        "E0211",
+    );
+
+    // 2. Function-typed parameter passed to ad.deriv
+    assert_errors(
+        r#"
+fn apply(f: fn(float) -> float, x: float) -> float {
+    ad.deriv(f, x)
+}
+"#,
+        "E0211",
+    );
+
+    // 3. Local variable aliasing a top-level function
+    assert_errors(
+        r#"
+fn sq(x: float) -> float = x * x
+fn main() {
+    let g = sq
+    let _ = ad.deriv(g, 2.0)
+}
+"#,
+        "E0211",
+    );
+
+    // 4. Inline closure passed to ad.deriv
+    assert_errors(
+        r#"
+fn main() {
+    let _ = ad.deriv(|x: float| -> float { x * x }, 2.0)
+}
+"#,
+        "E0211",
+    );
+
+    // 5. Wrong parameter count or non-scalar parameter/return types
+    assert_errors(
+        r#"
+fn two(x: float, y: float) -> float = x + y
+fn main() { let _ = ad.deriv(two, 1.0) }
+"#,
+        "E0211",
+    );
+    assert_errors(
+        r#"
+fn zero() -> float = 1.0
+fn main() { let _ = ad.deriv(zero, 1.0) }
+"#,
+        "E0211",
+    );
+    assert_errors(
+        r#"
+fn takes_vec(v: Vec<float, 2>) -> float = dot(v, v)
+fn main() { let _ = ad.deriv(takes_vec, [1.0, 2.0]) }
+"#,
+        "E0211",
+    );
+    assert_errors(
+        r#"
+fn ret_int(x: float) -> int = 1
+fn main() { let _ = ad.deriv(ret_int, 1.0) }
+"#,
+        "E0211",
+    );
+    assert_errors(
+        r#"
+fn ret_void(x: float) {}
+fn main() { let _ = ad.deriv(ret_void, 1.0) }
+"#,
+        "E0211",
+    );
+    assert_errors(
+        r#"
+fn gen_id<T>(x: float) -> float = x
+fn main() { let _ = ad.deriv(gen_id, 1.0) }
+"#,
+        "E0211",
+    );
+
+    // 6. Non-differentiable builtins (floor, ceil, round) on active x
+    assert_errors(
+        r#"
+fn f(x: float) -> float = floor(x)
+fn main() { let _ = ad.deriv(f, 1.5) }
+"#,
+        "E0211",
+    );
+    assert_errors(
+        r#"
+fn f(x: float) -> float = ceil(x) + 1.0
+fn main() { let _ = ad.deriv(f, 1.5) }
+"#,
+        "E0211",
+    );
+    assert_errors(
+        r#"
+fn f(x: float) -> float = round(x)
+fn main() { let _ = ad.deriv(f, 1.5) }
+"#,
+        "E0211",
+    );
+
+    // 7. Extern function called inside f with active x
+    assert_errors(
+        r#"
+@link_name("sci_floor")
+extern "C" fn raw_floor(x: float) -> float
+fn f(x: float) -> float = raw_floor(x) * 2.0
+fn main() { let _ = ad.deriv(f, 1.5) }
+"#,
+        "E0211",
+    );
+
+    // 8. Helper user function called with active x
+    assert_errors(
+        r#"
+fn helper(u: float) -> float = u * u
+fn f(x: float) -> float = helper(x)
+fn main() { let _ = ad.deriv(f, 2.0) }
+"#,
+        "E0211",
+    );
+
+    // 9. Remainder operator `%` and cast to `int` on active x
+    assert_errors(
+        r#"
+fn f(x: float) -> float = x % 2.0
+fn main() { let _ = ad.deriv(f, 3.5) }
+"#,
+        "E0211",
+    );
+    assert_errors(
+        r#"
+fn f(x: float) -> float {
+    let n = x as int
+    return n as float
+}
+fn main() { let _ = ad.deriv(f, 3.5) }
+"#,
+        "E0211",
+    );
+
+    // 10. Pipe into non-differentiable builtin
+    assert_errors(
+        r#"
+fn f(x: float) -> float = x |> floor
+fn main() { let _ = ad.deriv(f, 1.5) }
+"#,
+        "E0211",
+    );
+
+    // 11. Loop-carried indirect activity into a non-differentiable call
+    assert_errors(
+        r#"
+fn f(x: float) -> float {
+    var a = 0.0
+    var b = 0.0
+    for i in 0..3 {
+        a = b
+        b = x
+    }
+    return floor(a)
+}
+fn main() { let _ = ad.deriv(f, 1.5) }
+"#,
+        "E0211",
+    );
+
+    // 12. Composite values & container mutation with active x
+    assert_errors(
+        r#"
+struct Boxed { v: float }
+fn f(x: float) -> float {
+    let b = Boxed { v: x }
+    return b.v
+}
+fn main() { let _ = ad.deriv(f, 1.0) }
+"#,
+        "E0211",
+    );
+    assert_errors(
+        r#"
+fn f(x: float) -> float {
+    var v = [0.0]
+    v[0] = x
+    return v[0]
+}
+fn main() { let _ = ad.deriv(f, 1.0) }
+"#,
+        "E0211",
+    );
+
+    // 13. ad.grad arity and non-function validation
+    assert_errors(
+        "fn main() { let _ = ad.grad(123, [1.0]) }",
+        "function",
+    );
+    assert_errors(
+        "fn g(v: Vec<float, 2>) -> float = dot(v, v)\nfn main() { let _ = ad.grad(g) }",
+        "argument",
+    );
+
+    // 14. Valid differentiable functions must still pass cleanly:
+    // forward references, loops, branches, constants, inactive floor/helper calls, print, pipe
+    assert_ok(
+        r#"
+fn main() {
+    let _ = ad.deriv(loop_fn, 0.5)
+    let _ = ad.deriv(branch_fn, 0.5)
+    let _ = ad.deriv(const_fn, 0.5)
+    let _ = ad.deriv(inactive_calls_fn, 2.0)
+    let _ = ad.deriv(pipe_fn, 0.5)
+    let _ = ad.deriv(shadow_fn, 2.0)
+}
+
+fn helper(u: float) -> float = u * u
+
+fn loop_fn(x: float) -> float {
+    var total = 0.0
+    for i in 0..10 {
+        total += cos(x) - x
+    }
+    return total
+}
+
+fn branch_fn(x: float) -> float {
+    if x > 0.0 {
+        return x * x
+    } else {
+        return -x
+    }
+}
+
+fn const_fn(x: float) -> float = 42.0
+
+fn inactive_calls_fn(x: float) -> float {
+    print(x)
+    let c = floor(3.7) + helper(2.0)
+    return x * c
+}
+
+fn pipe_fn(x: float) -> float = x |> sin |> cos
+
+fn shadow_fn(x: float) -> float {
+    let y = {
+        let x = 3.7
+        floor(x)
+    }
+    return x * y
+}
+"#,
+    );
+}

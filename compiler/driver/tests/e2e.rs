@@ -2481,3 +2481,125 @@ fn main() {
     run_source(&virtual_entry.display().to_string(), src)
         .expect("printing and interpolating native extern Counter should succeed");
 }
+
+#[test]
+fn autodiff_errors_for_non_differentiable_and_succeeds_for_valid_control_flow() {
+    let invalid_cases = [
+        (
+            "extern_target",
+            r#"
+@link_name("sci_floor")
+extern "C" fn raw_floor(x: float) -> float
+fn main() { print(ad.deriv(raw_floor, 1.5)) }
+"#,
+        ),
+        (
+            "fn_param_target",
+            r#"
+fn deriv_of(f: fn(float) -> float, x: float) -> float = ad.deriv(f, x)
+fn sq(x: float) -> float = x * x
+fn main() { print(deriv_of(sq, 2.0)) }
+"#,
+        ),
+        (
+            "floor_on_x",
+            r#"
+fn f(x: float) -> float = floor(x)
+fn main() { print(ad.deriv(f, 1.5)) }
+"#,
+        ),
+        (
+            "helper_call_on_x",
+            r#"
+fn helper(u: float) -> float = u * u
+fn f(x: float) -> float = helper(x)
+fn main() { print(ad.deriv(f, 2.0)) }
+"#,
+        ),
+        (
+            "rem_on_x",
+            r#"
+fn f(x: float) -> float = x % 2.0
+fn main() { print(ad.deriv(f, 3.5)) }
+"#,
+        ),
+        (
+            "cast_to_int",
+            r#"
+fn f(x: float) -> float = (x as int) as float
+fn main() { print(ad.deriv(f, 3.5)) }
+"#,
+        ),
+        (
+            "ad_grad_unimplemented",
+            r#"
+fn g(v: Vec<float, 2>) -> float = dot(v, v)
+fn main() { let _ = ad.grad(g, [1.0, 2.0]) }
+"#,
+        ),
+    ];
+
+    for (label, src) in invalid_cases {
+        let res = compile_to_jit(&format!("{label}.sci"), src);
+        let err = match res {
+            Ok(_) => panic!("case `{label}` should have failed compilation with E0211"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("E0211"),
+            "case `{label}` expected E0211, got:\n{err}"
+        );
+    }
+
+    // Valid differentiable functions (loops, branches, constants, inactive floor/helper, pipe)
+    let valid_src = r#"
+fn helper(u: float) -> float = u * u
+
+fn loop_acc(x: float) -> float {
+    var total = 0.0
+    for i in 0..10 {
+        total += cos(x) - x
+    }
+    return total
+}
+
+fn piecewise(x: float) -> float {
+    if x > 0.0 {
+        return x * x
+    } else {
+        return -3.0 * x
+    }
+}
+
+fn constant_fn(x: float) -> float = 42.0
+
+fn inactive_helpers(x: float) -> float {
+    let c = floor(3.7) + helper(2.0)
+    return x * c
+}
+
+fn piped(x: float) -> float = x |> sin |> cos
+
+fn d_loop(x: float) -> float = ad.deriv(loop_acc, x)
+fn d_piecewise(x: float) -> float = ad.deriv(piecewise, x)
+fn d_const(x: float) -> float = ad.deriv(constant_fn, x)
+fn d_inactive(x: float) -> float = ad.deriv(inactive_helpers, x)
+fn d_piped(x: float) -> float = ad.deriv(piped, x)
+"#;
+    let jit = compile_to_jit("ad_valid_cases.sci", valid_src)
+        .expect("valid differentiable functions should compile");
+
+    let x = 0.7_f64;
+    let got_loop = jit.call_f64_1("d_loop", x).unwrap();
+    let exp_loop = 10.0 * (-x.sin() - 1.0);
+    assert!((got_loop - exp_loop).abs() < 1e-12, "{got_loop} vs {exp_loop}");
+
+    assert!((jit.call_f64_1("d_piecewise", 3.0).unwrap() - 6.0).abs() < 1e-12);
+    assert!((jit.call_f64_1("d_piecewise", -2.0).unwrap() - (-3.0)).abs() < 1e-12);
+    assert!((jit.call_f64_1("d_const", 5.0).unwrap() - 0.0).abs() < 1e-12);
+    assert!((jit.call_f64_1("d_inactive", 5.0).unwrap() - 7.0).abs() < 1e-12);
+
+    let got_piped = jit.call_f64_1("d_piped", x).unwrap();
+    let exp_piped = -x.sin().sin() * x.cos();
+    assert!((got_piped - exp_piped).abs() < 1e-12, "{got_piped} vs {exp_piped}");
+}
