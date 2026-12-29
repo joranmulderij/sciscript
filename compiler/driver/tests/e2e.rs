@@ -2729,3 +2729,229 @@ fn main() {
     let out = compile_and_run_aot("brace_comprehensions_aot", src, None, &[]);
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "203");
 }
+
+#[test]
+fn jit_and_aot_phase1_inline_ops_and_phase2_fused_broadcasts() {
+    let src = r#"
+struct Particle {
+    pub x: float
+    pub id: int
+    pub alive: bool
+    pub name: str
+    pub vel: Vec<float, ?>
+}
+
+enum Op {
+    Zero
+    Bias(offset: float, scale: int)
+}
+
+fn poly_with_inlined_reads(x: float) -> float {
+    let c = [3.0, 2.0]
+    let M = [1.0, 4.0; 5.0, 6.0]
+    let p = Particle { x: 10.0, id: 1, alive: true, name: "p", vel: [0.0] }
+    c[0] * x * x + M[1, 0] * x + p.x
+}
+
+fn run_all() -> float {
+    // 1. Inline Vec/Mat positive & negative indexing + compound assignments
+    var v = [10.0, 20.0, 30.0, 40.0]
+    assert v.len() == 4
+    assert abs(v[-1] - 40.0) < 1e-12
+    v[-1] = 45.0
+    v[1] += 5.0
+    v[-4] *= 2.0
+    assert abs(v[0] - 20.0) < 1e-12
+    assert abs(v[1] - 25.0) < 1e-12
+    assert abs(v[3] - 45.0) < 1e-12
+
+    var M = [1.0, 2.0, 3.0; 4.0, 5.0, 6.0]
+    assert abs(M[1, 2] - 6.0) < 1e-12
+    assert abs(M[-1, -1] - 6.0) < 1e-12
+    assert abs(M[-2, -3] - 1.0) < 1e-12
+    M[-1, -2] += 10.0
+    M[0, -1] *= 3.0
+    assert abs(M[1, 1] - 15.0) < 1e-12
+    assert abs(M[0, 2] - 9.0) < 1e-12
+
+    // 2. Inline scalar struct fields + RC fields + enum matching
+    var p = Particle { x: 1.5, id: 7, alive: true, name: "alpha", vel: [1.0, 2.0] }
+    p.x += 2.5
+    p.id *= 3
+    p.alive = false
+    p.vel .+= 10.0
+    p.vel .*= 2.0
+    assert abs(p.x - 4.0) < 1e-12
+    assert p.id == 21
+    assert p.alive == false
+    assert abs(p.vel[0] - 22.0) < 1e-12 && abs(p.vel[1] - 24.0) < 1e-12
+
+    let op1 = Op.Bias(2.5, 4)
+    let op2 = Op.Zero
+    let eval_op1 = match op1 {
+        Op.Zero => 0.0,
+        Op.Bias(off, sc) => off + (sc as float),
+    }
+    let eval_op2 = match op2 {
+        Op.Zero => 1.0,
+        Op.Bias(off, _) => off,
+    }
+    assert abs(eval_op1 - 6.5) < 1e-12
+    assert abs(eval_op2 - 1.0) < 1e-12
+
+    // 3. Inline Retain/Release stress across loops & rebindings
+    var shared = [1.0, 2.0, 3.0]
+    for i in 0..20 {
+        let alias1 = shared
+        let alias2 = alias1
+        assert abs(alias2[0] - 1.0) < 1e-12
+        if i % 2 == 0 {
+            shared = copy(alias2)
+        }
+    }
+
+    // 4. Phase 2 fused vector broadcasts (multi-op, repeated leaf, scalar LHS/RHS, empty)
+    let xs = linspace(0.0, 3.141592653589793, 64)
+    let ones = (sin.(xs) .^ 2) .+ (cos.(xs) .^ 2)
+    assert abs(sum(ones) - 64.0) < 1e-10
+
+    let a = [1.0, 2.0, 4.0]
+    let b = [4.0, 9.0, 16.0]
+    let combo = abs.(log10.(exp.(ln.(a .* 10.0)))) .+ sqrt.(b) .- (-a)
+    // log10(10*a) + sqrt(b) + a:
+    //   i=0: 1.0 + 2.0 + 1.0 = 4.0
+    //   i=1: (1 + log10(2)) + 3.0 + 2.0
+    //   i=2: (1 + log10(4)) + 4.0 + 4.0
+    assert abs(combo[0] - 4.0) < 1e-12
+    assert abs(combo[1] - (6.0 + log10(2.0))) < 1e-12
+    assert abs(combo[2] - (9.0 + log10(4.0))) < 1e-12
+
+    let scalar_ops = (a .* 2.0 .+ 3.0) ./ 2.0 .+ (b .^ 0.5) .- 1.0
+    // a + 1.5 + sqrt(b) - 1.0 = a + sqrt(b) + 0.5 = [3.5, 5.5, 8.5]
+    assert abs(scalar_ops[0] - 3.5) < 1e-12
+    assert abs(scalar_ops[1] - 5.5) < 1e-12
+    assert abs(scalar_ops[2] - 8.5) < 1e-12
+
+    let empty_v: Vec<float, ?> = zeros(0)
+    let empty_res = (sin.(empty_v) .^ 2) .+ 1.0
+    assert empty_res.len() == 0
+
+    // 5. Fused broadcasts with units & affine temperature conversion + Mat*Vec leaf
+    let d1 = [1.0, 2.0] [m]
+    let d2 = [0.5, 1.5] [m]
+    let d_cm = (d1 .+ d2) in [cm]
+    assert abs(d_cm[0] - 150.0) < 1e-9 && abs(d_cm[1] - 350.0) < 1e-9
+
+    let temps_k = [273.15, 373.15] [K]
+    let temps_c = (temps_k .+ 10.0 [K]) in [degC]
+    assert abs(temps_c[0] - 10.0) < 1e-9 && abs(temps_c[1] - 110.0) < 1e-9
+
+    let A2 = [2.0, 0.0; 0.0, 3.0]
+    let v2 = [4.0, 5.0]
+    let mv_fused = (A2 * v2) .* 2.0 .+ 1.0
+    assert abs(mv_fused[0] - 17.0) < 1e-12 && abs(mv_fused[1] - 31.0) < 1e-12
+
+    // 6. Phase 2 fused matrix broadcasts (non-square 2x3 + compound assigns + empty)
+    let P = [1.0, 2.0, 3.0; 4.0, 5.0, 6.0]
+    let Q = [2.0, 1.0, 0.5; 0.5, 2.0, 1.0]
+    let mat_trig = (sin.(P) .^ 2) .+ (cos.(P) .^ 2)
+    assert abs(sum(mat_trig) - 6.0) < 1e-11
+
+    let mat_expr = 2.0 * P .+ (-Q) .* 4.0 .+ 1.0
+    // (0,0): 2-8+1 = -5; (1,2): 12-4+1 = 9
+    assert abs(mat_expr[0, 0] - (-5.0)) < 1e-12
+    assert abs(mat_expr[1, 2] - 9.0) < 1e-12
+
+    var mut_m = copy(P)
+    mut_m += Q
+    mut_m .-= 1.0
+    mut_m .*= 2.0
+    mut_m ./= 4.0
+    // (0,0): (1+2-1)*2/4 = 1.0; (1,2): (6+1-1)*2/4 = 3.0
+    assert abs(mut_m[0, 0] - 1.0) < 1e-12
+    assert abs(mut_m[1, 2] - 3.0) < 1e-12
+
+    let empty_m = zeros(0, 0) .+ zeros(0, 0)
+    let (er, ec) = empty_m.shape()
+    assert er == 0 && ec == 0
+
+    // 7. Forward-mode AD with inactive inline Vec/Mat/Struct reads: d/dx(3x^2 + 5x + 10) at x=2 -> 17
+    let deriv = ad.deriv(poly_with_inlined_reads, 2.0)
+    assert abs(deriv - 17.0) < 1e-12
+
+    sum(scalar_ops) + deriv
+}
+
+fn main() {
+    print("${run_all():.1f}")
+}
+"#;
+    // sum(scalar_ops)=17.5 + deriv=17.0 = 34.5
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    let jit = compile_to_jit("phase1_phase2.sci", src).expect("JIT compile should succeed");
+    let res = jit.call_f64("run_all").expect("JIT run should succeed");
+    assert!((res - 34.5).abs() < 1e-9, "got {res}");
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "Phase 1/2 inline ops and fused broadcasts must have zero RC leaks"
+    );
+
+    let out = compile_and_run_aot("phase1_phase2_aot", src, None, &[]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "34.5");
+
+    // 8. Runtime safety checks: inline OOB & fused broadcast shape mismatches must error cleanly
+    let error_cases = [
+        (
+            "fn main() { let v: Vec<float, ?> = [1.0, 2.0]\n let _ = v[5] }",
+            "out of bounds",
+        ),
+        (
+            "fn main() { let v: Vec<float, ?> = [1.0, 2.0]\n let _ = v[-3] }",
+            "out of bounds",
+        ),
+        (
+            "fn main() { var v: Vec<float, ?> = [1.0, 2.0]\n v[4] = 9.0 }",
+            "out of bounds",
+        ),
+        (
+            "fn main() { let M: Mat<float, ?, ?> = [1.0, 2.0; 3.0, 4.0]\n let _ = M[2, 0] }",
+            "matrix row",
+        ),
+        (
+            "fn main() { let M: Mat<float, ?, ?> = [1.0, 2.0; 3.0, 4.0]\n let _ = M[0, -3] }",
+            "matrix column",
+        ),
+        (
+            "fn main() { var M: Mat<float, ?, ?> = [1.0, 2.0; 3.0, 4.0]\n M[0, 5] = 1.0 }",
+            "matrix column",
+        ),
+        (
+            "fn main() { let a: Vec<float, ?> = [1.0, 2.0]\n let b: Vec<float, ?> = [1.0, 2.0, 3.0]\n let _ = a .+ b }",
+            "vector length mismatch",
+        ),
+        (
+            "fn main() { let A: Mat<float, ?, ?> = zeros(2, 2)\n let B: Mat<float, ?, ?> = zeros(3, 2)\n let _ = A .+ B }",
+            "matrix row mismatch",
+        ),
+        (
+            "fn main() { let A: Mat<float, ?, ?> = zeros(2, 2)\n let B: Mat<float, ?, ?> = zeros(2, 3)\n let _ = A .+ B }",
+            "matrix column mismatch",
+        ),
+    ];
+
+    for (case_src, expected_err) in error_cases {
+        sciscript_stdlib::sciscript_rt::reset_live_objects();
+        let err = run_source("phase12_err.sci", case_src)
+            .expect_err(&format!("expected runtime error for `{case_src}`"));
+        assert!(
+            err.contains(expected_err),
+            "expected `{expected_err}` in `{err}` for `{case_src}`"
+        );
+        assert_eq!(
+            sciscript_stdlib::sciscript_rt::sci_live_objects(),
+            0,
+            "runtime error path must not leak RC objects for `{case_src}`"
+        );
+    }
+}

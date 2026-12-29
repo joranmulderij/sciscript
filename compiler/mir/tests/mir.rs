@@ -78,10 +78,6 @@ fn work(k: int) -> float {
         .collect();
     for expected in [
         "sci_tuple_new",
-        "sci_tuple_set_f64",
-        "sci_tuple_set_i64",
-        "sci_tuple_set_bool",
-        "sci_tuple_get_bool",
         "sci_tanh",
         "sci_atan",
         "sci_log10",
@@ -95,6 +91,31 @@ fn work(k: int) -> float {
             "expected MIR call to `{expected}`, got {all_syms:?}"
         );
     }
+    // Scalar tuple/struct field accesses are lowered inline (zero C-ABI tuple get/set calls)
+    for forbidden in [
+        "sci_tuple_set_f64",
+        "sci_tuple_get_f64",
+        "sci_tuple_set_i64",
+        "sci_tuple_get_i64",
+        "sci_tuple_set_bool",
+        "sci_tuple_get_bool",
+    ] {
+        assert!(
+            !all_syms.contains(&forbidden),
+            "scalar tuple access `{forbidden}` should be inlined in MIR, got {all_syms:?}"
+        );
+    }
+    let has_inline_set = f.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i, MirInst::TupleSetScalar { ty: MirTy::F64, .. }))
+    });
+    let has_inline_bool_get = f.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i, MirInst::TupleGetScalar { ty: MirTy::Bool, .. }))
+    });
+    assert!(has_inline_set && has_inline_bool_get);
 }
 
 #[test]
@@ -160,8 +181,19 @@ fn demo() -> float {
             _ => None,
         })
         .collect();
-    assert!(syms.contains(&"sci_vec_add_scalar"));
-    assert!(syms.contains(&"sci_vec_scale"));
+    assert!(
+        !syms.contains(&"sci_vec_add_scalar") && !syms.contains(&"sci_vec_scale"),
+        "compound vector broadcast assigns should lower to inline MIR loops, got {syms:?}"
+    );
+    let has_vec_get = f
+        .blocks
+        .iter()
+        .any(|b| b.insts.iter().any(|i| matches!(i, MirInst::VecGet { .. })));
+    let has_vec_set = f
+        .blocks
+        .iter()
+        .any(|b| b.insts.iter().any(|i| matches!(i, MirInst::VecSet { .. })));
+    assert!(has_vec_get && has_vec_set);
 }
 
 #[test]
@@ -196,8 +228,19 @@ fn update(flag: bool) -> float {
         })
         .collect();
     assert!(syms.contains(&"sci_abs"));
-    assert!(syms.contains(&"sci_mat_set"));
-    assert!(syms.contains(&"sci_vec_set"));
+    assert!(
+        !syms.contains(&"sci_mat_set") && !syms.contains(&"sci_vec_set"),
+        "matrix/vector index writes should lower to inline MIR instructions"
+    );
+    let has_mat_set = f
+        .blocks
+        .iter()
+        .any(|b| b.insts.iter().any(|i| matches!(i, MirInst::MatSet { .. })));
+    let has_vec_set = f
+        .blocks
+        .iter()
+        .any(|b| b.insts.iter().any(|i| matches!(i, MirInst::VecSet { .. })));
+    assert!(has_mat_set && has_vec_set);
 }
 
 #[test]
@@ -462,4 +505,194 @@ fn main() {
         is_test: false,
     };
     assert!(synthesize_forward_ad_checked(&inactive_floor, "inactive_floor__jvp").is_ok());
+}
+
+#[test]
+fn phase1_inlines_vec_mat_struct_and_enum_ops_and_supports_inactive_ad_reads() {
+    let mir = lower_src(
+        r#"
+struct Cfg {
+    pub k: float
+    pub n: int
+    pub active: bool
+}
+
+enum Kind {
+    Zero
+    Scale(factor: float)
+}
+
+fn kernel(mut v: Vec<float, ?>, mut M: Mat<float, ?, ?>, mut cfg: Cfg, k: Kind) -> float {
+    let n = v.len()
+    v[0] = v[1] + M[0, 1]
+    M[1, 0] = cfg.k * (cfg.n as float)
+    cfg.k = v[0]
+    let f = match k {
+        Kind.Zero => 0.0,
+        Kind.Scale(factor) => factor,
+    }
+    if cfg.active { f + (n as float) } else { 0.0 }
+}
+
+fn poly_with_table(x: float) -> float {
+    let coeffs = [2.0, 3.0]
+    let M = [1.0, 4.0; 5.0, 6.0]
+    let cfg = Cfg { k: 7.0, n: 1, active: true }
+    coeffs[0] * x * x + M[1, 0] * x + cfg.k
+}
+
+fn d_poly(x: float) -> float = ad.deriv(poly_with_table, x)
+"#,
+    );
+
+    let f = mir.functions.iter().find(|f| f.name == "kernel").unwrap();
+    let rt_syms: Vec<&str> = f
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .filter_map(|i| match i {
+            MirInst::RuntimeCall { symbol, .. } => Some(symbol.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        rt_syms.is_empty(),
+        "kernel should have zero runtime calls with Phase 1 inlining, got {rt_syms:?}"
+    );
+    let all_insts: Vec<&MirInst> = f.blocks.iter().flat_map(|b| b.insts.iter()).collect();
+    assert!(all_insts.iter().any(|i| matches!(i, MirInst::VecLen { .. })));
+    assert!(all_insts.iter().any(|i| matches!(i, MirInst::VecGet { .. })));
+    assert!(all_insts.iter().any(|i| matches!(i, MirInst::VecSet { .. })));
+    assert!(all_insts.iter().any(|i| matches!(i, MirInst::MatGet { .. })));
+    assert!(all_insts.iter().any(|i| matches!(i, MirInst::MatSet { .. })));
+    assert!(all_insts.iter().any(|i| matches!(i, MirInst::TupleGetScalar { .. })));
+    assert!(all_insts.iter().any(|i| matches!(i, MirInst::TupleSetScalar { .. })));
+
+    // AD synthesis succeeded for `poly_with_table` with inactive inline Vec/Mat/Struct reads
+    assert!(
+        mir.functions.iter().any(|f| f.name == "poly_with_table__jvp"),
+        "expected poly_with_table__jvp to be synthesized"
+    );
+
+    // Active VecGet in synthesize_forward_ad_checked is rejected cleanly
+    let active_vec_get = MirFunction {
+        name: "bad_vec_ad".into(),
+        params: vec![(LocalId(0), MirTy::F64)],
+        ret_ty: MirTy::F64,
+        locals: vec![MirTy::F64, MirTy::Ptr, MirTy::I64, MirTy::F64],
+        blocks: vec![MirBlock {
+            id: BlockId(0),
+            insts: vec![
+                MirInst::Unary {
+                    dst: LocalId(2),
+                    op: MirUnaryOp::F2I,
+                    src: LocalId(0),
+                },
+                MirInst::VecGet {
+                    dst: LocalId(3),
+                    vec: LocalId(1),
+                    idx: LocalId(2),
+                },
+            ],
+            term: MirTerm::Return(Some(LocalId(3))),
+        }],
+        is_exported: false,
+        is_test: false,
+    };
+    assert!(synthesize_forward_ad_checked(&active_vec_get, "bad_vec_ad__jvp").is_err());
+}
+
+#[test]
+fn phase2_fuses_compound_vec_and_mat_broadcasts_into_single_allocation_loops() {
+    let mir = lower_src(
+        r#"
+fn trig_identity(xs: Vec<float, ?>) -> Vec<float, ?> {
+    (sin.(xs) .^ 2) .+ (cos.(xs) .^ 2)
+}
+
+fn mat_blend(A: Mat<float, ?, ?>, B: Mat<float, ?, ?>) -> Mat<float, ?, ?> {
+    (sin.(A) .^ 2) .+ 2.0 * B .- 1.0
+}
+
+fn affine_units(A: Mat<float, ?, ?>, v: Vec<float, ?>, b: Vec<float[m], ?>) -> Vec<float, ?> {
+    ((A * v) [m] .+ b) in [cm]
+}
+"#,
+    );
+
+    // 1. `(sin.(xs) .^ 2) .+ (cos.(xs) .^ 2)`:
+    //    - Exactly ONE `sci_vec_new` allocation (instead of 5)
+    //    - ZERO runtime vector broadcast math calls
+    //    - Exactly ONE `VecGet` per iteration (leaf `xs` cached!)
+    //    - Exactly ONE `VecSet`
+    let f1 = mir.functions.iter().find(|f| f.name == "trig_identity").unwrap();
+    let f1_insts: Vec<&MirInst> = f1.blocks.iter().flat_map(|b| b.insts.iter()).collect();
+    let vec_new_count = f1_insts
+        .iter()
+        .filter(|i| matches!(i, MirInst::RuntimeCall { symbol, .. } if symbol == "sci_vec_new"))
+        .count();
+    assert_eq!(vec_new_count, 1, "fused vec broadcast must allocate exactly 1 vector");
+    let vec_get_count = f1_insts
+        .iter()
+        .filter(|i| matches!(i, MirInst::VecGet { .. }))
+        .count();
+    assert_eq!(vec_get_count, 1, "repeated leaf `xs` must be loaded only once per iteration");
+    let vec_set_count = f1_insts
+        .iter()
+        .filter(|i| matches!(i, MirInst::VecSet { .. }))
+        .count();
+    assert_eq!(vec_set_count, 1);
+    for inst in &f1_insts {
+        if let MirInst::RuntimeCall { symbol, .. } = inst {
+            assert!(
+                symbol == "sci_vec_new",
+                "unexpected runtime call `{symbol}` in fused vec broadcast"
+            );
+        }
+    }
+
+    // 2. `(sin.(A) .^ 2) .+ 2.0 * B .- 1.0`:
+    //    - Exactly ONE `sci_mat_new` allocation
+    //    - Row & column `CheckEq` shape checks emitted before loop
+    //    - ZERO `sci_mat_add` / `sci_mat_scale` / `sci_mat_map_unary` / `sci_mat_pow_scalar` calls
+    let f2 = mir.functions.iter().find(|f| f.name == "mat_blend").unwrap();
+    let f2_insts: Vec<&MirInst> = f2.blocks.iter().flat_map(|b| b.insts.iter()).collect();
+    let mat_new_count = f2_insts
+        .iter()
+        .filter(|i| matches!(i, MirInst::RuntimeCall { symbol, .. } if symbol == "sci_mat_new"))
+        .count();
+    assert_eq!(mat_new_count, 1, "fused mat broadcast must allocate exactly 1 matrix");
+    assert!(f2_insts.iter().any(|i| matches!(i, MirInst::CheckEq { kind: 1, .. })));
+    assert!(f2_insts.iter().any(|i| matches!(i, MirInst::CheckEq { kind: 2, .. })));
+    assert_eq!(
+        f2_insts.iter().filter(|i| matches!(i, MirInst::MatGet { .. })).count(),
+        2
+    );
+    assert_eq!(
+        f2_insts.iter().filter(|i| matches!(i, MirInst::MatSet { .. })).count(),
+        1
+    );
+    for inst in &f2_insts {
+        if let MirInst::RuntimeCall { symbol, .. } = inst {
+            assert!(
+                symbol == "sci_mat_new",
+                "unexpected runtime call `{symbol}` in fused mat broadcast"
+            );
+        }
+    }
+
+    // 3. `((A * v) [m] .+ b) in [cm]`:
+    //    - Keeps `sci_mat_mul_vec` as non-elementwise leaf
+    //    - Fuses `.+ b` and `in [cm]` into ONE `sci_vec_new` loop (zero `sci_vec_add`/`sci_vec_scale`)
+    let f3 = mir.functions.iter().find(|f| f.name == "affine_units").unwrap();
+    let f3_syms: Vec<&str> = f3
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .filter_map(|i| match i {
+            MirInst::RuntimeCall { symbol, .. } => Some(symbol.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(f3_syms, vec!["sci_mat_mul_vec", "sci_vec_new"]);
 }

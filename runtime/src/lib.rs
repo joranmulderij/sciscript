@@ -235,7 +235,19 @@ pub extern "C" fn sci_extern_take(handle: *mut SciExtern) -> *mut u8 {
 #[repr(C)]
 pub struct SciVec {
     hdr: RcHeader,
-    data: Vec<f64>,
+    ptr: *mut f64,
+    len: usize,
+    cap: usize,
+}
+
+impl Drop for SciVec {
+    fn drop(&mut self) {
+        if self.cap > 0 {
+            unsafe {
+                drop(Vec::from_raw_parts(self.ptr, self.len, self.cap));
+            }
+        }
+    }
 }
 
 unsafe extern "C" fn sci_vec_drop(hdr: *mut RcHeader) {
@@ -244,35 +256,74 @@ unsafe extern "C" fn sci_vec_drop(hdr: *mut RcHeader) {
 
 unsafe extern "C" fn sci_vec_copy_hdr(hdr: *mut RcHeader) -> *mut RcHeader {
     let src = unsafe { &*(hdr as *const SciVec) };
-    let new_ptr = SciVec::from_vec(src.data.clone()) as *mut RcHeader;
+    let new_ptr = SciVec::from_vec(src.as_slice().to_vec()) as *mut RcHeader;
     memo_insert(hdr, new_ptr);
     new_ptr
 }
 
 impl SciVec {
     pub fn from_vec(v: Vec<f64>) -> *mut SciVec {
+        let mut md = std::mem::ManuallyDrop::new(v);
+        let ptr = md.as_mut_ptr();
+        let len = md.len();
+        let cap = md.capacity();
         Box::into_raw(Box::new(SciVec {
             hdr: RcHeader::new(sci_vec_drop, sci_vec_copy_hdr, sci_vec_copy_hdr),
-            data: v,
+            ptr,
+            len,
+            cap,
         }))
     }
 
+    #[inline]
     pub fn as_slice(&self) -> &[f64] {
-        &self.data
+        if self.len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(self.ptr, self.len) }
+        }
     }
 
-    pub fn as_mut_vec(&mut self) -> &mut Vec<f64> {
-        &mut self.data
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [f64] {
+        if self.len == 0 {
+            &mut []
+        } else {
+            unsafe { slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
+    }
+
+    pub fn push(&mut self, val: f64) {
+        let mut v = if self.cap == 0 {
+            Vec::new()
+        } else {
+            unsafe { Vec::from_raw_parts(self.ptr, self.len, self.cap) }
+        };
+        v.push(val);
+        let mut md = std::mem::ManuallyDrop::new(v);
+        self.ptr = md.as_mut_ptr();
+        self.len = md.len();
+        self.cap = md.capacity();
     }
 }
 
 #[repr(C)]
 pub struct SciMat {
     hdr: RcHeader,
+    ptr: *mut f64,
     pub rows: usize,
     pub cols: usize,
-    /// Column-major storage: element (r, c) is at `c * rows + r`.
-    data: Vec<f64>,
+    cap: usize,
+}
+
+impl Drop for SciMat {
+    fn drop(&mut self) {
+        if self.cap > 0 {
+            unsafe {
+                drop(Vec::from_raw_parts(self.ptr, self.rows * self.cols, self.cap));
+            }
+        }
+    }
 }
 
 unsafe extern "C" fn sci_mat_drop(hdr: *mut RcHeader) {
@@ -281,30 +332,61 @@ unsafe extern "C" fn sci_mat_drop(hdr: *mut RcHeader) {
 
 unsafe extern "C" fn sci_mat_copy_hdr(hdr: *mut RcHeader) -> *mut RcHeader {
     let src = unsafe { &*(hdr as *const SciMat) };
-    let new_ptr = SciMat::from_col_major(src.rows, src.cols, src.data.clone()) as *mut RcHeader;
+    let new_ptr = SciMat::from_col_major(src.rows, src.cols, src.as_slice().to_vec()) as *mut RcHeader;
     memo_insert(hdr, new_ptr);
     new_ptr
 }
 
 impl SciMat {
     pub fn from_col_major(rows: usize, cols: usize, data: Vec<f64>) -> *mut SciMat {
+        debug_assert_eq!(data.len(), rows * cols);
+        let mut md = std::mem::ManuallyDrop::new(data);
+        let ptr = md.as_mut_ptr();
+        let cap = md.capacity();
         Box::into_raw(Box::new(SciMat {
             hdr: RcHeader::new(sci_mat_drop, sci_mat_copy_hdr, sci_mat_copy_hdr),
+            ptr,
             rows,
             cols,
-            data,
+            cap,
         }))
     }
 
+    #[inline]
     pub fn as_slice(&self) -> &[f64] {
-        &self.data
+        let n = self.rows * self.cols;
+        if n == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(self.ptr, n) }
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [f64] {
+        let n = self.rows * self.cols;
+        if n == 0 {
+            &mut []
+        } else {
+            unsafe { slice::from_raw_parts_mut(self.ptr, n) }
+        }
     }
 
     #[inline]
     pub fn get(&self, r: usize, c: usize) -> f64 {
-        self.data[c * self.rows + r]
+        self.as_slice()[c * self.rows + r]
     }
 }
+
+/// Compile-time verified field byte offsets for inline JIT/AOT loads and stores.
+pub const RC_HEADER_COUNT_OFFSET: i32 = std::mem::offset_of!(RcHeader, count) as i32;
+pub const SCI_VEC_PTR_OFFSET: i32 = std::mem::offset_of!(SciVec, ptr) as i32;
+pub const SCI_VEC_LEN_OFFSET: i32 = std::mem::offset_of!(SciVec, len) as i32;
+pub const SCI_MAT_PTR_OFFSET: i32 = std::mem::offset_of!(SciMat, ptr) as i32;
+pub const SCI_MAT_ROWS_OFFSET: i32 = std::mem::offset_of!(SciMat, rows) as i32;
+pub const SCI_MAT_COLS_OFFSET: i32 = std::mem::offset_of!(SciMat, cols) as i32;
+pub const SCI_TUPLE_SLOTS_PTR_OFFSET: i32 = std::mem::offset_of!(SciTuple, slots_ptr) as i32;
+pub const SCI_TUPLE_LEN_OFFSET: i32 = std::mem::offset_of!(SciTuple, len) as i32;
 
 // ============================================================================
 // I/O & Assertions
@@ -465,13 +547,60 @@ pub extern "C" fn sci_print_sci_str(ptr: *mut SciStr) {
 #[repr(C)]
 pub struct SciTuple {
     hdr: RcHeader,
-    slots: Vec<u64>,
+    slots_ptr: *mut u64,
+    len: usize,
+    slots_cap: usize,
     is_ptr: Vec<bool>,
+}
+
+impl Drop for SciTuple {
+    fn drop(&mut self) {
+        if self.slots_cap > 0 {
+            unsafe {
+                drop(Vec::from_raw_parts(self.slots_ptr, self.len, self.slots_cap));
+            }
+        }
+    }
+}
+
+impl SciTuple {
+    fn new_boxed(slots: Vec<u64>, is_ptr: Vec<bool>) -> *mut SciTuple {
+        debug_assert_eq!(slots.len(), is_ptr.len());
+        let mut md = std::mem::ManuallyDrop::new(slots);
+        let slots_ptr = md.as_mut_ptr();
+        let len = md.len();
+        let slots_cap = md.capacity();
+        Box::into_raw(Box::new(SciTuple {
+            hdr: RcHeader::new(sci_tuple_drop, sci_tuple_copy_hdr, sci_tuple_deepcopy_hdr),
+            slots_ptr,
+            len,
+            slots_cap,
+            is_ptr,
+        }))
+    }
+
+    #[inline]
+    fn slots(&self) -> &[u64] {
+        if self.len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(self.slots_ptr, self.len) }
+        }
+    }
+
+    #[inline]
+    fn slots_mut(&mut self) -> &mut [u64] {
+        if self.len == 0 {
+            &mut []
+        } else {
+            unsafe { slice::from_raw_parts_mut(self.slots_ptr, self.len) }
+        }
+    }
 }
 
 unsafe extern "C" fn sci_tuple_drop(hdr: *mut RcHeader) {
     let tup = unsafe { Box::from_raw(hdr as *mut SciTuple) };
-    for (&slot, &is_p) in tup.slots.iter().zip(tup.is_ptr.iter()) {
+    for (&slot, &is_p) in tup.slots().iter().zip(tup.is_ptr.iter()) {
         if is_p && slot != 0 {
             sci_release(slot as usize as *mut u8);
         }
@@ -480,37 +609,30 @@ unsafe extern "C" fn sci_tuple_drop(hdr: *mut RcHeader) {
 
 unsafe extern "C" fn sci_tuple_copy_hdr(hdr: *mut RcHeader) -> *mut RcHeader {
     let src = unsafe { &*(hdr as *const SciTuple) };
-    for (&slot, &is_p) in src.slots.iter().zip(src.is_ptr.iter()) {
+    for (&slot, &is_p) in src.slots().iter().zip(src.is_ptr.iter()) {
         if is_p && slot != 0 {
             sci_retain(slot as usize as *mut u8);
         }
     }
-    Box::into_raw(Box::new(SciTuple {
-        hdr: RcHeader::new(sci_tuple_drop, sci_tuple_copy_hdr, sci_tuple_deepcopy_hdr),
-        slots: src.slots.clone(),
-        is_ptr: src.is_ptr.clone(),
-    })) as *mut RcHeader
+    SciTuple::new_boxed(src.slots().to_vec(), src.is_ptr.clone()) as *mut RcHeader
 }
 
 unsafe extern "C" fn sci_tuple_deepcopy_hdr(hdr: *mut RcHeader) -> *mut RcHeader {
     let src = unsafe { &*(hdr as *const SciTuple) };
-    let n = src.slots.len();
-    let dst_ptr = Box::into_raw(Box::new(SciTuple {
-        hdr: RcHeader::new(sci_tuple_drop, sci_tuple_copy_hdr, sci_tuple_deepcopy_hdr),
-        slots: vec![0u64; n],
-        is_ptr: vec![false; n],
-    }));
+    let n = src.len;
+    let dst_ptr = SciTuple::new_boxed(vec![0u64; n], vec![false; n]);
     // Insert into memo before recursing into slots so cyclic graphs terminate safely.
     memo_insert(hdr, dst_ptr as *mut RcHeader);
     let dst = unsafe { &mut *dst_ptr };
+    let src_slots = src.slots();
     for i in 0..n {
-        if src.is_ptr[i] && src.slots[i] != 0 {
-            let child_old = src.slots[i] as usize as *mut RcHeader;
+        if src.is_ptr[i] && src_slots[i] != 0 {
+            let child_old = src_slots[i] as usize as *mut RcHeader;
             let child_new = unsafe { deepcopy_inner(child_old) };
-            dst.slots[i] = child_new as usize as u64;
+            dst.slots_mut()[i] = child_new as usize as u64;
             dst.is_ptr[i] = true;
         } else {
-            dst.slots[i] = src.slots[i];
+            dst.slots_mut()[i] = src_slots[i];
             dst.is_ptr[i] = src.is_ptr[i];
         }
     }
@@ -520,11 +642,7 @@ unsafe extern "C" fn sci_tuple_deepcopy_hdr(hdr: *mut RcHeader) -> *mut RcHeader
 #[unsafe(no_mangle)]
 pub extern "C" fn sci_tuple_new(len: i64) -> *mut SciTuple {
     let n = len.max(0) as usize;
-    Box::into_raw(Box::new(SciTuple {
-        hdr: RcHeader::new(sci_tuple_drop, sci_tuple_copy_hdr, sci_tuple_deepcopy_hdr),
-        slots: vec![0u64; n],
-        is_ptr: vec![false; n],
-    }))
+    SciTuple::new_boxed(vec![0u64; n], vec![false; n])
 }
 
 #[unsafe(no_mangle)]
@@ -534,17 +652,17 @@ pub extern "C" fn sci_tuple_set_i64(t: *mut SciTuple, idx: i64, val: i64) {
         return;
     }
     let tup = unsafe { &mut *t };
-    if idx < 0 || (idx as usize) >= tup.slots.len() {
-        sci_runtime_error(&format!("tuple index {idx} out of bounds for length {}", tup.slots.len()));
+    if idx < 0 || (idx as usize) >= tup.len {
+        sci_runtime_error(&format!("tuple index {idx} out of bounds for length {}", tup.len));
         return;
     }
     let i = idx as usize;
     if tup.is_ptr[i] {
-        let old = tup.slots[i] as usize as *mut u8;
+        let old = tup.slots()[i] as usize as *mut u8;
         tup.is_ptr[i] = false;
         sci_release(old);
     }
-    tup.slots[i] = val as u64;
+    tup.slots_mut()[i] = val as u64;
 }
 
 #[unsafe(no_mangle)]
@@ -554,11 +672,11 @@ pub extern "C" fn sci_tuple_get_i64(t: *mut SciTuple, idx: i64) -> i64 {
         return 0;
     }
     let tup = unsafe { &*t };
-    if idx < 0 || (idx as usize) >= tup.slots.len() {
-        sci_runtime_error(&format!("tuple index {idx} out of bounds for length {}", tup.slots.len()));
+    if idx < 0 || (idx as usize) >= tup.len {
+        sci_runtime_error(&format!("tuple index {idx} out of bounds for length {}", tup.len));
         return 0;
     }
-    tup.slots[idx as usize] as i64
+    tup.slots()[idx as usize] as i64
 }
 
 #[unsafe(no_mangle)]
@@ -568,17 +686,17 @@ pub extern "C" fn sci_tuple_set_f64(t: *mut SciTuple, idx: i64, val: f64) {
         return;
     }
     let tup = unsafe { &mut *t };
-    if idx < 0 || (idx as usize) >= tup.slots.len() {
-        sci_runtime_error(&format!("tuple index {idx} out of bounds for length {}", tup.slots.len()));
+    if idx < 0 || (idx as usize) >= tup.len {
+        sci_runtime_error(&format!("tuple index {idx} out of bounds for length {}", tup.len));
         return;
     }
     let i = idx as usize;
     if tup.is_ptr[i] {
-        let old = tup.slots[i] as usize as *mut u8;
+        let old = tup.slots()[i] as usize as *mut u8;
         tup.is_ptr[i] = false;
         sci_release(old);
     }
-    tup.slots[i] = val.to_bits();
+    tup.slots_mut()[i] = val.to_bits();
 }
 
 #[unsafe(no_mangle)]
@@ -588,11 +706,11 @@ pub extern "C" fn sci_tuple_get_f64(t: *mut SciTuple, idx: i64) -> f64 {
         return 0.0;
     }
     let tup = unsafe { &*t };
-    if idx < 0 || (idx as usize) >= tup.slots.len() {
-        sci_runtime_error(&format!("tuple index {idx} out of bounds for length {}", tup.slots.len()));
+    if idx < 0 || (idx as usize) >= tup.len {
+        sci_runtime_error(&format!("tuple index {idx} out of bounds for length {}", tup.len));
         return 0.0;
     }
-    f64::from_bits(tup.slots[idx as usize])
+    f64::from_bits(tup.slots()[idx as usize])
 }
 
 /// Stores an RC-managed pointer in slot `idx`, retaining the new value and releasing any previous one.
@@ -603,17 +721,17 @@ pub extern "C" fn sci_tuple_set_ptr(t: *mut SciTuple, idx: i64, val: *mut u8) {
         return;
     }
     let tup = unsafe { &mut *t };
-    if idx < 0 || (idx as usize) >= tup.slots.len() {
-        sci_runtime_error(&format!("tuple index {idx} out of bounds for length {}", tup.slots.len()));
+    if idx < 0 || (idx as usize) >= tup.len {
+        sci_runtime_error(&format!("tuple index {idx} out of bounds for length {}", tup.len));
         return;
     }
     let i = idx as usize;
     sci_retain(val);
     if tup.is_ptr[i] {
-        let old = tup.slots[i] as usize as *mut u8;
+        let old = tup.slots()[i] as usize as *mut u8;
         sci_release(old);
     }
-    tup.slots[i] = val as usize as u64;
+    tup.slots_mut()[i] = val as usize as u64;
     tup.is_ptr[i] = true;
 }
 
@@ -625,11 +743,11 @@ pub extern "C" fn sci_tuple_get_ptr(t: *mut SciTuple, idx: i64) -> *mut u8 {
         return std::ptr::null_mut();
     }
     let tup = unsafe { &*t };
-    if idx < 0 || (idx as usize) >= tup.slots.len() {
-        sci_runtime_error(&format!("tuple index {idx} out of bounds for length {}", tup.slots.len()));
+    if idx < 0 || (idx as usize) >= tup.len {
+        sci_runtime_error(&format!("tuple index {idx} out of bounds for length {}", tup.len));
         return std::ptr::null_mut();
     }
-    let ptr = tup.slots[idx as usize] as usize as *mut u8;
+    let ptr = tup.slots()[idx as usize] as usize as *mut u8;
     sci_retain(ptr);
     ptr
 }
@@ -642,17 +760,17 @@ pub extern "C" fn sci_tuple_set_raw_ptr(t: *mut SciTuple, idx: i64, val: *mut u8
         return;
     }
     let tup = unsafe { &mut *t };
-    if idx < 0 || (idx as usize) >= tup.slots.len() {
-        sci_runtime_error(&format!("tuple index {idx} out of bounds for length {}", tup.slots.len()));
+    if idx < 0 || (idx as usize) >= tup.len {
+        sci_runtime_error(&format!("tuple index {idx} out of bounds for length {}", tup.len));
         return;
     }
     let i = idx as usize;
     if tup.is_ptr[i] {
-        let old = tup.slots[i] as usize as *mut u8;
+        let old = tup.slots()[i] as usize as *mut u8;
         tup.is_ptr[i] = false;
         sci_release(old);
     }
-    tup.slots[i] = val as usize as u64;
+    tup.slots_mut()[i] = val as usize as u64;
 }
 
 /// Reads a non-RC raw pointer from slot `idx` without touching reference counts.
@@ -663,11 +781,11 @@ pub extern "C" fn sci_tuple_get_raw_ptr(t: *mut SciTuple, idx: i64) -> *mut u8 {
         return std::ptr::null_mut();
     }
     let tup = unsafe { &*t };
-    if idx < 0 || (idx as usize) >= tup.slots.len() {
-        sci_runtime_error(&format!("tuple index {idx} out of bounds for length {}", tup.slots.len()));
+    if idx < 0 || (idx as usize) >= tup.len {
+        sci_runtime_error(&format!("tuple index {idx} out of bounds for length {}", tup.len));
         return std::ptr::null_mut();
     }
-    tup.slots[idx as usize] as usize as *mut u8
+    tup.slots()[idx as usize] as usize as *mut u8
 }
 
 #[unsafe(no_mangle)]
@@ -677,17 +795,17 @@ pub extern "C" fn sci_tuple_set_bool(t: *mut SciTuple, idx: i64, val: i8) {
         return;
     }
     let tup = unsafe { &mut *t };
-    if idx < 0 || (idx as usize) >= tup.slots.len() {
-        sci_runtime_error(&format!("tuple index {idx} out of bounds for length {}", tup.slots.len()));
+    if idx < 0 || (idx as usize) >= tup.len {
+        sci_runtime_error(&format!("tuple index {idx} out of bounds for length {}", tup.len));
         return;
     }
     let i = idx as usize;
     if tup.is_ptr[i] {
-        let old = tup.slots[i] as usize as *mut u8;
+        let old = tup.slots()[i] as usize as *mut u8;
         tup.is_ptr[i] = false;
         sci_release(old);
     }
-    tup.slots[i] = u64::from(val != 0);
+    tup.slots_mut()[i] = u64::from(val != 0);
 }
 
 #[unsafe(no_mangle)]
@@ -697,11 +815,11 @@ pub extern "C" fn sci_tuple_get_bool(t: *mut SciTuple, idx: i64) -> i8 {
         return 0;
     }
     let tup = unsafe { &*t };
-    if idx < 0 || (idx as usize) >= tup.slots.len() {
-        sci_runtime_error(&format!("tuple index {idx} out of bounds for length {}", tup.slots.len()));
+    if idx < 0 || (idx as usize) >= tup.len {
+        sci_runtime_error(&format!("tuple index {idx} out of bounds for length {}", tup.len));
         return 0;
     }
-    i8::from(tup.slots[idx as usize] != 0)
+    i8::from(tup.slots()[idx as usize] != 0)
 }
 
 #[unsafe(no_mangle)]
@@ -1029,16 +1147,47 @@ pub extern "C-unwind" fn sci_vec_get(v: *mut SciVec, idx: i64) -> f64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_oob_error(idx: i64, len: i64, kind: i64) {
+    let label = match kind {
+        0 => "vector",
+        1 => "matrix row",
+        2 => "matrix column",
+        _ => "tuple/struct",
+    };
+    sci_runtime_error(&format!("index {idx} out of bounds for {label} of length {len}"));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_null_ptr_error(kind: i64) {
+    let label = match kind {
+        0 => "null vector pointer",
+        1 => "null matrix pointer",
+        _ => "null tuple/struct pointer",
+    };
+    sci_runtime_error(label);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_shape_mismatch_error(lhs: i64, rhs: i64, kind: i64) {
+    match kind {
+        0 => sci_runtime_error(&format!("vector length mismatch: {lhs} vs {rhs}")),
+        1 => sci_runtime_error(&format!("matrix row mismatch: {lhs} vs {rhs}")),
+        2 => sci_runtime_error(&format!("matrix column mismatch: {lhs} vs {rhs}")),
+        _ => sci_runtime_error(&format!("shape mismatch: {lhs} vs {rhs}")),
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C-unwind" fn sci_vec_set(v: *mut SciVec, idx: i64, val: f64) {
     if v.is_null() {
         sci_runtime_error("null vector pointer in index write");
         return;
     }
-    let vec = unsafe { (*v).as_mut_vec() };
-    let Some(i) = resolve_idx_checked(idx, vec.len(), "vector") else {
+    let slice = unsafe { (*v).as_mut_slice() };
+    let Some(i) = resolve_idx_checked(idx, slice.len(), "vector") else {
         return;
     };
-    vec[i] = val;
+    slice[i] = val;
 }
 
 #[unsafe(no_mangle)]
@@ -1047,8 +1196,7 @@ pub extern "C" fn sci_vec_push(v: *mut SciVec, val: f64) {
         sci_runtime_error("null vector pointer in `push`");
         return;
     }
-    let vec = unsafe { (*v).as_mut_vec() };
-    vec.push(val);
+    unsafe { (*v).push(val) };
 }
 
 #[unsafe(no_mangle)]
@@ -1058,7 +1206,7 @@ pub extern "C" fn sci_vec_copy(v: *mut SciVec) -> *mut SciVec {
         return SciVec::from_vec(Vec::new());
     }
     let src = unsafe { &*v };
-    SciVec::from_vec(src.data.clone())
+    SciVec::from_vec(src.as_slice().to_vec())
 }
 
 #[unsafe(no_mangle)]
@@ -1372,7 +1520,7 @@ pub extern "C-unwind" fn sci_mat_set(m: *mut SciMat, r: i64, c: i64, val: f64) {
         return;
     };
     let rows = mat.rows;
-    mat.data[ci * rows + ri] = val;
+    mat.as_mut_slice()[ci * rows + ri] = val;
 }
 
 #[unsafe(no_mangle)]
@@ -1400,7 +1548,7 @@ pub extern "C-unwind" fn sci_mat_col(m: *mut SciMat, c: i64) -> *mut SciVec {
         return SciVec::from_vec(Vec::new());
     };
     let start = ci * mat.rows;
-    SciVec::from_vec(mat.data[start..start + mat.rows].to_vec())
+    SciVec::from_vec(mat.as_slice()[start..start + mat.rows].to_vec())
 }
 
 #[unsafe(no_mangle)]
@@ -1410,7 +1558,7 @@ pub extern "C" fn sci_mat_copy(m: *mut SciMat) -> *mut SciMat {
         return SciMat::from_col_major(0, 0, Vec::new());
     }
     let mat = unsafe { &*m };
-    SciMat::from_col_major(mat.rows, mat.cols, mat.data.clone())
+    SciMat::from_col_major(mat.rows, mat.cols, mat.as_slice().to_vec())
 }
 
 #[unsafe(no_mangle)]
@@ -1419,7 +1567,7 @@ pub extern "C" fn sci_mat_eq(a: *mut SciMat, b: *mut SciMat) -> i8 {
         return i8::from(a.is_null() && b.is_null());
     }
     let (ma, mb) = unsafe { (&*a, &*b) };
-    i8::from(ma.rows == mb.rows && ma.cols == mb.cols && ma.data == mb.data)
+    i8::from(ma.rows == mb.rows && ma.cols == mb.cols && ma.as_slice() == mb.as_slice())
 }
 
 #[unsafe(no_mangle)]
@@ -1436,7 +1584,7 @@ pub extern "C-unwind" fn sci_mat_add(a: *mut SciMat, b: *mut SciMat) -> *mut Sci
         ));
         return SciMat::from_col_major(0, 0, Vec::new());
     }
-    let out = ma.data.iter().zip(&mb.data).map(|(x, y)| x + y).collect();
+    let out = ma.as_slice().iter().zip(mb.as_slice()).map(|(x, y)| x + y).collect();
     SciMat::from_col_major(ma.rows, ma.cols, out)
 }
 
@@ -1454,7 +1602,7 @@ pub extern "C-unwind" fn sci_mat_sub(a: *mut SciMat, b: *mut SciMat) -> *mut Sci
         ));
         return SciMat::from_col_major(0, 0, Vec::new());
     }
-    let out = ma.data.iter().zip(&mb.data).map(|(x, y)| x - y).collect();
+    let out = ma.as_slice().iter().zip(mb.as_slice()).map(|(x, y)| x - y).collect();
     SciMat::from_col_major(ma.rows, ma.cols, out)
 }
 
@@ -1472,7 +1620,7 @@ pub extern "C-unwind" fn sci_mat_mul_elem(a: *mut SciMat, b: *mut SciMat) -> *mu
         ));
         return SciMat::from_col_major(0, 0, Vec::new());
     }
-    let out = ma.data.iter().zip(&mb.data).map(|(x, y)| x * y).collect();
+    let out = ma.as_slice().iter().zip(mb.as_slice()).map(|(x, y)| x * y).collect();
     SciMat::from_col_major(ma.rows, ma.cols, out)
 }
 
@@ -1490,7 +1638,7 @@ pub extern "C-unwind" fn sci_mat_div_elem(a: *mut SciMat, b: *mut SciMat) -> *mu
         ));
         return SciMat::from_col_major(0, 0, Vec::new());
     }
-    let out = ma.data.iter().zip(&mb.data).map(|(x, y)| x / y).collect();
+    let out = ma.as_slice().iter().zip(mb.as_slice()).map(|(x, y)| x / y).collect();
     SciMat::from_col_major(ma.rows, ma.cols, out)
 }
 
@@ -1501,7 +1649,7 @@ pub extern "C" fn sci_mat_scale(m: *mut SciMat, s: f64) -> *mut SciMat {
         return SciMat::from_col_major(0, 0, Vec::new());
     }
     let mat = unsafe { &*m };
-    let out = mat.data.iter().map(|x| x * s).collect();
+    let out = mat.as_slice().iter().map(|x| x * s).collect();
     SciMat::from_col_major(mat.rows, mat.cols, out)
 }
 
@@ -1512,7 +1660,7 @@ pub extern "C" fn sci_mat_add_scalar(m: *mut SciMat, s: f64) -> *mut SciMat {
         return SciMat::from_col_major(0, 0, Vec::new());
     }
     let mat = unsafe { &*m };
-    let out = mat.data.iter().map(|x| x + s).collect();
+    let out = mat.as_slice().iter().map(|x| x + s).collect();
     SciMat::from_col_major(mat.rows, mat.cols, out)
 }
 
@@ -1523,7 +1671,7 @@ pub extern "C" fn sci_mat_pow_scalar(m: *mut SciMat, p: f64) -> *mut SciMat {
         return SciMat::from_col_major(0, 0, Vec::new());
     }
     let mat = unsafe { &*m };
-    let out = mat.data.iter().map(|x| x.powf(p)).collect();
+    let out = mat.as_slice().iter().map(|x| x.powf(p)).collect();
     SciMat::from_col_major(mat.rows, mat.cols, out)
 }
 
@@ -1534,7 +1682,7 @@ pub extern "C" fn sci_mat_map_unary(m: *mut SciMat, op: i64) -> *mut SciMat {
         return SciMat::from_col_major(0, 0, Vec::new());
     }
     let mat = unsafe { &*m };
-    SciMat::from_col_major(mat.rows, mat.cols, map_unary_slice(&mat.data, op))
+    SciMat::from_col_major(mat.rows, mat.cols, map_unary_slice(mat.as_slice(), op))
 }
 
 #[unsafe(no_mangle)]
@@ -1951,6 +2099,9 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
     vec![
         ("sci_retain", sci_retain as *const u8),
         ("sci_release", sci_release as *const u8),
+        ("sci_oob_error", sci_oob_error as *const u8),
+        ("sci_null_ptr_error", sci_null_ptr_error as *const u8),
+        ("sci_shape_mismatch_error", sci_shape_mismatch_error as *const u8),
         ("sci_copy", sci_copy as *const u8),
         ("sci_deepcopy", sci_deepcopy as *const u8),
         ("sci_live_objects", sci_live_objects as *const u8),

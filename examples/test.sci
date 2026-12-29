@@ -10,6 +10,8 @@ enum En {
     A(f: int)
 }
 
+type State = (float[m], float[m/s])
+
 fn main() {
     var a = [1.0]
     function(a)

@@ -422,3 +422,78 @@ fn runtime_capture_mode_never_crashes_on_null_oob_overflow_divzero_or_mismatch()
     sci_release(tup as *mut u8);
     assert_eq!(sci_live_objects(), 0, "no RC objects leaked during error capture");
 }
+
+#[test]
+fn repr_c_layout_offsets_match_raw_memory_and_trap_helpers() {
+    reset_live_objects();
+
+    // 1. SciVec repr(C) raw field offsets
+    let v = sci_vec_new(0);
+    sci_vec_push(v, 10.5);
+    sci_vec_push(v, 20.5);
+    sci_vec_push(v, 30.5);
+    unsafe {
+        let base = v as *const u8;
+        let cnt = *(base.offset(RC_HEADER_COUNT_OFFSET as isize) as *const usize);
+        let ptr = *(base.offset(SCI_VEC_PTR_OFFSET as isize) as *const *const f64);
+        let len = *(base.offset(SCI_VEC_LEN_OFFSET as isize) as *const usize);
+        assert_eq!(cnt, 1);
+        assert_eq!(len, 3);
+        assert_eq!(*ptr.add(0), 10.5);
+        assert_eq!(*ptr.add(1), 20.5);
+        assert_eq!(*ptr.add(2), 30.5);
+    }
+
+    // 2. SciMat repr(C) raw field offsets (column-major)
+    let m = sci_mat_new(2, 3);
+    sci_mat_set(m, 1, 2, 77.25);
+    unsafe {
+        let base = m as *const u8;
+        let ptr = *(base.offset(SCI_MAT_PTR_OFFSET as isize) as *const *const f64);
+        let rows = *(base.offset(SCI_MAT_ROWS_OFFSET as isize) as *const usize);
+        let cols = *(base.offset(SCI_MAT_COLS_OFFSET as isize) as *const usize);
+        assert_eq!(rows, 2);
+        assert_eq!(cols, 3);
+        // col 2, row 1 -> index 2 * 2 + 1 = 5
+        assert_eq!(*ptr.add(5), 77.25);
+    }
+
+    // 3. SciTuple repr(C) raw field offsets
+    let t = sci_tuple_new(3);
+    sci_tuple_set_f64(t, 0, -3.5);
+    sci_tuple_set_i64(t, 1, 123456);
+    sci_tuple_set_bool(t, 2, 1);
+    unsafe {
+        let base = t as *const u8;
+        let slots_ptr = *(base.offset(SCI_TUPLE_SLOTS_PTR_OFFSET as isize) as *const *const u64);
+        let len = *(base.offset(SCI_TUPLE_LEN_OFFSET as isize) as *const usize);
+        assert_eq!(len, 3);
+        assert_eq!(f64::from_bits(*slots_ptr.add(0)), -3.5);
+        assert_eq!(*slots_ptr.add(1) as i64, 123456);
+        assert_eq!(*slots_ptr.add(2), 1);
+    }
+
+    // 4. Cold trap helpers capture accurate error strings without crashing
+    let trap_cases: [(fn(), &str); 9] = [
+        (|| sci_oob_error(9, 3, 0), "vector"),
+        (|| sci_oob_error(-4, 2, 1), "matrix row"),
+        (|| sci_oob_error(5, 2, 2), "matrix column"),
+        (|| sci_null_ptr_error(0), "null vector"),
+        (|| sci_null_ptr_error(1), "null matrix"),
+        (|| sci_null_ptr_error(2), "null tuple"),
+        (|| sci_shape_mismatch_error(2, 5, 0), "vector length mismatch"),
+        (|| sci_shape_mismatch_error(2, 3, 1), "matrix row mismatch"),
+        (|| sci_shape_mismatch_error(4, 1, 2), "matrix column mismatch"),
+    ];
+    for (f, needle) in trap_cases {
+        begin_runtime_capture();
+        f();
+        let err = end_runtime_capture().expect("expected captured runtime error");
+        assert!(err.contains(needle), "expected `{needle}` in `{err}`");
+    }
+
+    sci_release(v as *mut u8);
+    sci_release(m as *mut u8);
+    sci_release(t as *mut u8);
+    assert_eq!(sci_live_objects(), 0);
+}

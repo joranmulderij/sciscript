@@ -1,7 +1,7 @@
 //! Native machine code generation using Cranelift (both JIT and AOT `.o` object emission).
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{AbiParam, InstBuilder, Signature, Value, types};
+use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlags, Signature, Value, types};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -119,6 +119,9 @@ pub fn compile_jit_with_symbols<'a>(
     let mut flag_builder = settings::builder();
     flag_builder
         .set("opt_level", "speed")
+        .map_err(|e| e.to_string())?;
+    flag_builder
+        .set("use_colocated_libcalls", "false")
         .map_err(|e| e.to_string())?;
     let isa_builder = cranelift_native::builder().map_err(|e| e.to_string())?;
     let isa = isa_builder
@@ -322,22 +325,58 @@ fn emit_module<M: Module>(
                             ptr_ty,
                         )?;
                     }
-                    MirInst::Retain { .. } => {
-                        declare_rt_sym(
-                            module,
-                            &mut rt_cache,
-                            "sci_retain",
-                            &[MirTy::Ptr],
-                            MirTy::Void,
-                            ptr_ty,
-                        )?;
-                    }
+                    MirInst::Retain { .. } => {}
                     MirInst::Release { .. } => {
                         declare_rt_sym(
                             module,
                             &mut rt_cache,
                             "sci_release",
                             &[MirTy::Ptr],
+                            MirTy::Void,
+                            ptr_ty,
+                        )?;
+                    }
+                    MirInst::VecLen { .. }
+                    | MirInst::MatRows { .. }
+                    | MirInst::MatCols { .. }
+                    | MirInst::TupleGetScalar { .. }
+                    | MirInst::TupleSetScalar { .. } => {
+                        declare_rt_sym(
+                            module,
+                            &mut rt_cache,
+                            "sci_null_ptr_error",
+                            &[MirTy::I64],
+                            MirTy::Void,
+                            ptr_ty,
+                        )?;
+                    }
+                    MirInst::VecGet { .. }
+                    | MirInst::VecSet { .. }
+                    | MirInst::MatGet { .. }
+                    | MirInst::MatSet { .. } => {
+                        declare_rt_sym(
+                            module,
+                            &mut rt_cache,
+                            "sci_null_ptr_error",
+                            &[MirTy::I64],
+                            MirTy::Void,
+                            ptr_ty,
+                        )?;
+                        declare_rt_sym(
+                            module,
+                            &mut rt_cache,
+                            "sci_oob_error",
+                            &[MirTy::I64, MirTy::I64, MirTy::I64],
+                            MirTy::Void,
+                            ptr_ty,
+                        )?;
+                    }
+                    MirInst::CheckEq { .. } => {
+                        declare_rt_sym(
+                            module,
+                            &mut rt_cache,
+                            "sci_shape_mismatch_error",
+                            &[MirTy::I64, MirTy::I64, MirTy::I64],
                             MirTy::Void,
                             ptr_ty,
                         )?;
@@ -500,6 +539,15 @@ fn emit_module<M: Module>(
         builder.seal_all_blocks();
         builder.finalize();
 
+        // In JIT mode (non-PIC), disable `colocated` calls so AArch64 uses full 64-bit
+        // absolute calls instead of ±128 MiB PC-relative `bl` relocations that can overflow
+        // across separate mmap regions under macOS ASLR.
+        if !emit_c_main_wrapper {
+            for ext_func in ctx.func.dfg.ext_funcs.values_mut() {
+                ext_func.colocated = false;
+            }
+        }
+
         module
             .define_function(fid, &mut ctx)
             .map_err(|e| format!("codegen error in `{}`: {e:?}", f.name))?;
@@ -627,15 +675,54 @@ fn emit_inst<M: Module>(
         }
         MirInst::Retain { src } => {
             let p = use_v(builder, *src);
-            let fid = rt_cache["sci_retain"];
-            let fref = module.declare_func_in_func(fid, builder.func);
-            builder.ins().call(fref, &[p]);
+            let non_null_bb = builder.create_block();
+            let done_bb = builder.create_block();
+            let is_null = builder.ins().icmp_imm(IntCC::Equal, p, 0);
+            builder.ins().brif(is_null, done_bb, &[], non_null_bb, &[]);
+
+            builder.switch_to_block(non_null_bb);
+            let cnt = builder
+                .ins()
+                .load(ptr_ty, MemFlags::new(), p, sciscript_rt::RC_HEADER_COUNT_OFFSET);
+            let next = builder.ins().iadd_imm(cnt, 1);
+            builder
+                .ins()
+                .store(MemFlags::new(), next, p, sciscript_rt::RC_HEADER_COUNT_OFFSET);
+            builder.ins().jump(done_bb, &[]);
+
+            builder.switch_to_block(done_bb);
         }
         MirInst::Release { src } => {
             let p = use_v(builder, *src);
+            let non_null_bb = builder.create_block();
+            let dec_bb = builder.create_block();
+            let slow_bb = builder.create_block();
+            let done_bb = builder.create_block();
+
+            let is_null = builder.ins().icmp_imm(IntCC::Equal, p, 0);
+            builder.ins().brif(is_null, done_bb, &[], non_null_bb, &[]);
+
+            builder.switch_to_block(non_null_bb);
+            let cnt = builder
+                .ins()
+                .load(ptr_ty, MemFlags::new(), p, sciscript_rt::RC_HEADER_COUNT_OFFSET);
+            let gt_one = builder.ins().icmp_imm(IntCC::UnsignedGreaterThan, cnt, 1);
+            builder.ins().brif(gt_one, dec_bb, &[], slow_bb, &[]);
+
+            builder.switch_to_block(dec_bb);
+            let next = builder.ins().iadd_imm(cnt, -1);
+            builder
+                .ins()
+                .store(MemFlags::new(), next, p, sciscript_rt::RC_HEADER_COUNT_OFFSET);
+            builder.ins().jump(done_bb, &[]);
+
+            builder.switch_to_block(slow_bb);
             let fid = rt_cache["sci_release"];
             let fref = module.declare_func_in_func(fid, builder.func);
             builder.ins().call(fref, &[p]);
+            builder.ins().jump(done_bb, &[]);
+
+            builder.switch_to_block(done_bb);
         }
         MirInst::Unary { dst, op, src } => {
             let x = use_v(builder, *src);
@@ -783,6 +870,475 @@ fn emit_inst<M: Module>(
             let fref = module.declare_func_in_func(fid, builder.func);
             let addr = builder.ins().func_addr(ptr_ty, fref);
             def_v(builder, *dst, addr);
+        }
+        MirInst::VecLen { dst, vec } => {
+            let v = use_v(builder, *vec);
+            let ok_bb = builder.create_block();
+            let null_bb = builder.create_block();
+            let done_bb = builder.create_block();
+            builder.append_block_param(done_bb, types::I64);
+
+            let is_null = builder.ins().icmp_imm(IntCC::Equal, v, 0);
+            builder.ins().brif(is_null, null_bb, &[], ok_bb, &[]);
+
+            builder.switch_to_block(null_bb);
+            let fid = rt_cache["sci_null_ptr_error"];
+            let fref = module.declare_func_in_func(fid, builder.func);
+            let kind = builder.ins().iconst(types::I64, 0);
+            builder.ins().call(fref, &[kind]);
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder.ins().jump(done_bb, &[zero]);
+
+            builder.switch_to_block(ok_bb);
+            let raw_len = builder
+                .ins()
+                .load(ptr_ty, MemFlags::new(), v, sciscript_rt::SCI_VEC_LEN_OFFSET);
+            let len_i64 = if ptr_ty == types::I64 {
+                raw_len
+            } else {
+                builder.ins().uextend(types::I64, raw_len)
+            };
+            builder.ins().jump(done_bb, &[len_i64]);
+
+            builder.switch_to_block(done_bb);
+            let res = builder.block_params(done_bb)[0];
+            def_v(builder, *dst, res);
+        }
+        MirInst::VecGet { dst, vec, idx } => {
+            let v = use_v(builder, *vec);
+            let i = use_v(builder, *idx);
+            let non_null_bb = builder.create_block();
+            let null_bb = builder.create_block();
+            let load_bb = builder.create_block();
+            let oob_bb = builder.create_block();
+            let done_bb = builder.create_block();
+            builder.append_block_param(done_bb, types::F64);
+
+            let is_null = builder.ins().icmp_imm(IntCC::Equal, v, 0);
+            builder.ins().brif(is_null, null_bb, &[], non_null_bb, &[]);
+
+            builder.switch_to_block(null_bb);
+            let nfid = rt_cache["sci_null_ptr_error"];
+            let nfref = module.declare_func_in_func(nfid, builder.func);
+            let kind = builder.ins().iconst(types::I64, 0);
+            builder.ins().call(nfref, &[kind]);
+            let zf = builder.ins().f64const(0.0);
+            builder.ins().jump(done_bb, &[zf]);
+
+            builder.switch_to_block(non_null_bb);
+            let raw_len = builder
+                .ins()
+                .load(ptr_ty, MemFlags::new(), v, sciscript_rt::SCI_VEC_LEN_OFFSET);
+            let len = if ptr_ty == types::I64 {
+                raw_len
+            } else {
+                builder.ins().uextend(types::I64, raw_len)
+            };
+            let is_neg = builder.ins().icmp_imm(IntCC::SignedLessThan, i, 0);
+            let wrapped = builder.ins().iadd(i, len);
+            let adj = builder.ins().select(is_neg, wrapped, i);
+            let ok = builder.ins().icmp(IntCC::UnsignedLessThan, adj, len);
+            builder.ins().brif(ok, load_bb, &[], oob_bb, &[]);
+
+            builder.switch_to_block(oob_bb);
+            let ofid = rt_cache["sci_oob_error"];
+            let ofref = module.declare_func_in_func(ofid, builder.func);
+            let okind = builder.ins().iconst(types::I64, 0);
+            builder.ins().call(ofref, &[i, len, okind]);
+            let zf2 = builder.ins().f64const(0.0);
+            builder.ins().jump(done_bb, &[zf2]);
+
+            builder.switch_to_block(load_bb);
+            let data_ptr = builder
+                .ins()
+                .load(ptr_ty, MemFlags::new(), v, sciscript_rt::SCI_VEC_PTR_OFFSET);
+            let byte_off = builder.ins().ishl_imm(adj, 3);
+            let byte_off_ptr = if ptr_ty == types::I64 {
+                byte_off
+            } else {
+                builder.ins().ireduce(ptr_ty, byte_off)
+            };
+            let elem_addr = builder.ins().iadd(data_ptr, byte_off_ptr);
+            let val = builder.ins().load(types::F64, MemFlags::new(), elem_addr, 0);
+            builder.ins().jump(done_bb, &[val]);
+
+            builder.switch_to_block(done_bb);
+            let res = builder.block_params(done_bb)[0];
+            def_v(builder, *dst, res);
+        }
+        MirInst::VecSet { vec, idx, val } => {
+            let v = use_v(builder, *vec);
+            let i = use_v(builder, *idx);
+            let x = use_v(builder, *val);
+            let non_null_bb = builder.create_block();
+            let null_bb = builder.create_block();
+            let store_bb = builder.create_block();
+            let oob_bb = builder.create_block();
+            let done_bb = builder.create_block();
+
+            let is_null = builder.ins().icmp_imm(IntCC::Equal, v, 0);
+            builder.ins().brif(is_null, null_bb, &[], non_null_bb, &[]);
+
+            builder.switch_to_block(null_bb);
+            let nfid = rt_cache["sci_null_ptr_error"];
+            let nfref = module.declare_func_in_func(nfid, builder.func);
+            let kind = builder.ins().iconst(types::I64, 0);
+            builder.ins().call(nfref, &[kind]);
+            builder.ins().jump(done_bb, &[]);
+
+            builder.switch_to_block(non_null_bb);
+            let raw_len = builder
+                .ins()
+                .load(ptr_ty, MemFlags::new(), v, sciscript_rt::SCI_VEC_LEN_OFFSET);
+            let len = if ptr_ty == types::I64 {
+                raw_len
+            } else {
+                builder.ins().uextend(types::I64, raw_len)
+            };
+            let is_neg = builder.ins().icmp_imm(IntCC::SignedLessThan, i, 0);
+            let wrapped = builder.ins().iadd(i, len);
+            let adj = builder.ins().select(is_neg, wrapped, i);
+            let ok = builder.ins().icmp(IntCC::UnsignedLessThan, adj, len);
+            builder.ins().brif(ok, store_bb, &[], oob_bb, &[]);
+
+            builder.switch_to_block(oob_bb);
+            let ofid = rt_cache["sci_oob_error"];
+            let ofref = module.declare_func_in_func(ofid, builder.func);
+            let okind = builder.ins().iconst(types::I64, 0);
+            builder.ins().call(ofref, &[i, len, okind]);
+            builder.ins().jump(done_bb, &[]);
+
+            builder.switch_to_block(store_bb);
+            let data_ptr = builder
+                .ins()
+                .load(ptr_ty, MemFlags::new(), v, sciscript_rt::SCI_VEC_PTR_OFFSET);
+            let byte_off = builder.ins().ishl_imm(adj, 3);
+            let byte_off_ptr = if ptr_ty == types::I64 {
+                byte_off
+            } else {
+                builder.ins().ireduce(ptr_ty, byte_off)
+            };
+            let elem_addr = builder.ins().iadd(data_ptr, byte_off_ptr);
+            builder.ins().store(MemFlags::new(), x, elem_addr, 0);
+            builder.ins().jump(done_bb, &[]);
+
+            builder.switch_to_block(done_bb);
+        }
+        MirInst::MatRows { dst, mat } | MirInst::MatCols { dst, mat } => {
+            let offset = if matches!(inst, MirInst::MatRows { .. }) {
+                sciscript_rt::SCI_MAT_ROWS_OFFSET
+            } else {
+                sciscript_rt::SCI_MAT_COLS_OFFSET
+            };
+            let m = use_v(builder, *mat);
+            let ok_bb = builder.create_block();
+            let null_bb = builder.create_block();
+            let done_bb = builder.create_block();
+            builder.append_block_param(done_bb, types::I64);
+
+            let is_null = builder.ins().icmp_imm(IntCC::Equal, m, 0);
+            builder.ins().brif(is_null, null_bb, &[], ok_bb, &[]);
+
+            builder.switch_to_block(null_bb);
+            let fid = rt_cache["sci_null_ptr_error"];
+            let fref = module.declare_func_in_func(fid, builder.func);
+            let kind = builder.ins().iconst(types::I64, 1);
+            builder.ins().call(fref, &[kind]);
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder.ins().jump(done_bb, &[zero]);
+
+            builder.switch_to_block(ok_bb);
+            let raw = builder.ins().load(ptr_ty, MemFlags::new(), m, offset);
+            let dim_i64 = if ptr_ty == types::I64 {
+                raw
+            } else {
+                builder.ins().uextend(types::I64, raw)
+            };
+            builder.ins().jump(done_bb, &[dim_i64]);
+
+            builder.switch_to_block(done_bb);
+            let res = builder.block_params(done_bb)[0];
+            def_v(builder, *dst, res);
+        }
+        MirInst::MatGet { dst, mat, row, col } => {
+            let m = use_v(builder, *mat);
+            let r = use_v(builder, *row);
+            let c = use_v(builder, *col);
+            let non_null_bb = builder.create_block();
+            let null_bb = builder.create_block();
+            let row_ok_bb = builder.create_block();
+            let oob_r_bb = builder.create_block();
+            let load_bb = builder.create_block();
+            let oob_c_bb = builder.create_block();
+            let done_bb = builder.create_block();
+            builder.append_block_param(done_bb, types::F64);
+
+            let is_null = builder.ins().icmp_imm(IntCC::Equal, m, 0);
+            builder.ins().brif(is_null, null_bb, &[], non_null_bb, &[]);
+
+            builder.switch_to_block(null_bb);
+            let nfid = rt_cache["sci_null_ptr_error"];
+            let nfref = module.declare_func_in_func(nfid, builder.func);
+            let kind = builder.ins().iconst(types::I64, 1);
+            builder.ins().call(nfref, &[kind]);
+            let zf = builder.ins().f64const(0.0);
+            builder.ins().jump(done_bb, &[zf]);
+
+            builder.switch_to_block(non_null_bb);
+            let raw_rows = builder
+                .ins()
+                .load(ptr_ty, MemFlags::new(), m, sciscript_rt::SCI_MAT_ROWS_OFFSET);
+            let rows = if ptr_ty == types::I64 {
+                raw_rows
+            } else {
+                builder.ins().uextend(types::I64, raw_rows)
+            };
+            let r_neg = builder.ins().icmp_imm(IntCC::SignedLessThan, r, 0);
+            let r_wrap = builder.ins().iadd(r, rows);
+            let adj_r = builder.ins().select(r_neg, r_wrap, r);
+            let r_ok = builder.ins().icmp(IntCC::UnsignedLessThan, adj_r, rows);
+            builder.ins().brif(r_ok, row_ok_bb, &[], oob_r_bb, &[]);
+
+            builder.switch_to_block(oob_r_bb);
+            let ofid = rt_cache["sci_oob_error"];
+            let ofref = module.declare_func_in_func(ofid, builder.func);
+            let rk = builder.ins().iconst(types::I64, 1);
+            builder.ins().call(ofref, &[r, rows, rk]);
+            let zf_r = builder.ins().f64const(0.0);
+            builder.ins().jump(done_bb, &[zf_r]);
+
+            builder.switch_to_block(row_ok_bb);
+            let raw_cols = builder
+                .ins()
+                .load(ptr_ty, MemFlags::new(), m, sciscript_rt::SCI_MAT_COLS_OFFSET);
+            let cols = if ptr_ty == types::I64 {
+                raw_cols
+            } else {
+                builder.ins().uextend(types::I64, raw_cols)
+            };
+            let c_neg = builder.ins().icmp_imm(IntCC::SignedLessThan, c, 0);
+            let c_wrap = builder.ins().iadd(c, cols);
+            let adj_c = builder.ins().select(c_neg, c_wrap, c);
+            let c_ok = builder.ins().icmp(IntCC::UnsignedLessThan, adj_c, cols);
+            builder.ins().brif(c_ok, load_bb, &[], oob_c_bb, &[]);
+
+            builder.switch_to_block(oob_c_bb);
+            let ofid2 = rt_cache["sci_oob_error"];
+            let ofref2 = module.declare_func_in_func(ofid2, builder.func);
+            let ck = builder.ins().iconst(types::I64, 2);
+            builder.ins().call(ofref2, &[c, cols, ck]);
+            let zf_c = builder.ins().f64const(0.0);
+            builder.ins().jump(done_bb, &[zf_c]);
+
+            builder.switch_to_block(load_bb);
+            let data_ptr = builder
+                .ins()
+                .load(ptr_ty, MemFlags::new(), m, sciscript_rt::SCI_MAT_PTR_OFFSET);
+            let col_off = builder.ins().imul(adj_c, rows);
+            let flat = builder.ins().iadd(col_off, adj_r);
+            let byte_off = builder.ins().ishl_imm(flat, 3);
+            let byte_off_ptr = if ptr_ty == types::I64 {
+                byte_off
+            } else {
+                builder.ins().ireduce(ptr_ty, byte_off)
+            };
+            let elem_addr = builder.ins().iadd(data_ptr, byte_off_ptr);
+            let val = builder.ins().load(types::F64, MemFlags::new(), elem_addr, 0);
+            builder.ins().jump(done_bb, &[val]);
+
+            builder.switch_to_block(done_bb);
+            let res = builder.block_params(done_bb)[0];
+            def_v(builder, *dst, res);
+        }
+        MirInst::MatSet { mat, row, col, val } => {
+            let m = use_v(builder, *mat);
+            let r = use_v(builder, *row);
+            let c = use_v(builder, *col);
+            let x = use_v(builder, *val);
+            let non_null_bb = builder.create_block();
+            let null_bb = builder.create_block();
+            let row_ok_bb = builder.create_block();
+            let oob_r_bb = builder.create_block();
+            let store_bb = builder.create_block();
+            let oob_c_bb = builder.create_block();
+            let done_bb = builder.create_block();
+
+            let is_null = builder.ins().icmp_imm(IntCC::Equal, m, 0);
+            builder.ins().brif(is_null, null_bb, &[], non_null_bb, &[]);
+
+            builder.switch_to_block(null_bb);
+            let nfid = rt_cache["sci_null_ptr_error"];
+            let nfref = module.declare_func_in_func(nfid, builder.func);
+            let kind = builder.ins().iconst(types::I64, 1);
+            builder.ins().call(nfref, &[kind]);
+            builder.ins().jump(done_bb, &[]);
+
+            builder.switch_to_block(non_null_bb);
+            let raw_rows = builder
+                .ins()
+                .load(ptr_ty, MemFlags::new(), m, sciscript_rt::SCI_MAT_ROWS_OFFSET);
+            let rows = if ptr_ty == types::I64 {
+                raw_rows
+            } else {
+                builder.ins().uextend(types::I64, raw_rows)
+            };
+            let r_neg = builder.ins().icmp_imm(IntCC::SignedLessThan, r, 0);
+            let r_wrap = builder.ins().iadd(r, rows);
+            let adj_r = builder.ins().select(r_neg, r_wrap, r);
+            let r_ok = builder.ins().icmp(IntCC::UnsignedLessThan, adj_r, rows);
+            builder.ins().brif(r_ok, row_ok_bb, &[], oob_r_bb, &[]);
+
+            builder.switch_to_block(oob_r_bb);
+            let ofid = rt_cache["sci_oob_error"];
+            let ofref = module.declare_func_in_func(ofid, builder.func);
+            let rk = builder.ins().iconst(types::I64, 1);
+            builder.ins().call(ofref, &[r, rows, rk]);
+            builder.ins().jump(done_bb, &[]);
+
+            builder.switch_to_block(row_ok_bb);
+            let raw_cols = builder
+                .ins()
+                .load(ptr_ty, MemFlags::new(), m, sciscript_rt::SCI_MAT_COLS_OFFSET);
+            let cols = if ptr_ty == types::I64 {
+                raw_cols
+            } else {
+                builder.ins().uextend(types::I64, raw_cols)
+            };
+            let c_neg = builder.ins().icmp_imm(IntCC::SignedLessThan, c, 0);
+            let c_wrap = builder.ins().iadd(c, cols);
+            let adj_c = builder.ins().select(c_neg, c_wrap, c);
+            let c_ok = builder.ins().icmp(IntCC::UnsignedLessThan, adj_c, cols);
+            builder.ins().brif(c_ok, store_bb, &[], oob_c_bb, &[]);
+
+            builder.switch_to_block(oob_c_bb);
+            let ofid2 = rt_cache["sci_oob_error"];
+            let ofref2 = module.declare_func_in_func(ofid2, builder.func);
+            let ck = builder.ins().iconst(types::I64, 2);
+            builder.ins().call(ofref2, &[c, cols, ck]);
+            builder.ins().jump(done_bb, &[]);
+
+            builder.switch_to_block(store_bb);
+            let data_ptr = builder
+                .ins()
+                .load(ptr_ty, MemFlags::new(), m, sciscript_rt::SCI_MAT_PTR_OFFSET);
+            let col_off = builder.ins().imul(adj_c, rows);
+            let flat = builder.ins().iadd(col_off, adj_r);
+            let byte_off = builder.ins().ishl_imm(flat, 3);
+            let byte_off_ptr = if ptr_ty == types::I64 {
+                byte_off
+            } else {
+                builder.ins().ireduce(ptr_ty, byte_off)
+            };
+            let elem_addr = builder.ins().iadd(data_ptr, byte_off_ptr);
+            builder.ins().store(MemFlags::new(), x, elem_addr, 0);
+            builder.ins().jump(done_bb, &[]);
+
+            builder.switch_to_block(done_bb);
+        }
+        MirInst::TupleGetScalar { dst, tup, idx, ty } => {
+            let t = use_v(builder, *tup);
+            let cl_ty = cl_type(*ty, ptr_ty).unwrap_or(types::I64);
+            let ok_bb = builder.create_block();
+            let null_bb = builder.create_block();
+            let done_bb = builder.create_block();
+            builder.append_block_param(done_bb, cl_ty);
+
+            let is_null = builder.ins().icmp_imm(IntCC::Equal, t, 0);
+            builder.ins().brif(is_null, null_bb, &[], ok_bb, &[]);
+
+            builder.switch_to_block(null_bb);
+            let fid = rt_cache["sci_null_ptr_error"];
+            let fref = module.declare_func_in_func(fid, builder.func);
+            let kind = builder.ins().iconst(types::I64, 2);
+            builder.ins().call(fref, &[kind]);
+            let zero = match *ty {
+                MirTy::F64 => builder.ins().f64const(0.0),
+                _ => builder.ins().iconst(cl_ty, 0),
+            };
+            builder.ins().jump(done_bb, &[zero]);
+
+            builder.switch_to_block(ok_bb);
+            let slots_ptr = builder.ins().load(
+                ptr_ty,
+                MemFlags::new(),
+                t,
+                sciscript_rt::SCI_TUPLE_SLOTS_PTR_OFFSET,
+            );
+            let byte_off = (*idx as i32) * 8;
+            let loaded = match *ty {
+                MirTy::F64 => builder.ins().load(types::F64, MemFlags::new(), slots_ptr, byte_off),
+                MirTy::I64 => builder.ins().load(types::I64, MemFlags::new(), slots_ptr, byte_off),
+                MirTy::Bool => {
+                    let raw = builder.ins().load(types::I64, MemFlags::new(), slots_ptr, byte_off);
+                    builder.ins().icmp_imm(IntCC::NotEqual, raw, 0)
+                }
+                MirTy::RawPtr | MirTy::Ptr => {
+                    builder.ins().load(ptr_ty, MemFlags::new(), slots_ptr, byte_off)
+                }
+                MirTy::Void => builder.ins().iconst(types::I64, 0),
+            };
+            builder.ins().jump(done_bb, &[loaded]);
+
+            builder.switch_to_block(done_bb);
+            let res = builder.block_params(done_bb)[0];
+            def_v(builder, *dst, res);
+        }
+        MirInst::TupleSetScalar { tup, idx, val, ty } => {
+            let t = use_v(builder, *tup);
+            let v = use_v(builder, *val);
+            let ok_bb = builder.create_block();
+            let null_bb = builder.create_block();
+            let done_bb = builder.create_block();
+
+            let is_null = builder.ins().icmp_imm(IntCC::Equal, t, 0);
+            builder.ins().brif(is_null, null_bb, &[], ok_bb, &[]);
+
+            builder.switch_to_block(null_bb);
+            let fid = rt_cache["sci_null_ptr_error"];
+            let fref = module.declare_func_in_func(fid, builder.func);
+            let kind = builder.ins().iconst(types::I64, 2);
+            builder.ins().call(fref, &[kind]);
+            builder.ins().jump(done_bb, &[]);
+
+            builder.switch_to_block(ok_bb);
+            let slots_ptr = builder.ins().load(
+                ptr_ty,
+                MemFlags::new(),
+                t,
+                sciscript_rt::SCI_TUPLE_SLOTS_PTR_OFFSET,
+            );
+            let byte_off = (*idx as i32) * 8;
+            match *ty {
+                MirTy::F64 | MirTy::I64 | MirTy::RawPtr | MirTy::Ptr => {
+                    builder.ins().store(MemFlags::new(), v, slots_ptr, byte_off);
+                }
+                MirTy::Bool => {
+                    let norm = builder.ins().icmp_imm(IntCC::NotEqual, v, 0);
+                    let ext = builder.ins().uextend(types::I64, norm);
+                    builder.ins().store(MemFlags::new(), ext, slots_ptr, byte_off);
+                }
+                MirTy::Void => {}
+            }
+            builder.ins().jump(done_bb, &[]);
+
+            builder.switch_to_block(done_bb);
+        }
+        MirInst::CheckEq { lhs, rhs, kind } => {
+            let l = use_v(builder, *lhs);
+            let r = use_v(builder, *rhs);
+            let ok_bb = builder.create_block();
+            let err_bb = builder.create_block();
+            let eq = builder.ins().icmp(IntCC::Equal, l, r);
+            builder.ins().brif(eq, ok_bb, &[], err_bb, &[]);
+
+            builder.switch_to_block(err_bb);
+            let fid = rt_cache["sci_shape_mismatch_error"];
+            let fref = module.declare_func_in_func(fid, builder.func);
+            let k = builder.ins().iconst(types::I64, *kind as i64);
+            builder.ins().call(fref, &[l, r, k]);
+            builder.ins().jump(ok_bb, &[]);
+
+            builder.switch_to_block(ok_bb);
         }
     }
 }

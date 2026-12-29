@@ -333,3 +333,117 @@ fn object_emission_handles_user_calls_fn_addr_and_runtime_calls_with_str() {
     let obj = compile_object(&mir).expect("AOT object emission should succeed");
     assert!(obj.len() > 128);
 }
+
+#[test]
+fn jit_and_object_inline_vec_mat_tuple_rc_and_check_eq_ops() {
+    // Directly exercise all Phase 1 inline MIR instructions + inline Retain/Release fast & slow paths
+    let f = MirFunction {
+        name: "exercise_inline".into(),
+        params: vec![],
+        ret_ty: MirTy::F64,
+        locals: vec![
+            MirTy::I64,  // 0: 3
+            MirTy::Ptr,  // 1: vec
+            MirTy::I64,  // 2: len
+            MirTy::I64,  // 3: -1
+            MirTy::F64,  // 4: 42.5
+            MirTy::F64,  // 5: v_last
+            MirTy::I64,  // 6: 2
+            MirTy::Ptr,  // 7: mat (2x3)
+            MirTy::I64,  // 8: rows
+            MirTy::I64,  // 9: cols
+            MirTy::I64,  // 10: 1
+            MirTy::F64,  // 11: 9.25
+            MirTy::F64,  // 12: m_val
+            MirTy::Ptr,  // 13: tup (3 slots)
+            MirTy::Bool, // 14: true
+            MirTy::F64,  // 15: t_f64
+            MirTy::I64,  // 16: t_i64
+            MirTy::Bool, // 17: t_bool
+            MirTy::F64,  // 18: acc
+            MirTy::F64,  // 19: tmp
+        ],
+        blocks: vec![MirBlock {
+            id: BlockId(0),
+            insts: vec![
+                // Allocate vec(3), test VecLen, CheckEq, VecSet(-1), VecGet(-1)
+                MirInst::ConstInt { dst: LocalId(0), val: 3 },
+                MirInst::RuntimeCall {
+                    dst: Some(LocalId(1)),
+                    symbol: "sci_vec_new".into(),
+                    args: vec![LocalId(0)],
+                    ret_ty: MirTy::Ptr,
+                },
+                MirInst::VecLen { dst: LocalId(2), vec: LocalId(1) },
+                MirInst::CheckEq { lhs: LocalId(2), rhs: LocalId(0), kind: 0 },
+                MirInst::ConstInt { dst: LocalId(3), val: -1 },
+                MirInst::ConstFloat { dst: LocalId(4), val: 42.5 },
+                MirInst::VecSet { vec: LocalId(1), idx: LocalId(3), val: LocalId(4) },
+                MirInst::VecGet { dst: LocalId(5), vec: LocalId(1), idx: LocalId(3) },
+                // Exercise inline Retain (count 1 -> 2), inline Release fast path (2 -> 1), then slow path (1 -> 0)
+                MirInst::Retain { src: LocalId(1) },
+                MirInst::Release { src: LocalId(1) },
+                MirInst::Release { src: LocalId(1) },
+                // Allocate mat(2, 3), test MatRows, MatCols, CheckEq, MatSet(1, -1), MatGet(-1, 2)
+                MirInst::ConstInt { dst: LocalId(6), val: 2 },
+                MirInst::RuntimeCall {
+                    dst: Some(LocalId(7)),
+                    symbol: "sci_mat_new".into(),
+                    args: vec![LocalId(6), LocalId(0)],
+                    ret_ty: MirTy::Ptr,
+                },
+                MirInst::MatRows { dst: LocalId(8), mat: LocalId(7) },
+                MirInst::MatCols { dst: LocalId(9), mat: LocalId(7) },
+                MirInst::CheckEq { lhs: LocalId(8), rhs: LocalId(6), kind: 1 },
+                MirInst::CheckEq { lhs: LocalId(9), rhs: LocalId(0), kind: 2 },
+                MirInst::ConstInt { dst: LocalId(10), val: 1 },
+                MirInst::ConstFloat { dst: LocalId(11), val: 9.25 },
+                MirInst::MatSet { mat: LocalId(7), row: LocalId(10), col: LocalId(3), val: LocalId(11) },
+                MirInst::MatGet { dst: LocalId(12), mat: LocalId(7), row: LocalId(3), col: LocalId(6) },
+                MirInst::Release { src: LocalId(7) },
+                // Allocate tup(3), test TupleSetScalar / TupleGetScalar for F64, I64, Bool
+                MirInst::RuntimeCall {
+                    dst: Some(LocalId(13)),
+                    symbol: "sci_tuple_new".into(),
+                    args: vec![LocalId(0)],
+                    ret_ty: MirTy::Ptr,
+                },
+                MirInst::ConstBool { dst: LocalId(14), val: true },
+                MirInst::TupleSetScalar { tup: LocalId(13), idx: 0, val: LocalId(4), ty: MirTy::F64 },
+                MirInst::TupleSetScalar { tup: LocalId(13), idx: 1, val: LocalId(0), ty: MirTy::I64 },
+                MirInst::TupleSetScalar { tup: LocalId(13), idx: 2, val: LocalId(14), ty: MirTy::Bool },
+                MirInst::TupleGetScalar { dst: LocalId(15), tup: LocalId(13), idx: 0, ty: MirTy::F64 },
+                MirInst::TupleGetScalar { dst: LocalId(16), tup: LocalId(13), idx: 1, ty: MirTy::I64 },
+                MirInst::TupleGetScalar { dst: LocalId(17), tup: LocalId(13), idx: 2, ty: MirTy::Bool },
+                MirInst::Release { src: LocalId(13) },
+                // Sum: 42.5 + 9.25 + 42.5 + 3.0 + 1.0 = 98.25
+                MirInst::Binary { dst: LocalId(18), op: MirBinOp::FAdd, lhs: LocalId(5), rhs: LocalId(12) },
+                MirInst::Binary { dst: LocalId(18), op: MirBinOp::FAdd, lhs: LocalId(18), rhs: LocalId(15) },
+                MirInst::Unary { dst: LocalId(19), op: MirUnaryOp::I2F, src: LocalId(16) },
+                MirInst::Binary { dst: LocalId(18), op: MirBinOp::FAdd, lhs: LocalId(18), rhs: LocalId(19) },
+                MirInst::Unary { dst: LocalId(19), op: MirUnaryOp::B2F, src: LocalId(17) },
+                MirInst::Binary { dst: LocalId(18), op: MirBinOp::FAdd, lhs: LocalId(18), rhs: LocalId(19) },
+            ],
+            term: MirTerm::Return(Some(LocalId(18))),
+        }],
+        is_exported: true,
+        is_test: false,
+    };
+
+    let mir = MirModule {
+        functions: vec![f],
+        strings: vec![],
+    };
+    sciscript_rt::reset_live_objects();
+    let jit = compile_jit(&mir).expect("JIT compile inline ops");
+    let res = jit.call_f64("exercise_inline").expect("JIT run inline ops");
+    assert!((res - 98.25).abs() < 1e-12, "got {res}");
+    assert_eq!(
+        sciscript_rt::sci_live_objects(),
+        0,
+        "inline Retain/Release must leave zero live objects"
+    );
+
+    let obj = compile_object(&mir).expect("AOT object emission for inline ops");
+    assert!(obj.len() > 128);
+}
