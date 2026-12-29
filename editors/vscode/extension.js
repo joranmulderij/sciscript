@@ -80,11 +80,13 @@ function toVscodeWorkspaceEdit(editObj) {
 
 function toVscodeSymbolKind(k) {
   switch (k) {
+    case 6: return vscode.SymbolKind.Method;
     case 8: return vscode.SymbolKind.Field;
     case 10: return vscode.SymbolKind.Enum;
     case 12: return vscode.SymbolKind.Function;
     case 13: return vscode.SymbolKind.Variable;
     case 14: return vscode.SymbolKind.Constant;
+    case 22: return vscode.SymbolKind.EnumMember;
     case 23: return vscode.SymbolKind.Struct;
     case 26: return vscode.SymbolKind.TypeParameter;
     default: return vscode.SymbolKind.Variable;
@@ -100,6 +102,7 @@ function toVscodeCompletionKind(k) {
     case 9: return vscode.CompletionItemKind.Module;
     case 11: return vscode.CompletionItemKind.Unit;
     case 13: return vscode.CompletionItemKind.Enum;
+    case 14: return vscode.CompletionItemKind.Keyword;
     case 20: return vscode.CompletionItemKind.EnumMember;
     case 21: return vscode.CompletionItemKind.Constant;
     case 22: return vscode.CompletionItemKind.Struct;
@@ -774,7 +777,8 @@ function activate(context) {
         },
       },
       ".",
-      "["
+      "[",
+      "{"
     ),
 
     // Commands

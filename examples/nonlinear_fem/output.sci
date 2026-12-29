@@ -2,12 +2,7 @@
 
 use elements.beam_elements
 use elements.truss_elements
-use elements.elements.{
-    KIND_RECT_RIGID_BEAM,
-    KIND_RECT_FLEX_BEAM,
-    KIND_PHYSICAL_RIGID_TRUSS,
-    KIND_FLEX_TRUSS,
-}
+use elements.elements.{ElementSection}
 
 /// Deformed state of a single solver node at a load step.
 pub struct NodeOutput {
@@ -31,45 +26,21 @@ pub struct ElementOutput {
     pub beta0: float
     pub epsilon: Vec<float, ?>
     pub sigma: Vec<float, ?>
-    pub kind: int
-    pub width: float = 0.0
-    pub height: float = 0.0
-    pub A: float = 0.0
+    pub section: ElementSection = ElementSection.NoSection
 }
 
 impl ElementOutput {
-    /// Returns true if this element has rectangular beam cross-section stress output.
-    pub fn is_rect_beam(self) -> bool {
-        self.kind == KIND_RECT_RIGID_BEAM || self.kind == KIND_RECT_FLEX_BEAM
-    }
-
-    /// Returns true if this element has axial truss stress output.
-    pub fn is_physical_truss(self) -> bool {
-        self.kind == KIND_PHYSICAL_RIGID_TRUSS || self.kind == KIND_FLEX_TRUSS
-    }
-
     /// Computes maximum von Mises stress (rectangular beam) or axial stress (truss)
     /// at normalized longitudinal position `xi in [0, 1]`.
     pub fn get_stress_at(self, xi: float) -> float {
-        if self.is_rect_beam() {
-            return beam_elements.rect_beam_stress_at(
-                self.dx,
-                self.dy,
-                self.phi_p,
-                self.phi_q,
-                self.L0,
-                self.beta0,
-                self.sigma,
-                self.width,
-                self.height,
-                xi,
-            )
+        match self.section {
+            ElementSection.RectBeam(width, height) => beam_elements.rect_beam_stress_at(self.dx, self.dy, self.phi_p, self.phi_q, self.L0, self.beta0, self.sigma, width, height, xi)
+            ElementSection.Truss(A) => truss_elements.truss_stress_at(self.sigma, A, xi)
+            ElementSection.NoSection => {
+                assert false, "Element type does not support stress calculations."
+                0.0
+            }
         }
-        if self.is_physical_truss() {
-            return truss_elements.truss_stress_at(self.sigma, self.A, xi)
-        }
-        assert false, "Element type does not support stress calculations."
-        0.0
     }
 
     /// Returns `(d_stress/d_coords, d_stress/d_sigma)` with respect to deformed element
@@ -78,73 +49,32 @@ impl ElementOutput {
         self,
         xi: float,
     ) -> (Vec<float, ?>, Vec<float, ?>) {
-        if self.is_rect_beam() {
-            return beam_elements.rect_beam_stress_state_vector_gradient_at(
-                self.dx,
-                self.dy,
-                self.phi_p,
-                self.phi_q,
-                self.L0,
-                self.beta0,
-                self.sigma,
-                self.width,
-                self.height,
-                xi,
-            )
+        match self.section {
+            ElementSection.RectBeam(width, height) => beam_elements.rect_beam_stress_state_vector_gradient_at(self.dx, self.dy, self.phi_p, self.phi_q, self.L0, self.beta0, self.sigma, width, height, xi)
+            ElementSection.Truss(A) => truss_elements.truss_stress_state_vector_gradient_at(A, xi)
+            ElementSection.NoSection => {
+                assert false, "Element type does not support analytical stress gradients."
+                (zeros(6), zeros(0))
+            }
         }
-        if self.is_physical_truss() {
-            return truss_elements.truss_stress_state_vector_gradient_at(self.A, xi)
-        }
-        assert false, "Element type does not support analytical stress gradients."
-        (zeros(6), zeros(0))
     }
 
     /// Returns explicit partial derivatives `(d_stress/dL0, d_stress/dbeta0)` at fixed
     /// deformed coordinates and generalized stresses.
     pub fn get_stress_geometry_gradient_at(self, xi: float) -> (float, float) {
-        if self.is_rect_beam() {
-            return beam_elements.rect_beam_stress_geometry_gradient_at(
-                self.dx,
-                self.dy,
-                self.phi_p,
-                self.phi_q,
-                self.L0,
-                self.beta0,
-                self.sigma,
-                self.width,
-                self.height,
-                xi,
-            )
+        match self.section {
+            ElementSection.RectBeam(width, height) => beam_elements.rect_beam_stress_geometry_gradient_at(self.dx, self.dy, self.phi_p, self.phi_q, self.L0, self.beta0, self.sigma, width, height, xi)
+            _ => (0.0, 0.0)
         }
-        (0.0, 0.0)
     }
 
     /// Returns explicit partial derivative of stress at `xi` with respect to an element property.
     pub fn get_stress_property_gradient_at(self, xi: float, parameter: str) -> float {
-        if self.is_rect_beam() {
-            return beam_elements.rect_beam_stress_property_gradient_at(
-                self.dx,
-                self.dy,
-                self.phi_p,
-                self.phi_q,
-                self.L0,
-                self.beta0,
-                self.sigma,
-                self.width,
-                self.height,
-                xi,
-                parameter,
-            )
+        match self.section {
+            ElementSection.RectBeam(width, height) => beam_elements.rect_beam_stress_property_gradient_at(self.dx, self.dy, self.phi_p, self.phi_q, self.L0, self.beta0, self.sigma, width, height, xi, parameter)
+            ElementSection.Truss(A) => truss_elements.truss_stress_property_gradient_at(self.sigma, A, xi, parameter)
+            ElementSection.NoSection => 0.0
         }
-        if self.is_physical_truss() {
-            return truss_elements.truss_stress_property_gradient_at(
-                self.sigma,
-                self.A,
-                xi,
-                parameter,
-            )
-        }
-        0.0
     }
 }
 

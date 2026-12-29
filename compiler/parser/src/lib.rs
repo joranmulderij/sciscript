@@ -269,18 +269,23 @@ impl Parser {
     fn parse_use(&mut self) -> UseDecl {
         self.bump(); // `use`
         let mut path = Vec::new();
-        let (first, _) = self.expect_ident();
+        let mut path_spans = Vec::new();
+        let (first, first_span) = self.expect_ident();
         path.push(first);
+        path_spans.push(first_span);
         let mut imports = None;
+        let mut import_spans = Vec::new();
         let mut alias = None;
+        let mut alias_span = None;
 
         while self.eat(&TokenKind::Dot) {
             if self.eat(&TokenKind::LBrace) {
                 let mut list = Vec::new();
                 self.skip_newlines();
                 while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
-                    let (id, _) = self.expect_ident();
+                    let (id, id_span) = self.expect_ident();
                     list.push(id);
+                    import_spans.push(id_span);
                     self.skip_newlines();
                     if !self.eat(&TokenKind::Comma) {
                         break;
@@ -291,20 +296,25 @@ impl Parser {
                 imports = Some(list);
                 break;
             } else {
-                let (seg, _) = self.expect_ident();
+                let (seg, seg_span) = self.expect_ident();
                 path.push(seg);
+                path_spans.push(seg_span);
             }
         }
 
         if self.eat(&TokenKind::KwAs) {
-            let (a, _) = self.expect_ident();
+            let (a, a_span) = self.expect_ident();
             alias = Some(a);
+            alias_span = Some(a_span);
         }
 
         UseDecl {
             path,
+            path_spans,
             alias,
+            alias_span,
             imports,
+            import_spans,
         }
     }
 
@@ -451,7 +461,7 @@ impl Parser {
                         name: "Self".to_string(),
                         args: Vec::new(),
                     },
-                    span: name_span,
+                    span: Span::DUMMY,
                 }
             } else {
                 self.expect(&TokenKind::Colon, "`:`");
@@ -547,12 +557,13 @@ impl Parser {
         self.skip_separators();
         while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
             let before = self.pos;
-            let _doc = self.collect_doc_comments();
+            let doc = self.collect_doc_comments();
             self.skip_newlines();
             if self.at(&TokenKind::RBrace) || self.at(&TokenKind::Eof) {
                 break;
             }
-            let (vname, start) = self.expect_ident();
+            let (vname, name_span) = self.expect_ident();
+            let start = name_span;
             let mut fields = Vec::new();
             if self.eat(&TokenKind::LParen) {
                 self.skip_newlines();
@@ -600,7 +611,9 @@ impl Parser {
             }
             let end = self.tokens[self.pos.saturating_sub(1)].span;
             variants.push(EnumVariant {
+                doc,
                 name: vname,
+                name_span,
                 fields,
                 span: start.merge(end),
             });
@@ -1162,6 +1175,7 @@ impl Parser {
                     s.push_str(&seg);
                     end = seg_span;
                 }
+                let name_span = tok.span.merge(end);
                 if self.eat(&TokenKind::LParen) {
                     let mut args = Vec::new();
                     while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
@@ -1173,11 +1187,12 @@ impl Parser {
                     end = self.expect(&TokenKind::RParen, "`)`").span;
                     Pattern::Variant {
                         name: s,
+                        name_span,
                         args,
                         span: tok.span.merge(end),
                     }
                 } else {
-                    Pattern::Ident(s, tok.span.merge(end))
+                    Pattern::Ident(s, name_span)
                 }
             }
             TokenKind::Int(n) => {
@@ -1494,11 +1509,16 @@ impl Parser {
                 }
                 // Struct literal on path: `RlcState { i: 0.0 [A], v_c: 0.0 [V] }` or `RlcState.deriv { ... }`
                 TokenKind::LBrace if !self.disallow_struct_lit && is_struct_lit_path(&expr) => {
-                    let path = extract_path(&expr);
-                    let (fields, end) = self.parse_struct_init_fields();
+                    let (path, path_spans) = extract_path(&expr);
+                    let (fields, field_spans, end) = self.parse_struct_init_fields();
                     expr = Expr {
                         span: expr.span.merge(end),
-                        kind: ExprKind::StructInit { path, fields },
+                        kind: ExprKind::StructInit {
+                            path,
+                            path_spans,
+                            fields,
+                            field_spans,
+                        },
                     };
                 }
                 _ => break,
@@ -1515,16 +1535,21 @@ impl Parser {
             if matches!(self.cur().kind, TokenKind::Ident(_))
                 && self.peek_kind(1) == &TokenKind::Colon
             {
-                let (name, _) = self.expect_ident();
+                let (name, nspan) = self.expect_ident();
                 self.bump(); // `:`
                 let value = self.parse_expr();
                 args.push(CallArg {
                     name: Some(name),
+                    name_span: Some(nspan),
                     value,
                 });
             } else {
                 let value = self.parse_expr();
-                args.push(CallArg { name: None, value });
+                args.push(CallArg {
+                    name: None,
+                    name_span: None,
+                    value,
+                });
             }
             self.skip_newlines();
             if !self.eat(&TokenKind::Comma) {
@@ -1582,20 +1607,22 @@ impl Parser {
         }
     }
 
-    fn parse_struct_init_fields(&mut self) -> (Vec<(String, Expr)>, Span) {
+    fn parse_struct_init_fields(&mut self) -> (Vec<(String, Expr)>, Vec<Span>, Span) {
         self.bump(); // `{`
         let mut fields = Vec::new();
+        let mut field_spans = Vec::new();
         self.skip_separators();
         while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
-            let (name, _) = self.expect_ident();
+            let (name, name_span) = self.expect_ident();
             self.expect(&TokenKind::Colon, "`:`");
             let val = self.parse_expr();
             fields.push((name, val));
+            field_spans.push(name_span);
             self.eat(&TokenKind::Comma);
             self.skip_separators();
         }
         let end = self.expect(&TokenKind::RBrace, "`}`").span;
-        (fields, end)
+        (fields, field_spans, end)
     }
 
     fn parse_primary(&mut self) -> Expr {
@@ -2124,23 +2151,40 @@ fn split_format_spec(s: &str) -> (&str, Option<&str>) {
     (s, None)
 }
 
-fn is_struct_lit_path(expr: &Expr) -> bool {
+fn is_ident_path(expr: &Expr) -> bool {
     match &expr.kind {
-        ExprKind::Ident(name) => name.chars().next().is_some_and(|c| c.is_uppercase()),
-        ExprKind::Field { target, .. } => is_struct_lit_path(target),
+        ExprKind::Ident(_) => true,
+        ExprKind::Field { target, .. } => is_ident_path(target),
         _ => false,
     }
 }
 
-fn extract_path(expr: &Expr) -> Vec<String> {
+fn is_struct_lit_path(expr: &Expr) -> bool {
     match &expr.kind {
-        ExprKind::Ident(s) => vec![s.clone()],
+        ExprKind::Ident(name) => name.chars().next().is_some_and(|c| c.is_uppercase()),
         ExprKind::Field { target, name, .. } => {
-            let mut p = extract_path(target);
-            p.push(name.clone());
-            p
+            is_ident_path(target)
+                && (name.chars().next().is_some_and(|c| c.is_uppercase())
+                    || is_struct_lit_path(target))
         }
-        _ => Vec::new(),
+        _ => false,
+    }
+}
+
+fn extract_path(expr: &Expr) -> (Vec<String>, Vec<Span>) {
+    match &expr.kind {
+        ExprKind::Ident(s) => (vec![s.clone()], vec![expr.span]),
+        ExprKind::Field {
+            target,
+            name,
+            name_span,
+        } => {
+            let (mut p, mut s) = extract_path(target);
+            p.push(name.clone());
+            s.push(*name_span);
+            (p, s)
+        }
+        _ => (Vec::new(), Vec::new()),
     }
 }
 

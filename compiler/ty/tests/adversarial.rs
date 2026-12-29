@@ -22,6 +22,7 @@ fn test_stdlib_packages() -> Vec<PackageSource> {
                 path: path.iter().map(|s| (*s).to_string()).collect(),
                 name: path.last().unwrap().to_string(),
                 doc: None,
+                source_path: None,
                 program,
             }
         })

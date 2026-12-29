@@ -21,14 +21,15 @@ pub mod format;
 
 use format::{compute_folding_ranges, format_document};
 use indexmap::IndexMap;
+use sciscript_ast::ItemKind;
 use sciscript_diag::Severity;
 use sciscript_driver::{
     check_source_with_packages_and_resolver, stdlib_packages, CheckResult,
 };
-use sciscript_span::{SourceFile, Span};
+use sciscript_span::{FileId, SourceFile, Span};
 use sciscript_ty::{SymbolDef, SymbolId, SymbolKind, Ty};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
@@ -74,11 +75,18 @@ pub fn run_server_io<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io
     Ok(())
 }
 
+#[derive(Clone, Eq, PartialEq, Hash, Debug)]
+struct CanonicalSymbolKey {
+    def_uri: String,
+    def_span: (u32, u32),
+    kind: SymbolKind,
+}
+
 #[derive(Default)]
 pub struct LspServer {
     docs: IndexMap<String, (String, CheckResult)>,
     open_uris: BTreeSet<String>,
-    root_path: Option<PathBuf>,
+    workspace_roots: Vec<PathBuf>,
 }
 
 impl LspServer {
@@ -88,9 +96,30 @@ impl LspServer {
 
         match method {
             "initialize" => {
-                if let Some(root_uri) = msg["params"]["rootUri"].as_str() {
-                    if let Some(path) = uri_to_path(root_uri) {
-                        self.root_path = Some(path.clone());
+                let mut roots: Vec<PathBuf> = Vec::new();
+                if let Some(folders) = msg["params"]["workspaceFolders"].as_array() {
+                    for f in folders {
+                        if let Some(u) = f["uri"].as_str() {
+                            if let Some(p) = uri_to_path(u) {
+                                roots.push(p);
+                            }
+                        }
+                    }
+                }
+                if roots.is_empty() {
+                    if let Some(root_uri) = msg["params"]["rootUri"].as_str() {
+                        if let Some(path) = uri_to_path(root_uri) {
+                            roots.push(path);
+                        }
+                    } else if let Some(root_path) = msg["params"]["rootPath"].as_str() {
+                        if !root_path.is_empty() {
+                            roots.push(PathBuf::from(root_path));
+                        }
+                    }
+                }
+                for path in roots {
+                    if !self.workspace_roots.contains(&path) {
+                        self.workspace_roots.push(path.clone());
                         self.index_workspace(&path);
                     }
                 }
@@ -121,7 +150,7 @@ impl LspServer {
                                 },
                                 "full": true
                             },
-                            "completionProvider": { "triggerCharacters": [".", "["] }
+                            "completionProvider": { "triggerCharacters": [".", "[", "{"] }
                         },
                         "serverInfo": {
                             "name": "sciscript-lsp",
@@ -143,7 +172,9 @@ impl LspServer {
             }
             "textDocument/didChange" => {
                 let uri = msg["params"]["textDocument"]["uri"].as_str()?.to_string();
-                let text = msg["params"]["contentChanges"][0]["text"]
+                let text = msg["params"]["contentChanges"]
+                    .as_array()?
+                    .last()?["text"]
                     .as_str()?
                     .to_string();
                 self.open_uris.insert(uri.clone());
@@ -169,12 +200,22 @@ impl LspServer {
             "textDocument/didClose" => {
                 let uri = msg["params"]["textDocument"]["uri"].as_str()?.to_string();
                 self.open_uris.remove(&uri);
-                // Keep workspace file indexed on disk if it exists, just clear live editor diagnostics
-                Some(vec![json!({
+                // If the closed file exists on disk, reload its on-disk content so discarded unsaved
+                // edits do not keep affecting open dependent files.
+                let mut out = Vec::new();
+                if let Some(path) = uri_to_path(&uri) {
+                    if let Ok(disk_text) = std::fs::read_to_string(&path) {
+                        let res = self.check_doc(&uri, &disk_text);
+                        self.docs.insert(uri.clone(), (disk_text, res));
+                        out.extend(self.refresh_open_dependents(&uri));
+                    }
+                }
+                out.push(json!({
                     "jsonrpc": "2.0",
                     "method": "textDocument/publishDiagnostics",
                     "params": { "uri": uri, "diagnostics": [] }
-                })])
+                }));
+                Some(out)
             }
             "textDocument/hover" => {
                 let (uri, line, col) = extract_doc_pos(&msg["params"])?;
@@ -273,51 +314,102 @@ impl LspServer {
     // ---------- Workspace Indexing ----------
 
     fn check_doc(&self, uri: &str, text: &str) -> CheckResult {
-        let roots: Vec<PathBuf> = self.root_path.iter().cloned().collect();
-        check_source_with_packages_and_resolver(uri, text, stdlib_packages(), &roots, |path| {
-            let direct_uri = path_to_uri(path);
-            if let Some((buf, _)) = self.docs.get(&direct_uri) {
-                return Some(buf.clone());
-            }
-            if let Ok(canon) = path.canonicalize() {
-                let canon_uri = path_to_uri(&canon);
-                if let Some((buf, _)) = self.docs.get(&canon_uri) {
+        check_source_with_packages_and_resolver(
+            uri,
+            text,
+            stdlib_packages(),
+            &self.workspace_roots,
+            |path| {
+                let direct_uri = path_to_uri(path);
+                if let Some((buf, _)) = self.docs.get(&direct_uri) {
                     return Some(buf.clone());
                 }
-                for (doc_uri, (buf, _)) in &self.docs {
-                    if let Some(doc_path) = uri_to_path(doc_uri) {
-                        if doc_path.canonicalize().ok().as_ref() == Some(&canon) {
-                            return Some(buf.clone());
+                if let Ok(canon) = path.canonicalize() {
+                    let canon_uri = path_to_uri(&canon);
+                    if let Some((buf, _)) = self.docs.get(&canon_uri) {
+                        return Some(buf.clone());
+                    }
+                    for (doc_uri, (buf, _)) in &self.docs {
+                        if let Some(doc_path) = uri_to_path(doc_uri) {
+                            if doc_path.canonicalize().ok().as_ref() == Some(&canon) {
+                                return Some(buf.clone());
+                            }
                         }
                     }
                 }
+                None
+            },
+        )
+    }
+
+    fn source_file_for_path(&self, path: &Path) -> Option<(String, SourceFile)> {
+        let direct_uri = path_to_uri(path);
+        if let Some((_, res)) = self.docs.get(&direct_uri) {
+            return Some((direct_uri, res.sources.get(res.file).clone()));
+        }
+        let canon = path.canonicalize().ok();
+        if let Some(ref c) = canon {
+            let canon_uri = path_to_uri(c);
+            if let Some((_, res)) = self.docs.get(&canon_uri) {
+                return Some((canon_uri, res.sources.get(res.file).clone()));
             }
-            None
-        })
+            for (doc_uri, (_, res)) in &self.docs {
+                if let Some(doc_path) = uri_to_path(doc_uri) {
+                    if doc_path.canonicalize().ok().as_ref() == Some(c) {
+                        return Some((doc_uri.clone(), res.sources.get(res.file).clone()));
+                    }
+                }
+            }
+        }
+        let target_path = canon.as_deref().unwrap_or(path);
+        let text = std::fs::read_to_string(target_path).ok()?;
+        let target_uri = path_to_uri(target_path);
+        let file = SourceFile::new(FileId(0), target_uri.clone(), text);
+        Some((target_uri, file))
     }
 
     fn refresh_open_dependents(&mut self, changed_uri: &str) -> Vec<Value> {
-        let Some(stem) = uri_to_path(changed_uri)
-            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
-        else {
-            return Vec::new();
-        };
-        let to_refresh: Vec<(String, String)> = self
-            .open_uris
+        let changed_path = uri_to_path(changed_uri);
+        let changed_canon = changed_path
+            .as_ref()
+            .and_then(|p| p.canonicalize().ok())
+            .or_else(|| changed_path.clone());
+        let stem = changed_path
+            .as_ref()
+            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
+        let parent_name = changed_path.as_ref().and_then(|p| {
+            p.parent()
+                .and_then(|d| d.file_name())
+                .map(|s| s.to_string_lossy().into_owned())
+        });
+
+        let to_refresh: Vec<(String, String, bool)> = self
+            .docs
             .iter()
-            .filter(|u| u.as_str() != changed_uri)
-            .filter_map(|u| {
-                let (text, _) = self.docs.get(u)?;
-                if text.contains("use ") && text.contains(&stem) {
-                    Some((u.clone(), text.clone()))
+            .filter(|(u, _)| u.as_str() != changed_uri)
+            .filter_map(|(u, (text, res))| {
+                let dep_via_graph = changed_canon.as_ref().is_some_and(|cc| {
+                    res.package_files
+                        .iter()
+                        .any(|pf| pf.canonicalize().unwrap_or_else(|_| pf.clone()) == *cc)
+                });
+                let dep_via_text = text.contains("use ")
+                    && (stem.as_deref().is_some_and(|s| text.contains(s))
+                        || parent_name.as_deref().is_some_and(|d| text.contains(d)));
+                if dep_via_graph || dep_via_text {
+                    Some((u.clone(), text.clone(), self.open_uris.contains(u)))
                 } else {
                     None
                 }
             })
             .collect();
-        let mut notifications = Vec::with_capacity(to_refresh.len());
-        for (u, t) in to_refresh {
-            notifications.push(self.update_doc(u, t));
+
+        let mut notifications = Vec::new();
+        for (u, t, is_open) in to_refresh {
+            let notif = self.update_doc(u, t);
+            if is_open {
+                notifications.push(notif);
+            }
         }
         notifications
     }
@@ -389,10 +481,11 @@ impl LspServer {
         let file = res.sources.get(res.file);
         let off = lsp_pos_to_offset(src, line_0, col_0);
 
-        // 1. User-defined symbols (variables, parameters, functions, structs, fields, units)
+        // 1. User-defined & package-defined symbols (variables, params, functions, methods, structs, enums, variants, fields, modules, units)
         if let Some(sym_id) = res.checked.symbol_at(off) {
             let sym = res.checked.symbol(sym_id);
-            let hover_span = if !sym.def_span.is_empty()
+            let hover_span = if sym.origin.is_none()
+                && !sym.def_span.is_empty()
                 && sym.def_span.start <= off
                 && off <= sym.def_span.end
             {
@@ -401,14 +494,18 @@ impl LspServer {
                 res.checked
                     .references_of(sym_id)
                     .into_iter()
-                    .find(|s| s.start <= off && off <= s.end)
+                    .filter(|s| s.start <= off && off <= s.end)
+                    .min_by_key(|s| s.len())
                     .unwrap_or(sym.def_span)
             };
-            let sig = format_symbol_hover(&res.checked, sym);
-            let value = if let Some(doc) = &sym.doc {
-                format!("```sciscript\n{sig}\n```\n\n{doc}")
+            let value = if sym.kind == SymbolKind::Module {
+                format_builtin_hover(&format!("mod:{}", sym.name), &res.checked)
             } else {
-                format!("```sciscript\n{sig}\n```")
+                let sig = format_symbol_hover(&res.checked, sym);
+                match &sym.doc {
+                    Some(doc) if !doc.is_empty() => format!("```sciscript\n{sig}\n```\n\n{doc}"),
+                    _ => format!("```sciscript\n{sig}\n```"),
+                }
             };
             return json!({
                 "range": span_to_lsp_range(file, hover_span),
@@ -483,11 +580,33 @@ impl LspServer {
         let off = lsp_pos_to_offset(src, line_0, col_0);
         if let Some(sym_id) = res.checked.symbol_at(off) {
             let sym = res.checked.symbol(sym_id);
-            let file = res.sources.get(res.file);
-            return json!({
-                "uri": uri,
-                "range": span_to_lsp_range(file, sym.def_span)
-            });
+            if let Some(origin) = &sym.origin {
+                let Some(file_path) = &origin.file_path else {
+                    return Value::Null;
+                };
+                let Some((target_uri, target_file)) = self.source_file_for_path(file_path) else {
+                    return Value::Null;
+                };
+                let range = if !origin.def_span.is_empty() {
+                    span_to_lsp_range(&target_file, origin.def_span)
+                } else {
+                    json!({
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": 0, "character": 0 }
+                    })
+                };
+                return json!({
+                    "uri": target_uri,
+                    "range": range
+                });
+            }
+            if !sym.def_span.is_empty() {
+                let file = res.sources.get(res.file);
+                return json!({
+                    "uri": uri,
+                    "range": span_to_lsp_range(file, sym.def_span)
+                });
+            }
         }
         Value::Null
     }
@@ -503,21 +622,82 @@ impl LspServer {
         let file = res.sources.get(res.file);
         let sym = res.checked.symbol(sym_id);
 
+        let is_local_only = matches!(sym.kind, SymbolKind::Variable | SymbolKind::Parameter);
+        let target_key = if is_local_only {
+            None
+        } else {
+            canonical_symbol_key(uri, sym)
+        };
+
         let mut locs = Vec::new();
-        let mut spans: BTreeSet<(u32, u32)> = BTreeSet::new();
-        if include_decl && !sym.def_span.is_empty() {
-            spans.insert((sym.def_span.start, sym.def_span.end));
-        }
-        for r in res.checked.references_of(sym_id) {
-            if !r.is_empty() {
-                spans.insert((r.start, r.end));
+        let mut seen: BTreeSet<(String, u32, u32)> = BTreeSet::new();
+
+        if let Some(ref key) = target_key {
+            let mut found_decl = false;
+            for (doc_uri, (_, doc_res)) in &self.docs {
+                let doc_file = doc_res.sources.get(doc_res.file);
+                let doc_canon = canonical_uri(doc_uri);
+                for dsym in &doc_res.checked.symbols {
+                    if canonical_symbol_key(doc_uri, dsym).as_ref() != Some(key) {
+                        continue;
+                    }
+                    if include_decl && dsym.origin.is_none() && !dsym.def_span.is_empty() {
+                        found_decl = true;
+                        if seen.insert((doc_canon.clone(), dsym.def_span.start, dsym.def_span.end))
+                        {
+                            locs.push(json!({
+                                "uri": doc_uri,
+                                "range": span_to_lsp_range(doc_file, dsym.def_span)
+                            }));
+                        }
+                    }
+                    for r in doc_res.checked.references_of(dsym.id) {
+                        if !r.is_empty() && seen.insert((doc_canon.clone(), r.start, r.end)) {
+                            locs.push(json!({
+                                "uri": doc_uri,
+                                "range": span_to_lsp_range(doc_file, r)
+                            }));
+                        }
+                    }
+                }
             }
-        }
-        for (s, e) in spans {
-            locs.push(json!({
-                "uri": uri,
-                "range": span_to_lsp_range(file, Span::new(res.file, s, e))
-            }));
+            // If the defining file isn't open/indexed in `self.docs` yet, still include its declaration!
+            if include_decl && !found_decl && key.def_span.0 < key.def_span.1 {
+                if let Some(origin) = &sym.origin {
+                    if let Some(file_path) = &origin.file_path {
+                        if let Some((target_uri, target_file)) = self.source_file_for_path(file_path)
+                        {
+                            let target_canon = canonical_uri(&target_uri);
+                            if seen.insert((
+                                target_canon,
+                                origin.def_span.start,
+                                origin.def_span.end,
+                            )) {
+                                locs.push(json!({
+                                    "uri": target_uri,
+                                    "range": span_to_lsp_range(&target_file, origin.def_span)
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut spans: BTreeSet<(u32, u32)> = BTreeSet::new();
+            if include_decl && sym.origin.is_none() && !sym.def_span.is_empty() {
+                spans.insert((sym.def_span.start, sym.def_span.end));
+            }
+            for r in res.checked.references_of(sym_id) {
+                if !r.is_empty() {
+                    spans.insert((r.start, r.end));
+                }
+            }
+            for (s, e) in spans {
+                locs.push(json!({
+                    "uri": uri,
+                    "range": span_to_lsp_range(file, Span::new(res.file, s, e))
+                }));
+            }
         }
         json!(locs)
     }
@@ -531,16 +711,34 @@ impl LspServer {
             return Value::Null;
         };
         let sym = res.checked.symbol(sym_id);
+        if sym.kind == SymbolKind::Module {
+            return Value::Null;
+        }
+        if sym
+            .origin
+            .as_ref()
+            .is_some_and(|o| o.file_path.is_none())
+        {
+            return Value::Null;
+        }
         let file = res.sources.get(res.file);
-        let target_span = if sym.def_span.start <= off && off <= sym.def_span.end {
+        let target_span = if sym.origin.is_none()
+            && !sym.def_span.is_empty()
+            && sym.def_span.start <= off
+            && off <= sym.def_span.end
+        {
             sym.def_span
         } else {
             res.checked
                 .references_of(sym_id)
                 .into_iter()
-                .find(|s| s.start <= off && off <= s.end)
-                .unwrap_or(sym.def_span)
+                .filter(|s| s.start <= off && off <= s.end)
+                .min_by_key(|s| s.len())
+                .unwrap_or(Span::DUMMY)
         };
+        if target_span.is_empty() || file.slice(target_span) != sym.name {
+            return Value::Null;
+        }
         json!({
             "range": span_to_lsp_range(file, target_span),
             "placeholder": sym.name
@@ -566,28 +764,138 @@ impl LspServer {
         };
         let file = res.sources.get(res.file);
         let sym = res.checked.symbol(sym_id);
-
-        let mut spans: BTreeSet<(u32, u32)> = BTreeSet::new();
-        if !sym.def_span.is_empty() {
-            spans.insert((sym.def_span.start, sym.def_span.end));
+        if sym.kind == SymbolKind::Module {
+            return Err("renaming modules is not supported".into());
         }
-        for r in res.checked.references_of(sym_id) {
-            if !r.is_empty() {
-                spans.insert((r.start, r.end));
+        if sym
+            .origin
+            .as_ref()
+            .is_some_and(|o| o.file_path.is_none())
+        {
+            return Err("cannot rename standard-library symbol".into());
+        }
+        let cursor_span = if sym.origin.is_none()
+            && !sym.def_span.is_empty()
+            && sym.def_span.start <= off
+            && off <= sym.def_span.end
+        {
+            sym.def_span
+        } else {
+            res.checked
+                .references_of(sym_id)
+                .into_iter()
+                .filter(|s| s.start <= off && off <= s.end)
+                .min_by_key(|s| s.len())
+                .unwrap_or(Span::DUMMY)
+        };
+        if cursor_span.is_empty() || file.slice(cursor_span) != sym.name {
+            return Err("cannot rename `Self` or an aliased reference directly".into());
+        }
+
+        let is_local_only = matches!(sym.kind, SymbolKind::Variable | SymbolKind::Parameter);
+        let target_key = if is_local_only {
+            None
+        } else {
+            canonical_symbol_key(uri, sym)
+        };
+
+        let mut per_uri_edits: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        let mut seen: BTreeSet<(String, u32, u32)> = BTreeSet::new();
+
+        if let Some(ref key) = target_key {
+            let mut found_decl = false;
+            for (doc_uri, (_, doc_res)) in &self.docs {
+                let doc_file = doc_res.sources.get(doc_res.file);
+                let doc_canon = canonical_uri(doc_uri);
+                for dsym in &doc_res.checked.symbols {
+                    if canonical_symbol_key(doc_uri, dsym).as_ref() != Some(key) {
+                        continue;
+                    }
+                    if dsym.origin.is_none()
+                        && !dsym.def_span.is_empty()
+                        && doc_file.slice(dsym.def_span) == sym.name
+                    {
+                        found_decl = true;
+                        if seen.insert((doc_canon.clone(), dsym.def_span.start, dsym.def_span.end))
+                        {
+                            per_uri_edits
+                                .entry(doc_uri.clone())
+                                .or_default()
+                                .push(json!({
+                                    "range": span_to_lsp_range(doc_file, dsym.def_span),
+                                    "newText": new_name
+                                }));
+                        }
+                    }
+                    for r in doc_res.checked.references_of(dsym.id) {
+                        if !r.is_empty()
+                            && doc_file.slice(r) == sym.name
+                            && seen.insert((doc_canon.clone(), r.start, r.end))
+                        {
+                            per_uri_edits
+                                .entry(doc_uri.clone())
+                                .or_default()
+                                .push(json!({
+                                    "range": span_to_lsp_range(doc_file, r),
+                                    "newText": new_name
+                                }));
+                        }
+                    }
+                }
+            }
+            if !found_decl && key.def_span.0 < key.def_span.1 {
+                if let Some(origin) = &sym.origin {
+                    if let Some(file_path) = &origin.file_path {
+                        if let Some((target_uri, target_file)) = self.source_file_for_path(file_path)
+                        {
+                            let target_canon = canonical_uri(&target_uri);
+                            if target_file.slice(origin.def_span) == sym.name
+                                && seen.insert((
+                                    target_canon,
+                                    origin.def_span.start,
+                                    origin.def_span.end,
+                                ))
+                            {
+                                per_uri_edits.entry(target_uri).or_default().push(json!({
+                                    "range": span_to_lsp_range(&target_file, origin.def_span),
+                                    "newText": new_name
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut spans: BTreeSet<(u32, u32)> = BTreeSet::new();
+            if sym.origin.is_none()
+                && !sym.def_span.is_empty()
+                && file.slice(sym.def_span) == sym.name
+            {
+                spans.insert((sym.def_span.start, sym.def_span.end));
+            }
+            for r in res.checked.references_of(sym_id) {
+                if !r.is_empty() && file.slice(r) == sym.name {
+                    spans.insert((r.start, r.end));
+                }
+            }
+            let edits: Vec<Value> = spans
+                .into_iter()
+                .map(|(s, e)| {
+                    json!({
+                        "range": span_to_lsp_range(file, Span::new(res.file, s, e)),
+                        "newText": new_name
+                    })
+                })
+                .collect();
+            if !edits.is_empty() {
+                per_uri_edits.insert(uri.to_string(), edits);
             }
         }
-        let edits: Vec<Value> = spans
-            .into_iter()
-            .map(|(s, e)| {
-                json!({
-                    "range": span_to_lsp_range(file, Span::new(res.file, s, e)),
-                    "newText": new_name
-                })
-            })
-            .collect();
 
         let mut changes = serde_json::Map::new();
-        changes.insert(uri.to_string(), json!(edits));
+        for (edit_uri, edits) in per_uri_edits {
+            changes.insert(edit_uri, json!(edits));
+        }
         Ok(json!({ "changes": changes }))
     }
 
@@ -688,6 +996,8 @@ impl LspServer {
             return Value::Null;
         }
 
+        let arg_tail = &prefix[paren_idx + 1..];
+
         // Check user-defined functions first
         if let Some(finfo) = res.checked.functions.get(callee) {
             let params_str: Vec<String> = finfo
@@ -700,6 +1010,7 @@ impl LspServer {
             } else {
                 format!("fn {}({}) -> {}", finfo.name, params_str.join(", "), finfo.ret)
             };
+            let active = resolve_active_param(arg_tail, active_param, &params_str);
             let params_json: Vec<Value> = params_str.iter().map(|p| json!({ "label": p })).collect();
             let mut sig_obj = json!({
                 "label": label,
@@ -711,12 +1022,13 @@ impl LspServer {
             return json!({
                 "signatures": [sig_obj],
                 "activeSignature": 0,
-                "activeParameter": active_param.min(params_json.len().saturating_sub(1))
+                "activeParameter": active
             });
         }
 
         // Builtin & package module signatures (queried dynamically from CheckedProgram + core intrinsics)
         if let Some(sig) = sciscript_ty::builtins::resolve_callable_sig(callee, &res.checked) {
+            let active = resolve_active_param(arg_tail, active_param, &sig.params);
             let params_json: Vec<Value> = sig.params.iter().map(|p| json!({ "label": p })).collect();
             return json!({
                 "signatures": [{
@@ -725,11 +1037,11 @@ impl LspServer {
                     "parameters": params_json
                 }],
                 "activeSignature": 0,
-                "activeParameter": active_param.min(params_json.len().saturating_sub(1))
+                "activeParameter": active
             });
         }
 
-        // Method call signature help via receiver type resolution (`fig.line(`, `my_plot.save(`, ...)
+        // Method / static method / enum variant constructor signature help via receiver type resolution
         if let Some(dot_idx) = before.rfind('.') {
             let method_name = &before[dot_idx + 1..];
             if !method_name.is_empty()
@@ -737,10 +1049,15 @@ impl LspServer {
             {
                 let recv_prefix = before[..dot_idx].trim_end();
                 let enclosing_fn = enclosing_function_at(res, off);
-                if let Some(recv_ty) = resolve_receiver_type(res, enclosing_fn, off, recv_prefix) {
-                    if let Some(sig) =
-                        sciscript_ty::builtins::resolve_method_sig(&recv_ty, method_name, &res.checked)
-                    {
+                if let Some(recv_ty) =
+                    resolve_receiver_type(res, enclosing_fn.as_deref(), off, recv_prefix)
+                {
+                    if let Some(sig) = sciscript_ty::builtins::resolve_method_sig(
+                        &recv_ty,
+                        method_name,
+                        &res.checked,
+                    ) {
+                        let active = resolve_active_param(arg_tail, active_param, &sig.params);
                         let params_json: Vec<Value> =
                             sig.params.iter().map(|p| json!({ "label": p })).collect();
                         return json!({
@@ -750,7 +1067,7 @@ impl LspServer {
                                 "parameters": params_json
                             }],
                             "activeSignature": 0,
-                            "activeParameter": active_param.min(params_json.len().saturating_sub(1))
+                            "activeParameter": active
                         });
                     }
                 }
@@ -782,23 +1099,25 @@ impl LspServer {
             if d.code == Some("E0206") {
                 if let Some(sym_id) = res.checked.symbol_at(lbl.span.start) {
                     let sym = res.checked.symbol(sym_id);
-                    let decl_slice = file.slice(sym.full_span);
-                    if decl_slice.starts_with("let") {
-                        let let_span =
-                            Span::new(res.file, sym.full_span.start, sym.full_span.start + 3);
-                        actions.push(json!({
-                            "title": format!("Change `let {}` to `var {}`", sym.name, sym.name),
-                            "kind": "quickfix",
-                            "isPreferred": true,
-                            "edit": {
-                                "changes": {
-                                    uri: [{
-                                        "range": span_to_lsp_range(file, let_span),
-                                        "newText": "var"
-                                    }]
+                    if sym.origin.is_none() && !sym.full_span.is_empty() {
+                        let decl_slice = file.slice(sym.full_span);
+                        if decl_slice.starts_with("let") {
+                            let let_span =
+                                Span::new(res.file, sym.full_span.start, sym.full_span.start + 3);
+                            actions.push(json!({
+                                "title": format!("Change `let {}` to `var {}`", sym.name, sym.name),
+                                "kind": "quickfix",
+                                "isPreferred": true,
+                                "edit": {
+                                    "changes": {
+                                        uri: [{
+                                            "range": span_to_lsp_range(file, let_span),
+                                            "newText": "var"
+                                        }]
+                                    }
                                 }
-                            }
-                        }));
+                            }));
+                        }
                     }
                 }
             }
@@ -859,21 +1178,32 @@ impl LspServer {
         let file = res.sources.get(res.file);
         let sym = res.checked.symbol(sym_id);
 
-        let mut highlights = Vec::new();
-        if !sym.def_span.is_empty() {
-            highlights.push(json!({
-                "range": span_to_lsp_range(file, sym.def_span),
-                "kind": 3 // Write (definition)
-            }));
+        let mut by_span: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+        if sym.origin.is_none() && !sym.def_span.is_empty() {
+            by_span.insert((sym.def_span.start, sym.def_span.end), 3); // Write (definition)
         }
         for r in &res.checked.refs {
             if r.symbol == sym_id && !r.span.is_empty() {
-                highlights.push(json!({
-                    "range": span_to_lsp_range(file, r.span),
-                    "kind": if r.is_write { 3 } else { 2 } // 3=Write, 2=Read
-                }));
+                let kind = if r.is_write { 3 } else { 2 };
+                by_span
+                    .entry((r.span.start, r.span.end))
+                    .and_modify(|k| {
+                        if kind == 3 {
+                            *k = 3;
+                        }
+                    })
+                    .or_insert(kind);
             }
         }
+        let highlights: Vec<Value> = by_span
+            .into_iter()
+            .map(|((s, e), kind)| {
+                json!({
+                    "range": span_to_lsp_range(file, Span::new(res.file, s, e)),
+                    "kind": kind
+                })
+            })
+            .collect();
         json!(highlights)
     }
 
@@ -887,7 +1217,7 @@ impl LspServer {
         let mut lenses = Vec::new();
 
         for sym in &res.checked.symbols {
-            if sym.kind != SymbolKind::Function {
+            if sym.origin.is_some() || sym.kind != SymbolKind::Function || sym.def_span.is_empty() {
                 continue;
             }
             if sym.name == "main" {
@@ -926,15 +1256,15 @@ impl LspServer {
 
         let type_idx = |kind: SymbolKind| -> u32 {
             match kind {
-                SymbolKind::Function => 0,
+                SymbolKind::Function | SymbolKind::Method => 0,
                 SymbolKind::Struct => 1,
                 SymbolKind::Enum => 2,
                 SymbolKind::Parameter => 3,
                 SymbolKind::Variable => 4,
                 SymbolKind::Field => 5,
-                SymbolKind::TypeAlias => 6,
+                SymbolKind::TypeAlias | SymbolKind::Module => 6,
                 SymbolKind::Unit => 7,
-                SymbolKind::Const => 8,
+                SymbolKind::Const | SymbolKind::EnumVariant => 8,
             }
         };
 
@@ -970,21 +1300,33 @@ impl LspServer {
         };
 
         for sym in &res.checked.symbols {
-            push_span(sym.def_span, sym.kind, true, sym.mutable);
+            if sym.origin.is_none() {
+                push_span(sym.def_span, sym.kind, true, sym.mutable);
+            }
         }
         for r in &res.checked.refs {
             let sym = res.checked.symbol(r.symbol);
             push_span(r.span, sym.kind, false, sym.mutable || r.is_write);
         }
 
-        // Sort and deduplicate by (line, start_col)
-        raw.sort_by_key(|&(l, c, _, _, _)| (l, c));
-        raw.dedup_by_key(|t| (t.0, t.1));
+        // Sort by (line, start_col, length) and filter out overlapping tokens
+        raw.sort_by_key(|&(l, c, len, _, _)| (l, c, len));
+        let mut non_overlapping: Vec<(usize, usize, usize, u32, u32)> = Vec::with_capacity(raw.len());
+        let mut last_line = usize::MAX;
+        let mut last_end = 0usize;
+        for tok in raw {
+            if tok.0 == last_line && tok.1 < last_end {
+                continue;
+            }
+            last_line = tok.0;
+            last_end = tok.1 + tok.2;
+            non_overlapping.push(tok);
+        }
 
         // LSP delta encoding
-        let mut data: Vec<u32> = Vec::with_capacity(raw.len() * 5);
+        let mut data: Vec<u32> = Vec::with_capacity(non_overlapping.len() * 5);
         let (mut prev_line, mut prev_col) = (0usize, 0usize);
-        for (line, col, len, ty, mods) in raw {
+        for (line, col, len, ty, mods) in non_overlapping {
             let dl = line - prev_line;
             let dc = if dl == 0 { col - prev_col } else { col };
             data.push(dl as u32);
@@ -1028,6 +1370,44 @@ impl LspServer {
 
     // ---------- Call Hierarchy ----------
 
+    fn call_hierarchy_item_for_symbol(&self, doc_uri: &str, doc_file: &SourceFile, sym: &SymbolDef) -> Option<Value> {
+        if let Some(origin) = &sym.origin {
+            let file_path = origin.file_path.as_ref()?;
+            let (target_uri, target_file) = self.source_file_for_path(file_path)?;
+            if let Some((_, target_res)) = self.docs.get(&target_uri) {
+                if let Some(target_sym) = target_res.checked.symbols.iter().find(|s| {
+                    s.origin.is_none()
+                        && s.kind == sym.kind
+                        && s.def_span.start == origin.def_span.start
+                        && s.def_span.end == origin.def_span.end
+                }) {
+                    return Some(make_call_hierarchy_item(
+                        &target_uri,
+                        target_res.sources.get(target_res.file),
+                        target_sym,
+                    ));
+                }
+            }
+            if !origin.def_span.is_empty() {
+                let kind = if sym.kind == SymbolKind::Method { 6 } else { 12 };
+                return Some(json!({
+                    "name": sym.name,
+                    "kind": kind,
+                    "detail": sym.ty.to_string(),
+                    "uri": target_uri,
+                    "range": span_to_lsp_range(&target_file, origin.def_span),
+                    "selectionRange": span_to_lsp_range(&target_file, origin.def_span),
+                    "data": { "symbolId": sym.id.0 }
+                }));
+            }
+            return None;
+        }
+        if sym.def_span.is_empty() {
+            return None;
+        }
+        Some(make_call_hierarchy_item(doc_uri, doc_file, sym))
+    }
+
     pub fn prepare_call_hierarchy(&self, uri: &str, line_0: usize, col_0: usize) -> Value {
         let Some((src, res)) = self.docs.get(uri) else {
             return Value::Null;
@@ -1037,11 +1417,14 @@ impl LspServer {
             return Value::Null;
         };
         let sym = res.checked.symbol(sym_id);
-        if sym.kind != SymbolKind::Function {
+        if !matches!(sym.kind, SymbolKind::Function | SymbolKind::Method) {
             return Value::Null;
         }
         let file = res.sources.get(res.file);
-        json!([make_call_hierarchy_item(uri, file, sym)])
+        match self.call_hierarchy_item_for_symbol(uri, file, sym) {
+            Some(item) => json!([item]),
+            None => Value::Null,
+        }
     }
 
     pub fn incoming_calls(&self, item: &Value) -> Value {
@@ -1057,33 +1440,42 @@ impl LspServer {
         if (sym_idx as usize) >= res.checked.symbols.len() {
             return json!([]);
         }
-        let file = res.sources.get(res.file);
         let target_id = SymbolId(sym_idx as u32);
+        let target_sym = res.checked.symbol(target_id);
+        let target_key = canonical_symbol_key(uri, target_sym);
 
-        let mut by_caller: IndexMap<SymbolId, Vec<Span>> = IndexMap::new();
-        for edge in &res.checked.calls {
-            if edge.callee == target_id {
-                by_caller
-                    .entry(edge.caller)
-                    .or_default()
-                    .push(edge.call_span);
+        let mut out = Vec::new();
+        for (doc_uri, (_, doc_res)) in &self.docs {
+            let doc_file = doc_res.sources.get(doc_res.file);
+            let mut by_caller: IndexMap<SymbolId, Vec<Span>> = IndexMap::new();
+            for edge in &doc_res.checked.calls {
+                let matches = if doc_uri == uri && edge.callee == target_id {
+                    true
+                } else if let Some(ref tk) = target_key {
+                    let callee_sym = doc_res.checked.symbol(edge.callee);
+                    canonical_symbol_key(doc_uri, callee_sym).as_ref() == Some(tk)
+                } else {
+                    false
+                };
+                if matches {
+                    by_caller
+                        .entry(edge.caller)
+                        .or_default()
+                        .push(edge.call_span);
+                }
             }
-        }
-
-        let out: Vec<Value> = by_caller
-            .into_iter()
-            .map(|(caller_id, spans)| {
-                let caller = res.checked.symbol(caller_id);
+            for (caller_id, spans) in by_caller {
+                let caller = doc_res.checked.symbol(caller_id);
                 let ranges: Vec<Value> = spans
                     .into_iter()
-                    .map(|s| span_to_lsp_range(file, s))
+                    .map(|s| span_to_lsp_range(doc_file, s))
                     .collect();
-                json!({
-                    "from": make_call_hierarchy_item(uri, file, caller),
+                out.push(json!({
+                    "from": make_call_hierarchy_item(doc_uri, doc_file, caller),
                     "fromRanges": ranges
-                })
-            })
-            .collect();
+                }));
+            }
+        }
         json!(out)
     }
 
@@ -1115,16 +1507,17 @@ impl LspServer {
 
         let out: Vec<Value> = by_callee
             .into_iter()
-            .map(|(callee_id, spans)| {
+            .filter_map(|(callee_id, spans)| {
                 let callee = res.checked.symbol(callee_id);
+                let to_item = self.call_hierarchy_item_for_symbol(uri, file, callee)?;
                 let ranges: Vec<Value> = spans
                     .into_iter()
                     .map(|s| span_to_lsp_range(file, s))
                     .collect();
-                json!({
-                    "to": make_call_hierarchy_item(uri, file, callee),
+                Some(json!({
+                    "to": to_item,
                     "fromRanges": ranges
-                })
+                }))
             })
             .collect();
         json!(out)
@@ -1138,25 +1531,37 @@ impl LspServer {
         };
         let file = res.sources.get(res.file);
         let mut top = Vec::new();
+        let mut defined_containers: HashSet<&str> = HashSet::new();
+
         for sym in &res.checked.symbols {
-            if sym.container.is_some() || sym.name.is_empty() || sym.name == "<error>" {
+            if sym.origin.is_some()
+                || sym.container.is_some()
+                || sym.name.is_empty()
+                || sym.name == "<error>"
+                || sym.def_span.is_empty()
+            {
                 continue;
             }
             let Some(lsp_kind) = top_symbol_kind(sym.kind) else {
                 continue;
             };
+            defined_containers.insert(sym.name.as_str());
             let children: Vec<Value> = res
                 .checked
                 .symbols
                 .iter()
                 .filter(|c| {
-                    c.container.as_deref() == Some(sym.name.as_str())
+                    c.origin.is_none()
+                        && c.container.as_deref() == Some(sym.name.as_str())
                         && !c.name.is_empty()
                         && c.name != "<error>"
+                        && !c.def_span.is_empty()
                 })
                 .map(|c| {
                     let ckind = match c.kind {
                         SymbolKind::Field => 8,
+                        SymbolKind::Method => 6,
+                        SymbolKind::EnumVariant => 22,
                         _ => 13,
                     };
                     let outer = c.full_span.merge(c.def_span);
@@ -1179,6 +1584,31 @@ impl LspServer {
                 "children": children,
             }));
         }
+
+        // Also surface local `impl` methods on types imported from other modules
+        for sym in &res.checked.symbols {
+            if sym.origin.is_some()
+                || sym.kind != SymbolKind::Method
+                || sym.name.is_empty()
+                || sym.name == "<error>"
+                || sym.def_span.is_empty()
+            {
+                continue;
+            }
+            if let Some(container) = &sym.container {
+                if !defined_containers.contains(container.as_str()) {
+                    let outer = sym.full_span.merge(sym.def_span);
+                    top.push(json!({
+                        "name": format!("{container}.{}", sym.name),
+                        "detail": sym.ty.to_string(),
+                        "kind": 6,
+                        "range": span_to_lsp_range(file, outer),
+                        "selectionRange": span_to_lsp_range(file, sym.def_span),
+                        "children": [],
+                    }));
+                }
+            }
+        }
         json!(top)
     }
 
@@ -1188,23 +1618,34 @@ impl LspServer {
         for (uri, (_, res)) in &self.docs {
             let file = res.sources.get(res.file);
             for sym in &res.checked.symbols {
-                if sym.container.is_some() {
+                if sym.origin.is_some() || sym.def_span.is_empty() {
                     continue;
                 }
-                let Some(lsp_kind) = top_symbol_kind(sym.kind) else {
+                let (lsp_kind, container_name) = if sym.kind == SymbolKind::Method {
+                    (6u32, sym.container.as_deref())
+                } else if sym.container.is_none() {
+                    let Some(k) = top_symbol_kind(sym.kind) else {
+                        continue;
+                    };
+                    (k, None)
+                } else {
                     continue;
                 };
                 if !q.is_empty() && !sym.name.to_lowercase().contains(&q) {
                     continue;
                 }
-                results.push(json!({
+                let mut entry = json!({
                     "name": sym.name,
                     "kind": lsp_kind,
                     "location": {
                         "uri": uri,
                         "range": span_to_lsp_range(file, sym.def_span)
                     }
-                }));
+                });
+                if let Some(cname) = container_name {
+                    entry["containerName"] = json!(cname);
+                }
+                results.push(entry);
             }
         }
         json!(results)
@@ -1239,6 +1680,16 @@ impl LspServer {
         };
         let off = floor_char_boundary(src, lsp_pos_to_offset(src, line_0, col_0) as usize);
         let prefix = &src[..off];
+
+        // Do not emit code or import completions inside line/block comments
+        if is_in_comment(prefix) {
+            return json!([]);
+        }
+
+        // 0. Import statement completions (`use |`, `use std.|`, `use pkg.|`, `use pkg.{|`, ...)
+        if let Some(import_items) = self.import_completions(uri, prefix, res) {
+            return json!(import_items);
+        }
 
         // Determine enclosing function for scoped local variable & member completions
         let enclosing_fn = enclosing_function_at(res, off);
@@ -1301,12 +1752,14 @@ impl LspServer {
             }
         }
 
-        // 2. Member access after `<expr>.` (`fig.`, `plot.`, `sol.t.`, `sol.y[0].`, `use std.`)
+        // 2. Member access after `<expr>.` (`fig.`, `plot.`, `sol.t.`, `sol.y[0].`, `ElementBehavior.`, `self.`, `use std.`)
         if let Some(dot_pos) = prefix.rfind('.') {
             let after_dot = &prefix[dot_pos + 1..];
             if after_dot.chars().all(|c| c.is_alphanumeric() || c == '_') {
                 let before_dot = prefix[..dot_pos].trim_end();
-                if let Some(ty) = resolve_receiver_type(res, enclosing_fn, off, before_dot) {
+                if let Some(ty) =
+                    resolve_receiver_type(res, enclosing_fn.as_deref(), off, before_dot)
+                {
                     let items: Vec<Value> = sciscript_ty::builtins::type_members(&ty, &res.checked)
                         .iter()
                         .map(member_to_completion)
@@ -1318,17 +1771,59 @@ impl LspServer {
             }
         }
 
-        // 3. General in-scope symbols + canonical compiler builtins + stdlib modules & constants
+        // 2b. Struct literal field completions inside `StructName { ... }`
+        if let Some(struct_name) = enclosing_struct_literal(prefix, &res.checked) {
+            if let Some(sinfo) = res.checked.structs.get(&struct_name) {
+                let items: Vec<Value> = sinfo
+                    .fields
+                    .iter()
+                    .map(|(fname, fty)| {
+                        let mut item = json!({
+                            "label": fname,
+                            "detail": fty.to_string(),
+                            "kind": 5
+                        });
+                        if let Some(&fsym) = sinfo.field_symbols.get(fname) {
+                            if let Some(d) = &res.checked.symbol(fsym).doc {
+                                item["documentation"] =
+                                    json!({ "kind": "markdown", "value": d });
+                            }
+                        }
+                        item
+                    })
+                    .collect();
+                if !items.is_empty() {
+                    return json!(items);
+                }
+            }
+        }
+
+        // 3. General in-scope symbols + imported symbols + canonical compiler builtins + stdlib modules & constants
         let mut items = Vec::new();
         let mut seen = BTreeSet::new();
+        let referenced_syms: HashSet<SymbolId> =
+            res.checked.refs.iter().map(|r| r.symbol).collect();
         for sym in &res.checked.symbols {
-            if sym.kind == SymbolKind::Field || sym.name.is_empty() || sym.name == "<error>" {
+            if matches!(
+                sym.kind,
+                SymbolKind::Field
+                    | SymbolKind::Method
+                    | SymbolKind::EnumVariant
+                    | SymbolKind::Module
+            ) || sym.name.is_empty()
+                || sym.name == "<error>"
+            {
                 continue;
             }
-            let in_scope = match &sym.container {
-                None => true,
-                Some(c) => {
-                    enclosing_fn == Some(c.as_str()) && (sym.def_span.start as usize) <= off
+            let in_scope = if sym.origin.is_some() {
+                sym.container.is_none() && referenced_syms.contains(&sym.id)
+            } else {
+                match &sym.container {
+                    None => true,
+                    Some(c) => {
+                        enclosing_fn.as_deref() == Some(c.as_str())
+                            && (sym.def_span.start as usize) <= off
+                    }
                 }
             };
             if !in_scope {
@@ -1348,6 +1843,19 @@ impl LspServer {
                     "kind": kind
                 });
                 if let Some(d) = &sym.doc {
+                    item["documentation"] = json!({ "kind": "markdown", "value": d });
+                }
+                items.push(item);
+            }
+        }
+        for (fname, f) in &res.checked.extern_fns {
+            if seen.insert(fname.clone()) {
+                let mut item = json!({
+                    "label": fname,
+                    "detail": f.format_signature(fname),
+                    "kind": 3
+                });
+                if let Some(d) = &f.doc {
                     item["documentation"] = json!({ "kind": "markdown", "value": d });
                 }
                 items.push(item);
@@ -1380,9 +1888,881 @@ impl LspServer {
         }
         json!(items)
     }
+
+    // ---------- Import (`use`) Autocomplete ----------
+
+    fn import_search_roots(&self, uri: &str) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let mut push_root = |p: PathBuf| {
+            let key = p.canonicalize().unwrap_or_else(|_| p.clone());
+            if seen.insert(key) {
+                roots.push(p);
+            }
+        };
+        if let Some(sf) = uri_to_path(uri) {
+            if let Some(parent) = sf.parent() {
+                if !parent.as_os_str().is_empty() {
+                    push_root(parent.to_path_buf());
+                }
+            }
+        }
+        for r in &self.workspace_roots {
+            push_root(r.clone());
+        }
+        roots
+    }
+
+    fn import_completions(&self, uri: &str, prefix: &str, res: &CheckResult) -> Option<Vec<Value>> {
+        let use_body = extract_use_clause(prefix)?;
+
+        // Closed brace list (`use foo.{A}`) -> nothing more to complete
+        if use_body.contains('}') {
+            return Some(Vec::new());
+        }
+
+        // Braced import list: `use a.b.{...` (single-line or multi-line)
+        if let Some(brace_pos) = use_body.find('{') {
+            let before_brace = use_body[..brace_pos].trim().trim_end_matches('.').trim();
+            if before_brace.is_empty() {
+                return Some(Vec::new());
+            }
+            let mod_segs: Vec<&str> = before_brace
+                .split('.')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let inside = &use_body[brace_pos + 1..];
+            let last_sep = inside.rfind([',', '\n']).map(|p| p + 1).unwrap_or(0);
+            let cur_typing = inside[last_sep..].trim();
+            if !cur_typing.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                return Some(Vec::new());
+            }
+            let already: HashSet<&str> = inside[..last_sep]
+                .split([',', '\n'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            let mut items = Vec::new();
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            let exports = self.resolve_module_exports_for_import(uri, &mod_segs, res);
+            if !exports.is_empty() && !already.contains("self") {
+                seen.insert("self".to_string());
+                items.push(json!({
+                    "label": "self",
+                    "detail": "Import module itself into scope",
+                    "kind": 14
+                }));
+            }
+            for item in exports {
+                if let Some(lbl) = item["label"].as_str() {
+                    if !already.contains(lbl) && seen.insert(lbl.to_string()) {
+                        items.push(item);
+                    }
+                }
+            }
+            return Some(items);
+        }
+
+        // After `use foo as ...` -> user is naming an alias, do not suggest items
+        if use_body.contains(" as ") || use_body.ends_with(" as") {
+            return Some(Vec::new());
+        }
+
+        // Trailing whitespace after a module path (`use model `) -> suggest `as` keyword
+        if use_body.chars().any(|c| c.is_whitespace()) {
+            let trimmed = use_body.trim();
+            if !trimmed.is_empty()
+                && !trimmed.ends_with('.')
+                && trimmed
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+            {
+                return Some(vec![json!({
+                    "label": "as",
+                    "detail": "Alias the imported module or item",
+                    "kind": 14
+                })]);
+            }
+            return Some(Vec::new());
+        }
+
+        // Dotted import path: `use std.|`, `use packages.|`, `use model.|`, `use std.plot.|`
+        if let Some(last_dot) = use_body.rfind('.') {
+            let parent_part = &use_body[..last_dot];
+            let typing = &use_body[last_dot + 1..];
+            if !typing.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                return Some(Vec::new());
+            }
+            let parent_segs: Vec<&str> = parent_part
+                .split('.')
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parent_segs.is_empty() {
+                return Some(Vec::new());
+            }
+            if parent_segs == ["std"] {
+                return Some(
+                    sciscript_ty::builtins::module_members("std", &res.checked)
+                        .iter()
+                        .map(member_to_completion)
+                        .collect(),
+                );
+            }
+            if parent_segs.first() == Some(&"std") {
+                if parent_segs.len() == 2 {
+                    return Some(
+                        sciscript_ty::builtins::module_members(parent_segs[1], &res.checked)
+                            .iter()
+                            .map(member_to_completion)
+                            .collect(),
+                    );
+                }
+                return Some(Vec::new());
+            }
+
+            let mut items = Vec::new();
+            let mut seen = BTreeSet::new();
+            // 1. Exported items if `parent_segs` resolves to a `.sci` package
+            for item in self.resolve_module_exports_for_import(uri, &parent_segs, res) {
+                if let Some(lbl) = item["label"].as_str() {
+                    if seen.insert(lbl.to_string()) {
+                        items.push(item);
+                    }
+                }
+            }
+            // 2. Child `.sci` modules / subdirectories inside `<root>/<parent_segs>/`
+            for item in self.discover_child_modules_for_import(uri, &parent_segs) {
+                if let Some(lbl) = item["label"].as_str() {
+                    if seen.insert(lbl.to_string()) {
+                        items.push(item);
+                    }
+                }
+            }
+            return Some(items);
+        }
+
+        // Top-level after `use ` (`use |` or `use pa|`)
+        if !use_body.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return Some(Vec::new());
+        }
+        let mut items = Vec::new();
+        let mut seen = BTreeSet::new();
+        seen.insert("std".to_string());
+        items.push(json!({
+            "label": "std",
+            "detail": "SciScript standard library",
+            "documentation": {
+                "kind": "markdown",
+                "value": "Built-in standard library (`std.ode`, `std.plot`, `std.linalg`, `std.signal`, `std.stats`, `std.rng`, `std.consts`, `std.ad`, `std.parallel`)."
+            },
+            "kind": 9
+        }));
+        for item in self.discover_child_modules_for_import(uri, &[]) {
+            if let Some(lbl) = item["label"].as_str() {
+                if seen.insert(lbl.to_string()) {
+                    items.push(item);
+                }
+            }
+        }
+        Some(items)
+    }
+
+    fn discover_child_modules_for_import(&self, uri: &str, parent_segs: &[&str]) -> Vec<Value> {
+        if !parent_segs.iter().all(|s| is_safe_import_seg(s)) {
+            return Vec::new();
+        }
+        let current_canon = uri_to_path(uri).map(|p| p.canonicalize().unwrap_or(p));
+        let roots = self.import_search_roots(uri);
+        let mut found: BTreeMap<String, Value> = BTreeMap::new();
+
+        let prefix_label = if parent_segs.is_empty() {
+            String::new()
+        } else {
+            format!("{}.", parent_segs.join("."))
+        };
+
+        // 1. Filesystem scan of each search root
+        for root in &roots {
+            let mut dir = root.clone();
+            for seg in parent_segs {
+                dir.push(seg);
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("sci") {
+                    let p_canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+                    if current_canon.as_ref() == Some(&p_canon) {
+                        continue;
+                    }
+                    let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if stem == "mod" || !is_valid_ident(stem) {
+                        continue;
+                    }
+                    found.entry(stem.to_string()).or_insert_with(|| {
+                        let doc = read_module_header_doc(&p);
+                        let mut item = json!({
+                            "label": stem,
+                            "detail": format!("module {prefix_label}{stem}"),
+                            "kind": 9
+                        });
+                        if let Some(d) = doc {
+                            item["documentation"] = json!({ "kind": "markdown", "value": d });
+                        }
+                        item
+                    });
+                } else if p.is_dir() {
+                    let Some(dname) = p.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if dname.starts_with('.')
+                        || matches!(dname, "target" | "node_modules" | "dist" | "__pycache__")
+                        || !is_valid_ident(dname)
+                    {
+                        continue;
+                    }
+                    let named_pkg = p.join(format!("{dname}.sci"));
+                    let mod_pkg = p.join("mod.sci");
+                    let pkg_file = if named_pkg.is_file() {
+                        Some(named_pkg)
+                    } else if mod_pkg.is_file() {
+                        Some(mod_pkg)
+                    } else {
+                        None
+                    };
+                    if pkg_file.is_none() && !dir_contains_sci(&p, 4) {
+                        continue;
+                    }
+                    found.entry(dname.to_string()).or_insert_with(|| {
+                        let detail = if pkg_file.is_some() {
+                            format!("module {prefix_label}{dname}")
+                        } else {
+                            format!("directory {prefix_label}{dname}")
+                        };
+                        let mut item = json!({
+                            "label": dname,
+                            "detail": detail,
+                            "kind": 9
+                        });
+                        if let Some(pf) = pkg_file {
+                            if let Some(d) = read_module_header_doc(&pf) {
+                                item["documentation"] = json!({ "kind": "markdown", "value": d });
+                            }
+                        }
+                        item
+                    });
+                }
+            }
+        }
+
+        // 2. In-memory open/virtual documents in `self.docs` under the same search roots
+        for (doc_uri, (doc_text, _)) in &self.docs {
+            if doc_uri == uri {
+                continue;
+            }
+            let Some(doc_path) = uri_to_path(doc_uri) else {
+                continue;
+            };
+            let doc_canon = doc_path.canonicalize().unwrap_or_else(|_| doc_path.clone());
+            if current_canon.as_ref() == Some(&doc_canon) {
+                continue;
+            }
+            for root in &roots {
+                let mut base = root.clone();
+                for seg in parent_segs {
+                    base.push(seg);
+                }
+                let rel = doc_path.strip_prefix(&base).ok().or_else(|| {
+                    let base_canon = base.canonicalize().ok()?;
+                    doc_canon.strip_prefix(&base_canon).ok()
+                });
+                let Some(rel) = rel else {
+                    continue;
+                };
+                let mut comps = rel.components();
+                let Some(first) = comps.next() else {
+                    continue;
+                };
+                let first_str = first.as_os_str().to_string_lossy();
+                if comps.next().is_none() {
+                    if let Some(stem) = first_str.strip_suffix(".sci") {
+                        if stem != "mod" && is_valid_ident(stem) {
+                            found.entry(stem.to_string()).or_insert_with(|| {
+                                let mut item = json!({
+                                    "label": stem,
+                                    "detail": format!("module {prefix_label}{stem}"),
+                                    "kind": 9
+                                });
+                                if let Some(d) = extract_header_doc(doc_text) {
+                                    item["documentation"] =
+                                        json!({ "kind": "markdown", "value": d });
+                                }
+                                item
+                            });
+                        }
+                    }
+                } else if is_valid_ident(&first_str) {
+                    found.entry(first_str.to_string()).or_insert_with(|| {
+                        json!({
+                            "label": first_str.as_ref(),
+                            "detail": format!("module {prefix_label}{first_str}"),
+                            "kind": 9
+                        })
+                    });
+                }
+            }
+        }
+
+        found.into_values().collect()
+    }
+
+    fn resolve_module_exports_for_import(
+        &self,
+        uri: &str,
+        segs: &[&str],
+        res: &CheckResult,
+    ) -> Vec<Value> {
+        if segs.is_empty() {
+            return Vec::new();
+        }
+        // 1. Standard library module (`std.<mod>`)
+        if segs.len() == 2 && segs[0] == "std" {
+            return sciscript_ty::builtins::module_members(segs[1], &res.checked)
+                .iter()
+                .map(member_to_completion)
+                .collect();
+        }
+
+        // 2. Already loaded in `res.checked.modules`
+        if let Some(m) = res.checked.modules.values().find(|m| {
+            m.path.len() == segs.len() && m.path.iter().zip(segs).all(|(a, b)| a == b)
+        }) {
+            return sciscript_ty::builtins::module_members(&m.name, &res.checked)
+                .iter()
+                .map(member_to_completion)
+                .collect();
+        }
+        if segs.len() == 1 {
+            if let Some(m) = res.checked.modules.values().find(|m| {
+                m.name == segs[0] && m.path.first().map(String::as_str) != Some("std")
+            }) {
+                return sciscript_ty::builtins::module_members(&m.name, &res.checked)
+                    .iter()
+                    .map(member_to_completion)
+                    .collect();
+            }
+        }
+
+        // 3. Locate package `.sci` file directly from in-memory `self.docs` or disk
+        if let Some((pkg_path, src)) = self.find_import_package_source(uri, segs) {
+            let mod_name = segs.last().copied().unwrap_or("");
+            // If we already have a checked doc for this package, we still use AST extraction
+            // because it cleanly filters `item.is_pub` items even when the package is edited live!
+            let _ = pkg_path;
+            return extract_exports_from_source(mod_name, &src);
+        }
+
+        Vec::new()
+    }
+
+    fn find_import_package_source(&self, uri: &str, segs: &[&str]) -> Option<(PathBuf, String)> {
+        if segs.is_empty() || !segs.iter().all(|s| is_safe_import_seg(s)) {
+            return None;
+        }
+        let last = segs.last().copied()?;
+        let roots = self.import_search_roots(uri);
+
+        let read_candidate = |p: &Path| -> Option<String> {
+            let direct_uri = path_to_uri(p);
+            if let Some((buf, _)) = self.docs.get(&direct_uri) {
+                return Some(buf.clone());
+            }
+            if let Ok(canon) = p.canonicalize() {
+                let canon_uri = path_to_uri(&canon);
+                if let Some((buf, _)) = self.docs.get(&canon_uri) {
+                    return Some(buf.clone());
+                }
+                for (doc_uri, (buf, _)) in &self.docs {
+                    if let Some(doc_path) = uri_to_path(doc_uri) {
+                        if doc_path.canonicalize().ok().as_ref() == Some(&canon) {
+                            return Some(buf.clone());
+                        }
+                    }
+                }
+            }
+            std::fs::read_to_string(p).ok()
+        };
+
+        for root in &roots {
+            let mut rel = PathBuf::new();
+            for s in segs {
+                rel.push(s);
+            }
+            let candidates = [
+                root.join(&rel).with_extension("sci"),
+                root.join(&rel).join(format!("{last}.sci")),
+                root.join(&rel).join("mod.sci"),
+            ];
+            for cand in candidates {
+                if let Some(src) = read_candidate(&cand) {
+                    return Some((cand, src));
+                }
+            }
+        }
+        None
+    }
 }
 
 // ---------- Helpers ----------
+
+fn is_safe_import_seg(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains('/')
+        && !seg.contains('\\')
+}
+
+fn dir_contains_sci(dir: &Path, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("sci") {
+            return true;
+        }
+        if p.is_dir() {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.starts_with('.')
+                && !matches!(name, "target" | "node_modules" | "dist" | "__pycache__")
+                && dir_contains_sci(&p, depth - 1)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_header_doc(src: &str) -> Option<String> {
+    let doc = src
+        .lines()
+        .take_while(|l| {
+            let t = l.trim();
+            t.starts_with("//") && !t.starts_with("///")
+        })
+        .map(|l| l.trim().trim_start_matches("//").trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if doc.is_empty() {
+        None
+    } else {
+        Some(doc)
+    }
+}
+
+fn read_module_header_doc(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    extract_header_doc(&text)
+}
+
+fn extract_exports_from_source(mod_name: &str, src: &str) -> Vec<Value> {
+    let (prog, _) = sciscript_parser::parse(FileId(0), src);
+    let mut items = Vec::new();
+    let mut seen = BTreeSet::new();
+    for item in &prog.items {
+        if !item.is_pub {
+            continue;
+        }
+        let entry: Option<(String, String, u32)> = match &item.kind {
+            ItemKind::Struct(s) => Some((s.name.clone(), format!("struct {mod_name}.{}", s.name), 22)),
+            ItemKind::Enum(e) => Some((e.name.clone(), format!("enum {mod_name}.{}", e.name), 13)),
+            ItemKind::ExternType(et) => Some((
+                et.name.clone(),
+                format!("extern type {mod_name}.{}", et.name),
+                22,
+            )),
+            ItemKind::TypeAlias(a) => {
+                Some((a.name.clone(), format!("type {mod_name}.{}", a.name), 22))
+            }
+            ItemKind::Fn(f) if !item.attrs.iter().any(|a| a.name == "test") => {
+                let params: Vec<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
+                Some((
+                    f.name.clone(),
+                    format!("fn {mod_name}.{}({})", f.name, params.join(", ")),
+                    3,
+                ))
+            }
+            ItemKind::ExternFn(ef) => {
+                let params: Vec<&str> = ef.params.iter().map(|p| p.name.as_str()).collect();
+                Some((
+                    ef.name.clone(),
+                    format!("fn {mod_name}.{}({})", ef.name, params.join(", ")),
+                    3,
+                ))
+            }
+            ItemKind::Const(c) => Some((c.name.clone(), format!("const {mod_name}.{}", c.name), 21)),
+            _ => None,
+        };
+        if let Some((name, detail, kind)) = entry {
+            if !name.is_empty() && name != "<error>" && seen.insert(name.clone()) {
+                let mut obj = json!({
+                    "label": name,
+                    "detail": detail,
+                    "kind": kind
+                });
+                if let Some(doc) = &item.doc {
+                    obj["documentation"] = json!({ "kind": "markdown", "value": doc });
+                }
+                items.push(obj);
+            }
+        }
+    }
+    items
+}
+
+fn is_in_comment(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    let mut i = 0;
+    let mut in_str: Option<u8> = None;
+    let mut comment_depth = 0usize;
+    let mut in_line_comment = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if comment_depth > 0 {
+            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                comment_depth += 1;
+                i += 2;
+                continue;
+            }
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                comment_depth -= 1;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_str = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            comment_depth = 1;
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    comment_depth > 0 || in_line_comment
+}
+
+fn is_in_comment_or_string(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    let mut i = 0;
+    let mut in_str: Option<u8> = None;
+    let mut comment_depth = 0usize;
+    let mut in_line_comment = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if comment_depth > 0 {
+            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                comment_depth += 1;
+                i += 2;
+                continue;
+            }
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                comment_depth -= 1;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_str = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            comment_depth = 1;
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    in_str.is_some() || comment_depth > 0 || in_line_comment
+}
+
+fn extract_use_clause(prefix: &str) -> Option<&str> {
+    if is_in_comment_or_string(prefix) {
+        return None;
+    }
+    // 1. Single-line `use ...`
+    let line_start = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let cur_line = &prefix[line_start..];
+    let trimmed = cur_line.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("use") {
+        if rest.starts_with([' ', '\t']) {
+            return Some(rest.trim_start_matches([' ', '\t']));
+        }
+    }
+    // 2. Multi-line braced `use a.b.{\n ...`
+    let last_open = prefix.rfind('{')?;
+    if prefix[last_open..].contains('}') {
+        return None;
+    }
+    let open_line_start = prefix[..last_open].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let open_slice = prefix[open_line_start..].trim_start();
+    if let Some(rest) = open_slice.strip_prefix("use") {
+        if rest.starts_with([' ', '\t']) {
+            return Some(rest.trim_start_matches([' ', '\t']));
+        }
+    }
+    None
+}
+
+fn canonical_symbol_key(doc_uri: &str, sym: &SymbolDef) -> Option<CanonicalSymbolKey> {
+    if let Some(origin) = &sym.origin {
+        let path = origin.file_path.as_ref()?;
+        Some(CanonicalSymbolKey {
+            def_uri: canonical_path_uri(path),
+            def_span: (origin.def_span.start, origin.def_span.end),
+            kind: sym.kind,
+        })
+    } else if !sym.def_span.is_empty() {
+        Some(CanonicalSymbolKey {
+            def_uri: canonical_uri(doc_uri),
+            def_span: (sym.def_span.start, sym.def_span.end),
+            kind: sym.kind,
+        })
+    } else {
+        None
+    }
+}
+
+fn canonical_uri(uri: &str) -> String {
+    if let Some(path) = uri_to_path(uri) {
+        canonical_path_uri(&path)
+    } else {
+        uri.to_string()
+    }
+}
+
+fn canonical_path_uri(path: &Path) -> String {
+    path_to_uri(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+}
+
+fn resolve_active_param(arg_tail: &str, comma_idx: usize, params: &[String]) -> usize {
+    if params.is_empty() {
+        return 0;
+    }
+    // Extract the current argument segment after the last top-level comma in `arg_tail`.
+    let bytes = arg_tail.as_bytes();
+    let mut depth = 0usize;
+    let mut in_str: Option<u8> = None;
+    let mut last_comma = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_str = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => last_comma = Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    let cur_seg = match last_comma {
+        Some(idx) => arg_tail[idx + 1..].trim_start(),
+        None => arg_tail.trim_start(),
+    };
+    if let Some((label_part, _)) = cur_seg.split_once(':') {
+        let name = label_part.trim();
+        if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            if let Some(pos) = params.iter().position(|p| {
+                let p_clean = p.trim_start_matches("mut ").trim();
+                let pname = p_clean
+                    .split([':', '?'])
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                pname == name
+            }) {
+                return pos;
+            }
+        }
+    }
+    comma_idx.min(params.len().saturating_sub(1))
+}
+
+fn enclosing_struct_literal(prefix: &str, checked: &sciscript_ty::CheckedProgram) -> Option<String> {
+    // Scan prefix skipping strings and comments to find innermost unclosed `{`
+    let bytes = prefix.as_bytes();
+    let mut stack: Vec<(u8, usize)> = Vec::new();
+    let mut in_str: Option<u8> = None;
+    let mut comment_depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if comment_depth > 0 {
+            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                comment_depth += 1;
+                i += 2;
+                continue;
+            }
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                comment_depth -= 1;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_str = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            comment_depth = 1;
+            i += 2;
+            continue;
+        }
+        match b {
+            b'{' | b'(' | b'[' => stack.push((b, i)),
+            b'}' | b')' | b']' => {
+                let exp = match b {
+                    b'}' => b'{',
+                    b')' => b'(',
+                    _ => b'[',
+                };
+                if stack.last().is_some_and(|&(d, _)| d == exp) {
+                    stack.pop();
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let &(b'{', brace_pos) = stack.last()? else {
+        return None;
+    };
+    // Ensure we are at field-name position (no unclosed `:` since last `,` or `\n` or `{`)
+    let inside = &prefix[brace_pos + 1..];
+    let last_sep = inside.rfind([',', '\n']).map(|p| p + 1).unwrap_or(0);
+    let current_entry = inside[last_sep..].trim_start();
+    if current_entry.contains(':') {
+        return None;
+    }
+    let before = prefix[..brace_pos].trim_end();
+    let ident_start = before
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !(c.is_alphanumeric() || c == '_'))
+        .map(|(p, c)| p + c.len_utf8())
+        .unwrap_or(0);
+    let cand = &before[ident_start..];
+    if cand.is_empty() || !checked.structs.contains_key(cand) {
+        return None;
+    }
+    // Reject `struct Foo {` or `impl Foo {` declarations
+    let before_cand = before[..ident_start].trim_end();
+    if before_cand.ends_with("struct")
+        || before_cand.ends_with("impl")
+        || before_cand.ends_with("enum")
+    {
+        return None;
+    }
+    Some(cand.to_string())
+}
 
 fn top_symbol_kind(kind: SymbolKind) -> Option<u32> {
     Some(match kind {
@@ -1396,40 +2776,55 @@ fn top_symbol_kind(kind: SymbolKind) -> Option<u32> {
 }
 
 fn make_call_hierarchy_item(uri: &str, file: &SourceFile, sym: &SymbolDef) -> Value {
+    let kind = if sym.kind == SymbolKind::Method { 6 } else { 12 };
+    let outer = sym.full_span.merge(sym.def_span);
     json!({
         "name": sym.name,
-        "kind": 12, // Function
+        "kind": kind,
         "detail": sym.ty.to_string(),
         "uri": uri,
-        "range": span_to_lsp_range(file, sym.full_span),
+        "range": span_to_lsp_range(file, outer),
         "selectionRange": span_to_lsp_range(file, sym.def_span),
         "data": { "symbolId": sym.id.0 }
     })
 }
 
-fn enclosing_function_at(res: &CheckResult, off: usize) -> Option<&str> {
+fn enclosing_function_at(res: &CheckResult, off: usize) -> Option<String> {
+    let scope_key = |s: &SymbolDef| -> String {
+        if s.kind == SymbolKind::Method {
+            if let Some(c) = &s.container {
+                return format!("{c}.{}", s.name);
+            }
+        }
+        s.name.clone()
+    };
+    let is_callable = |s: &SymbolDef| -> bool {
+        s.origin.is_none()
+            && ((s.kind == SymbolKind::Function && s.container.is_none())
+                || s.kind == SymbolKind::Method)
+    };
     res.checked
         .symbols
         .iter()
         .filter(|s| {
-            s.kind == SymbolKind::Function
-                && s.container.is_none()
+            is_callable(s)
+                && !s.full_span.is_empty()
                 && (s.full_span.start as usize) <= off
                 && off <= (s.full_span.end as usize)
         })
         .min_by_key(|s| s.full_span.len())
-        .map(|s| s.name.as_str())
+        .map(scope_key)
         .or_else(|| {
             res.checked
                 .symbols
                 .iter()
                 .filter(|s| {
-                    s.kind == SymbolKind::Function
-                        && s.container.is_none()
+                    is_callable(s)
+                        && !s.def_span.is_empty()
                         && (s.def_span.start as usize) <= off
                 })
                 .max_by_key(|s| s.def_span.start)
-                .map(|s| s.name.as_str())
+                .map(scope_key)
         })
 }
 
@@ -1439,8 +2834,10 @@ fn resolve_receiver_type(
     off: usize,
     before_dot: &str,
 ) -> Option<Ty> {
-    // 1. Call or index expression directly preceding `.` (e.g. `plot.figure().`, `sol.y[0].`, `fig.axes().`)
-    if before_dot.ends_with(')') || before_dot.ends_with(']') {
+    // 1. Exact typechecker-resolved expression directly preceding `.`
+    //    Handles calls (`plot.figure().`), indexing (`sol.y[0].`), parenthesized exprs,
+    //    and accurately reflects lexical block scoping & variable shadowing.
+    if !before_dot.is_empty() {
         let end_off = before_dot.len() as u32;
         if let Some((_, ty)) = res
             .checked
@@ -1453,7 +2850,7 @@ fn resolve_receiver_type(
         }
     }
 
-    // 2. Identifier or dotted field chain (`fig`, `plot`, `sol.t`, `a.b`)
+    // 2. Identifier or dotted field chain (`fig`, `plot`, `sol.t`, `a.b`, `self`, `Model`, `ElementBehavior`)
     let chain_start = before_dot
         .char_indices()
         .rev()
@@ -1467,7 +2864,7 @@ fn resolve_receiver_type(
     }
 
     let root_name = segments[0];
-    // Resolve in-scope user symbols first so locals always take precedence over module names
+    // Resolve in-scope user symbols first so locals always take precedence over module/type names
     let mut cur_ty = enclosing_fn
         .and_then(|fn_name| {
             res.checked
@@ -1475,7 +2872,8 @@ fn resolve_receiver_type(
                 .iter()
                 .rev()
                 .find(|s| {
-                    s.name == root_name
+                    s.origin.is_none()
+                        && s.name == root_name
                         && s.container.as_deref() == Some(fn_name)
                         && (s.def_span.start as usize) <= off
                 })
@@ -1485,7 +2883,12 @@ fn resolve_receiver_type(
             res.checked
                 .symbols
                 .iter()
-                .find(|s| s.name == root_name && s.container.is_none())
+                .find(|s| {
+                    s.origin.is_none()
+                        && s.name == root_name
+                        && s.container.is_none()
+                        && !matches!(s.kind, SymbolKind::Struct | SymbolKind::Enum)
+                })
                 .map(|s| s.ty.clone())
         });
 
@@ -1496,6 +2899,7 @@ fn resolve_receiver_type(
             cur_ty = Some(Ty::Handle(format!("mod:{root_name}")));
         } else if res.checked.extern_types.contains_key(root_name)
             || res.checked.structs.contains_key(root_name)
+            || res.checked.enums.contains_key(root_name)
         {
             cur_ty = Some(Ty::Handle(format!("type:{root_name}")));
         }
@@ -1558,6 +2962,13 @@ fn format_builtin_hover(name: &str, checked: &sciscript_ty::CheckedProgram) -> S
 fn format_symbol_hover(checked: &sciscript_ty::CheckedProgram, sym: &SymbolDef) -> String {
     match sym.kind {
         SymbolKind::Function => {
+            if let Some(origin) = &sym.origin {
+                if let Some(m) = checked.modules.get(&origin.module) {
+                    if let Some(c) = m.functions.get(&sym.name) {
+                        return c.format_signature(&format!("{}.{}", m.name, sym.name));
+                    }
+                }
+            }
             if let Some(finfo) = checked.functions.get(&sym.name) {
                 let params: Vec<String> = finfo
                     .params
@@ -1569,12 +2980,62 @@ fn format_symbol_hover(checked: &sciscript_ty::CheckedProgram, sym: &SymbolDef) 
                 } else {
                     format!("fn {}({}) -> {}", finfo.name, params.join(", "), finfo.ret)
                 }
+            } else if let Some(ef) = checked.extern_fns.get(&sym.name) {
+                ef.format_signature(&sym.name)
             } else {
                 format!("fn {}: {}", sym.name, sym.ty)
             }
         }
-        SymbolKind::Struct => format!("struct {}", sym.name),
+        SymbolKind::Method => {
+            if let Some(c) = &sym.container {
+                if let Some(m) = checked.lookup_method(c, &sym.name) {
+                    return m.format_signature(&format!("{c}.{}", sym.name));
+                }
+                format!("fn {c}.{}: {}", sym.name, sym.ty)
+            } else {
+                format!("fn {}: {}", sym.name, sym.ty)
+            }
+        }
+        SymbolKind::Struct => {
+            if checked.extern_types.contains_key(&sym.name) {
+                format!("extern type {}", sym.name)
+            } else {
+                format!("struct {}", sym.name)
+            }
+        }
         SymbolKind::Enum => format!("enum {}", sym.name),
+        SymbolKind::EnumVariant => {
+            if let Some(ename) = &sym.container {
+                if let Some(vinfo) = checked
+                    .enums
+                    .get(ename)
+                    .and_then(|e| e.variants.get(&sym.name))
+                {
+                    if vinfo.fields.is_empty() {
+                        return format!("{ename}.{}", sym.name);
+                    }
+                    let fs: Vec<String> = vinfo
+                        .fields
+                        .iter()
+                        .map(|(fname, fty)| match fname {
+                            Some(n) => format!("{n}: {fty}"),
+                            None => fty.to_string(),
+                        })
+                        .collect();
+                    return format!("{ename}.{}({})", sym.name, fs.join(", "));
+                }
+                format!("{ename}.{}", sym.name)
+            } else {
+                sym.name.clone()
+            }
+        }
+        SymbolKind::Module => {
+            if let Some(m) = checked.resolve_module(&sym.name) {
+                format!("module {}", m.full_path())
+            } else {
+                format!("module {}", sym.name)
+            }
+        }
         SymbolKind::Parameter => format!("param {}: {}", sym.name, sym.ty),
         SymbolKind::Field => {
             if let Some(c) = &sym.container {
@@ -1587,7 +3048,14 @@ fn format_symbol_hover(checked: &sciscript_ty::CheckedProgram, sym: &SymbolDef) 
             let kw = if sym.mutable { "var" } else { "let" };
             format!("{kw} {}: {}", sym.name, sym.ty)
         }
-        SymbolKind::Const => format!("const {}: {}", sym.name, sym.ty),
+        SymbolKind::Const => {
+            if let Some(origin) = &sym.origin {
+                if let Some(m) = checked.modules.get(&origin.module) {
+                    return format!("const {}.{}: {}", m.name, sym.name, sym.ty);
+                }
+            }
+            format!("const {}: {}", sym.name, sym.ty)
+        }
         SymbolKind::Unit => format!("unit {}: {}", sym.name, sym.ty),
         SymbolKind::TypeAlias => format!("type {} = {}", sym.name, sym.ty),
     }
@@ -1618,13 +3086,52 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
+fn percent_decode_uri(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.replace("%20", " "))
+}
+
 fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    let stripped = uri.strip_prefix("file://")?;
-    Some(PathBuf::from(stripped.replace("%20", " ")))
+    let stripped = uri
+        .strip_prefix("file://localhost")
+        .or_else(|| uri.strip_prefix("file://"))?;
+    Some(PathBuf::from(percent_decode_uri(stripped)))
 }
 
 pub fn path_to_uri(path: &Path) -> String {
-    format!("file://{}", path.display().to_string().replace(' ', "%20"))
+    let raw = path.display().to_string();
+    let mut encoded = String::with_capacity(raw.len() + 8);
+    for b in raw.bytes() {
+        match b {
+            b' ' => encoded.push_str("%20"),
+            b'%' => encoded.push_str("%25"),
+            b'#' => encoded.push_str("%23"),
+            b'?' => encoded.push_str("%3F"),
+            _ => encoded.push(b as char),
+        }
+    }
+    format!("file://{encoded}")
 }
 
 fn extract_doc_pos(params: &Value) -> Option<(&str, usize, usize)> {

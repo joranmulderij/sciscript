@@ -15,6 +15,16 @@ use std::sync::OnceLock;
 ///
 /// Leading `//` comment lines (if present) are used as the module's hover documentation.
 pub fn parse_package_source(path: &[&str], src: &str) -> Result<PackageSource, String> {
+    parse_package_source_with_path(path, src, None)
+}
+
+/// Parse a SciScript package definition from source text, preserving its filesystem path
+/// for cross-file LSP navigation (Go to Definition, Find References, Rename).
+pub fn parse_package_source_with_path(
+    path: &[&str],
+    src: &str,
+    source_path: Option<PathBuf>,
+) -> Result<PackageSource, String> {
     let mut sources = SourceMap::new();
     let full_name = format!("{}.sci", path.join("/"));
     let fid = sources.add_file(&full_name, src);
@@ -43,6 +53,7 @@ pub fn parse_package_source(path: &[&str], src: &str) -> Result<PackageSource, S
         path: path_vec,
         name,
         doc,
+        source_path,
         program,
     })
 }
@@ -51,7 +62,7 @@ pub fn parse_package_source(path: &[&str], src: &str) -> Result<PackageSource, S
 pub fn load_package_file(module_path: &[&str], file: &Path) -> Result<PackageSource, String> {
     let src = std::fs::read_to_string(file)
         .map_err(|e| format!("failed to read package `{}`: {e}", file.display()))?;
-    parse_package_source(module_path, &src)
+    parse_package_source_with_path(module_path, &src, Some(file.to_path_buf()))
 }
 
 /// Load a SciScript package from a CLI specification of the form:
@@ -198,6 +209,8 @@ pub struct DiscoveredPackages {
     /// Directories containing discovered custom packages (plus the source file's directory),
     /// used for automatic native library discovery (`.dylib`/`.so`/`.a`).
     pub package_dirs: Vec<PathBuf>,
+    /// Filesystem paths of all discovered custom package `.sci` files (for LSP dependency tracking).
+    pub package_files: Vec<PathBuf>,
 }
 
 /// Automatically discover and load local `.sci` packages referenced by `use` statements
@@ -226,6 +239,7 @@ where
     let mut pkgs = base_pkgs.to_vec();
     let mut errors: Vec<(Span, String)> = Vec::new();
     let mut package_dirs: Vec<PathBuf> = Vec::new();
+    let mut package_files: Vec<PathBuf> = Vec::new();
     let mut loaded_paths: HashSet<Vec<String>> = pkgs.iter().map(|p| p.path.clone()).collect();
     let mut seen_files: HashSet<PathBuf> = HashSet::new();
 
@@ -253,6 +267,7 @@ where
             packages: pkgs,
             errors,
             package_dirs,
+            package_files,
         };
     }
 
@@ -336,7 +351,8 @@ where
             };
 
             let path_refs: Vec<&str> = mod_path.iter().map(String::as_str).collect();
-            match parse_package_source(&path_refs, &src) {
+            let resolved_file = file_path.canonicalize().unwrap_or_else(|_| file_path.clone());
+            match parse_package_source_with_path(&path_refs, &src, Some(resolved_file.clone())) {
                 Ok(pkg) => {
                     let child_uses = extract_uses(&pkg.program);
                     let child_dir = file_path.parent().map(Path::to_path_buf);
@@ -345,6 +361,7 @@ where
                             push_unique_root(&mut package_dirs, cd.clone());
                         }
                     }
+                    package_files.push(resolved_file);
                     loaded_paths.insert(mod_path);
                     pkgs.push(pkg);
                     if !child_uses.is_empty() {
@@ -364,5 +381,6 @@ where
         packages: pkgs,
         errors,
         package_dirs,
+        package_files,
     }
 }

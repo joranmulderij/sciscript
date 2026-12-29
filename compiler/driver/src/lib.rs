@@ -26,6 +26,7 @@ pub struct CheckResult {
     pub diags: DiagBag,
     pub mir: Option<MirModule>,
     pub package_dirs: Vec<PathBuf>,
+    pub package_files: Vec<PathBuf>,
 }
 
 /// Parse, typecheck, unit-check, shape-check, and (if clean) lower to MIR using the default stdlib
@@ -67,7 +68,9 @@ where
         pkgs,
         read_override,
     );
+    let mut discovered_err_spans = Vec::with_capacity(discovered.errors.len());
     for (span, msg) in discovered.errors {
+        discovered_err_spans.push(span);
         diags.push(
             Diagnostic::error(msg)
                 .with_code("E0215")
@@ -75,7 +78,21 @@ where
         );
     }
     let (checked, ty_diags) = check_with_packages(&prog, &discovered.packages);
-    diags.extend(ty_diags);
+    for d in ty_diags.items() {
+        // Avoid duplicating an E0215 "unknown module" when package discovery already
+        // reported a parse/IO error on the exact same `use` statement.
+        if d.code == Some("E0215") {
+            if let Some(lbl) = d.labels.first() {
+                if discovered_err_spans
+                    .iter()
+                    .any(|s| s.start <= lbl.span.start && lbl.span.end <= s.end)
+                {
+                    continue;
+                }
+            }
+        }
+        diags.push(d.clone());
+    }
     let mir = if !diags.has_errors() {
         let (mir_mod, mir_diags) =
             lower_program_with_packages_checked(&prog, &checked, &discovered.packages);
@@ -95,6 +112,7 @@ where
         diags,
         mir,
         package_dirs: discovered.package_dirs,
+        package_files: discovered.package_files,
     }
 }
 

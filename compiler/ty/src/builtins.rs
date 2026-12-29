@@ -506,12 +506,50 @@ pub fn resolve_callable_sig(name: &str, checked: &CheckedProgram) -> Option<Reso
                 });
             }
         }
+    } else if let Some(c) = checked.extern_fns.get(name) {
+        return Some(ResolvedSig {
+            label: c.format_signature(name),
+            params: c.format_params(),
+            doc: c.doc.clone().unwrap_or_default(),
+        });
     }
     None
 }
 
-/// Resolve a method signature on a type from either loaded `.sci` packages/user `impl`s or primitive intrinsics.
+/// Resolve a method or enum variant constructor signature on a type from loaded `.sci` packages/user `impl`s or primitive intrinsics.
 pub fn resolve_method_sig(ty: &Ty, method: &str, checked: &CheckedProgram) -> Option<ResolvedSig> {
+    if let Ty::Handle(h) = ty {
+        if let Some(tname) = h.strip_prefix("type:") {
+            if let Some(einfo) = checked.enums.get(tname) {
+                if let Some(vinfo) = einfo.variants.get(method) {
+                    let params: Vec<String> = vinfo
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (fname, fty))| match fname {
+                            Some(n) => format!("{n}: {fty}"),
+                            None => format!("arg{i}: {fty}"),
+                        })
+                        .collect();
+                    let label = format!("{tname}.{method}({}) -> {tname}", params.join(", "));
+                    return Some(ResolvedSig {
+                        label,
+                        params,
+                        doc: vinfo.doc.clone().unwrap_or_default(),
+                    });
+                }
+            }
+            if let Some(c) = checked.lookup_method(tname, method) {
+                let qualified = format!("{tname}.{method}");
+                return Some(ResolvedSig {
+                    label: c.format_signature(&qualified),
+                    params: c.format_params(),
+                    doc: c.doc.clone().unwrap_or_default(),
+                });
+            }
+            return None;
+        }
+    }
     let key = builtin_type_key(ty)?;
     if let Some(c) = checked.lookup_method(key, method) {
         let qualified = format!("{key}.{method}");
@@ -614,8 +652,19 @@ pub fn format_hover(key: &str, checked: &CheckedProgram) -> String {
                 };
             }
             if m.exported_types.iter().any(|t| t == member) {
-                let head = format!("extern type {}.{}", m.name, member);
-                let doc = checked.extern_types.get(member).and_then(|et| et.doc.as_deref());
+                let (kind_kw, doc) = if let Some(sinfo) = checked.structs.get(member) {
+                    ("struct", checked.symbol(sinfo.symbol_id).doc.as_deref())
+                } else if let Some(einfo) = checked.enums.get(member) {
+                    ("enum", checked.symbol(einfo.symbol_id).doc.as_deref())
+                } else if let Some((_, asym)) = m.type_aliases.get(member) {
+                    ("type", checked.symbol(*asym).doc.as_deref())
+                } else {
+                    (
+                        "extern type",
+                        checked.extern_types.get(member).and_then(|et| et.doc.as_deref()),
+                    )
+                };
+                let head = format!("{kind_kw} {}.{}", m.name, member);
                 return match doc {
                     Some(d) if !d.is_empty() => format!("```sciscript\n{head}\n```\n\n{d}"),
                     _ => format!("```sciscript\n{head}\n```"),
@@ -693,10 +742,30 @@ pub fn module_members(module_name: &str, checked: &CheckedProgram) -> Vec<Member
             });
         }
         for tname in &m.exported_types {
-            let doc = checked.extern_types.get(tname).and_then(|et| et.doc.clone());
+            let (detail, doc) = if let Some(sinfo) = checked.structs.get(tname) {
+                (
+                    format!("struct {}.{}", m.name, tname),
+                    checked.symbol(sinfo.symbol_id).doc.clone(),
+                )
+            } else if let Some(einfo) = checked.enums.get(tname) {
+                (
+                    format!("enum {}.{}", m.name, tname),
+                    checked.symbol(einfo.symbol_id).doc.clone(),
+                )
+            } else if let Some((aty, asym)) = m.type_aliases.get(tname) {
+                (
+                    format!("type {}.{} = {aty}", m.name, tname),
+                    checked.symbol(*asym).doc.clone(),
+                )
+            } else {
+                (
+                    format!("extern type {}.{}", m.name, tname),
+                    checked.extern_types.get(tname).and_then(|et| et.doc.clone()),
+                )
+            };
             out.push(MemberInfo {
                 name: tname.clone(),
-                detail: format!("extern type {}.{}", m.name, tname),
+                detail,
                 doc,
                 kind: MemberKind::Type,
             });
@@ -753,6 +822,23 @@ pub fn type_members(ty: &Ty, checked: &CheckedProgram) -> Vec<MemberInfo> {
             }
             out
         }
+        Ty::Enum(ename) => {
+            let mut out = Vec::new();
+            if let Some(methods) = checked.methods.get(ename) {
+                for (mname, m) in methods {
+                    if m.is_static {
+                        continue;
+                    }
+                    out.push(MemberInfo {
+                        name: mname.clone(),
+                        detail: m.format_detail(),
+                        doc: m.doc.clone(),
+                        kind: MemberKind::Method,
+                    });
+                }
+            }
+            out
+        }
         Ty::Handle(h) if h.starts_with("mod:") => {
             let mod_name = h.strip_prefix("mod:").unwrap_or("");
             module_members(mod_name, checked)
@@ -760,6 +846,29 @@ pub fn type_members(ty: &Ty, checked: &CheckedProgram) -> Vec<MemberInfo> {
         Ty::Handle(h) if h.starts_with("type:") => {
             let tname = h.strip_prefix("type:").unwrap_or("");
             let mut out = Vec::new();
+            if let Some(einfo) = checked.enums.get(tname) {
+                for (vname, vinfo) in &einfo.variants {
+                    let detail = if vinfo.fields.is_empty() {
+                        tname.to_string()
+                    } else {
+                        let fs: Vec<String> = vinfo
+                            .fields
+                            .iter()
+                            .map(|(fn_, ft)| match fn_ {
+                                Some(n) => format!("{n}: {ft}"),
+                                None => ft.to_string(),
+                            })
+                            .collect();
+                        format!("({}) -> {tname}", fs.join(", "))
+                    };
+                    out.push(MemberInfo {
+                        name: vname.clone(),
+                        detail,
+                        doc: vinfo.doc.clone(),
+                        kind: MemberKind::Constant,
+                    });
+                }
+            }
             if let Some(methods) = checked.methods.get(tname) {
                 for (mname, m) in methods {
                     if m.is_static {

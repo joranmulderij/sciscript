@@ -79,7 +79,7 @@ fn test_truss_element_kinematics_and_derivatives() {
     let beta0 = -0.25
     let h = 1e-6
 
-    let truss = ElementBehavior.flex_truss(E: 70.0e9, A: 1.5e-4, density: 2700.0)
+    let truss = ElementBehavior.FlexTruss(E: 70.0e9, A: 1.5e-4, density: 2700.0)
     let (D0, Dx) = truss.element_D_matrices(dx, dy, phi_p, phi_q, L0, beta0)
     let He = truss.element_hessian_matrices(dx, dy, phi_p, phi_q, L0, beta0)
 
@@ -130,7 +130,7 @@ fn test_beam_element_kinematics_hessians_and_derivatives() {
     let G = 80.76923076923077e9
     let w = 0.02
     let ht = 0.01
-    let beam = ElementBehavior.rect_flex_beam(E: E, G: G, width: w, height: ht, density: 7850.0)
+    let beam = ElementBehavior.RectFlexBeam(E: E, G: G, width: w, height: ht, density: 7850.0)
 
     let (De, Dx) = beam.element_D_matrices(dx, dy, phi_p, phi_q, L0, beta0)
     let He = beam.element_hessian_matrices(dx, dy, phi_p, phi_q, L0, beta0)
@@ -205,7 +205,7 @@ fn test_beam_element_kinematics_hessians_and_derivatives() {
 
 @test
 fn test_cantilever_large_deflection_and_stress_gradients() {
-    let beam = ElementBehavior.rect_flex_beam(
+    let beam = ElementBehavior.RectFlexBeam(
         E: 210.0e9,
         G: 80.76923076923077e9,
         width: 0.02,
@@ -275,7 +275,7 @@ fn test_pure_bending_cantilever_circular_arc() {
     let h = 0.01
     let M = 200.0
     let L = 1.0
-    let beam = ElementBehavior.rect_flex_beam(E: E, G: G, width: w, height: h, density: 7850.0)
+    let beam = ElementBehavior.RectFlexBeam(E: E, G: G, width: w, height: h, density: 7850.0)
 
     let m = Model.new(
         [
@@ -303,7 +303,7 @@ fn test_pure_bending_cantilever_circular_arc() {
 
 @test
 fn test_nonlinear_two_bar_truss() {
-    let truss = ElementBehavior.flex_truss(E: 70.0e9, A: 1.0e-4, density: 2700.0)
+    let truss = ElementBehavior.FlexTruss(E: 70.0e9, A: 1.0e-4, density: 2700.0)
     let m = Model.new(
         [
             Node.new(0.0, 0.0, fix_pos: true, fix_rot: true, label: "left"),
@@ -328,15 +328,15 @@ fn test_nonlinear_two_bar_truss() {
 
 @test
 fn test_mixed_rigid_and_flexible_mechanism() {
-    let beam = ElementBehavior.rect_flex_beam(
+    let beam = ElementBehavior.RectFlexBeam(
         E: 210.0e9,
         G: 80.76923076923077e9,
         width: 0.02,
         height: 0.01,
         density: 7850.0,
     )
-    let rigid_b = ElementBehavior.rect_rigid_beam(width: 0.02, height: 0.02, density: 7850.0)
-    let rigid_t = ElementBehavior.physical_rigid_truss(A: 2.0e-4, density: 7850.0)
+    let rigid_b = ElementBehavior.RectRigidBeam(width: 0.02, height: 0.02, density: 7850.0)
+    let rigid_t = ElementBehavior.PhysicalRigidTruss(A: 2.0e-4, density: 7850.0)
 
     let m = Model.new(
         [
@@ -373,14 +373,14 @@ fn test_mixed_rigid_and_flexible_mechanism() {
 
 @test
 fn test_global_residual_jacobian_finite_difference() {
-    let beam = ElementBehavior.rect_flex_beam(
+    let beam = ElementBehavior.RectFlexBeam(
         E: 1.0e5,
         G: 4.0e4,
         width: 0.02,
         height: 0.01,
         density: 7850.0,
     )
-    let rigid_t = ElementBehavior.rigid_truss()
+    let rigid_t = ElementBehavior.RigidTruss
     let m = Model.new(
         [
             Node.new(0.0, 0.0, fix_pos: true, fix_rot: true, label: "a"),

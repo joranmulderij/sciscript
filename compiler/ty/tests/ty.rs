@@ -139,6 +139,7 @@ fn main() {
         path: vec!["std".into(), "ode".into()],
         name: "ode".into(),
         doc: None,
+        source_path: None,
         program: ode_prog,
     };
     let (prog, pdiags) = parse(FileId(0), src);

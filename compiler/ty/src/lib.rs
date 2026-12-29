@@ -9,7 +9,9 @@ use sciscript_ast::*;
 use sciscript_diag::{DiagBag, Diagnostic};
 use sciscript_span::Span;
 use sciscript_units::{Dimension, Ratio, ResolvedUnit, UnitRegistry, UnitScale};
+use std::collections::HashSet;
 use std::fmt;
+use std::path::PathBuf;
 
 /// Copyable short identifier for generic const-dimension parameters (e.g. `N`, `M`, `R`, `C`).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
@@ -235,17 +237,31 @@ impl fmt::Display for Ty {
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub struct SymbolId(pub u32);
 
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum SymbolKind {
     Function,
+    Method,
     Struct,
     Enum,
+    EnumVariant,
     Variable,
     Parameter,
     Field,
     Const,
     Unit,
     TypeAlias,
+    Module,
+}
+
+/// Cross-file definition origin for symbols imported from another `.sci` package/module.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct SymbolOrigin {
+    /// Canonical module name (e.g. `"model"`, `"elements"`, `"plot"`).
+    pub module: String,
+    /// Filesystem path of the defining `.sci` file when loaded from disk (`None` for embedded stdlib).
+    pub file_path: Option<PathBuf>,
+    /// Exact byte span of the symbol's identifier name in its defining file (`Span::DUMMY` for modules).
+    pub def_span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -253,10 +269,12 @@ pub struct SymbolDef {
     pub id: SymbolId,
     pub name: String,
     pub kind: SymbolKind,
-    /// Exact span of the identifier name (for Rename & Go-to-Definition).
+    /// Exact span of the identifier name in the current file (`Span::DUMMY` if imported).
     pub def_span: Span,
-    /// Full span of the enclosing declaration (for Document Symbols / Outline).
+    /// Full span of the enclosing declaration in the current file (`Span::DUMMY` if imported).
     pub full_span: Span,
+    /// Cross-file definition origin when this symbol comes from an imported package.
+    pub origin: Option<SymbolOrigin>,
     pub ty: Ty,
     pub mutable: bool,
     pub is_test: bool,
@@ -295,6 +313,23 @@ pub struct StructInfo {
 }
 
 #[derive(Clone, Debug)]
+pub struct EnumVariantInfo {
+    pub name: String,
+    pub index: usize,
+    pub fields: Vec<(Option<String>, Ty)>,
+    pub span: Span,
+    pub symbol_id: SymbolId,
+    pub doc: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumInfo {
+    pub name: String,
+    pub variants: IndexMap<String, EnumVariantInfo>,
+    pub symbol_id: SymbolId,
+}
+
+#[derive(Clone, Debug)]
 pub struct FnInfo {
     pub name: String,
     pub generics: Vec<GenericParam>,
@@ -314,6 +349,7 @@ pub struct ExternFieldInfo {
     pub doc: Option<String>,
     pub getter_sym: Option<String>,
     pub index_getter_sym: Option<String>,
+    pub symbol_id: Option<SymbolId>,
 }
 
 /// Opaque type declared via `extern type Name` in a SciScript package or program.
@@ -324,12 +360,14 @@ pub struct ExternTypeInfo {
     pub fields: IndexMap<String, ExternFieldInfo>,
     /// Optional C-ABI destructor symbol specified via `@drop("sym")`.
     pub drop_sym: Option<String>,
+    pub symbol_id: Option<SymbolId>,
 }
 
 /// Parameter metadata for package functions, `extern fn`s, and `impl` methods.
 #[derive(Clone, Debug)]
 pub struct ParamInfo {
     pub name: String,
+    pub name_span: Span,
     pub ty: Ty,
     pub is_mut: bool,
     pub has_default: bool,
@@ -360,6 +398,7 @@ pub struct CallableInfo {
     pub is_static: bool,
     /// True when the `self` receiver parameter is declared `mut self`.
     pub self_is_mut: bool,
+    pub symbol_id: Option<SymbolId>,
 }
 
 impl CallableInfo {
@@ -400,9 +439,15 @@ pub struct ModuleDefInfo {
     pub path: Vec<String>,
     pub name: String,
     pub doc: Option<String>,
+    pub source_path: Option<PathBuf>,
+    pub symbol_id: SymbolId,
     pub functions: IndexMap<String, CallableInfo>,
+    pub fn_symbols: IndexMap<String, SymbolId>,
     pub consts: IndexMap<String, ModuleConstInfo>,
+    pub const_symbols: IndexMap<String, SymbolId>,
     pub exported_types: Vec<String>,
+    pub type_symbols: IndexMap<String, SymbolId>,
+    pub type_aliases: IndexMap<String, (Ty, SymbolId)>,
 }
 
 impl ModuleDefInfo {
@@ -416,6 +461,7 @@ impl ModuleDefInfo {
 #[derive(Clone, Debug)]
 pub struct CheckedProgram {
     pub structs: IndexMap<String, StructInfo>,
+    pub enums: IndexMap<String, EnumInfo>,
     pub functions: IndexMap<String, FnInfo>,
     pub extern_types: IndexMap<String, ExternTypeInfo>,
     pub extern_fns: IndexMap<String, CallableInfo>,
@@ -455,12 +501,20 @@ impl CheckedProgram {
         self.extern_types.get(type_name)?.fields.get(field)
     }
 
-    /// Find the `SymbolId` at a given byte offset (either on its definition or on any reference).
+    /// Find the `SymbolId` at a given byte offset (either on its local definition or on any reference).
     pub fn symbol_at(&self, offset: u32) -> Option<SymbolId> {
-        for sym in &self.symbols {
-            if !sym.def_span.is_empty() && sym.def_span.start <= offset && offset <= sym.def_span.end {
-                return Some(sym.id);
-            }
+        if let Some(sym) = self
+            .symbols
+            .iter()
+            .filter(|sym| {
+                sym.origin.is_none()
+                    && !sym.def_span.is_empty()
+                    && sym.def_span.start <= offset
+                    && offset <= sym.def_span.end
+            })
+            .min_by_key(|sym| sym.def_span.len())
+        {
+            return Some(sym.id);
         }
         // Prefer narrowest reference containing `offset`
         self.refs
@@ -498,6 +552,7 @@ pub fn check_with_packages(
     tc.check_program(program);
     let out = CheckedProgram {
         structs: tc.structs,
+        enums: tc.enums,
         functions: tc.functions,
         extern_types: tc.extern_types,
         extern_fns: tc.extern_fns,
@@ -529,7 +584,7 @@ struct VarBinding {
 struct TypeChecker {
     units: UnitRegistry,
     structs: IndexMap<String, StructInfo>,
-    enums: IndexMap<String, SymbolId>,
+    enums: IndexMap<String, EnumInfo>,
     type_aliases: IndexMap<String, (Ty, SymbolId)>,
     extern_types: IndexMap<String, ExternTypeInfo>,
     extern_fns: IndexMap<String, CallableInfo>,
@@ -542,6 +597,8 @@ struct TypeChecker {
     visible_extern_types: IndexMap<String, String>,
     /// Struct types visible in the current program's bare lexical scope.
     visible_structs: IndexMap<String, String>,
+    /// Enum types visible in the current program's bare lexical scope.
+    visible_enums: IndexMap<String, String>,
     /// Explicit aliases created via `use a.b as alias`.
     module_aliases: IndexMap<String, String>,
     functions: IndexMap<String, FnInfo>,
@@ -555,6 +612,7 @@ struct TypeChecker {
     active_pkg: Option<String>,
     symbols: Vec<SymbolDef>,
     refs: Vec<SymbolRef>,
+    seen_refs: HashSet<(SymbolId, u32, u32)>,
     inlay_hints: Vec<InlayHintInfo>,
     calls: Vec<CallEdge>,
     builtin_refs: Vec<(Span, String)>,
@@ -588,6 +646,7 @@ impl TypeChecker {
             visible_modules: IndexMap::new(),
             visible_extern_types: IndexMap::new(),
             visible_structs: IndexMap::new(),
+            visible_enums: IndexMap::new(),
             module_aliases: IndexMap::new(),
             functions: IndexMap::new(),
             consts: IndexMap::new(),
@@ -600,6 +659,7 @@ impl TypeChecker {
             active_pkg: None,
             symbols: Vec::new(),
             refs: Vec::new(),
+            seen_refs: HashSet::new(),
             inlay_hints: Vec::new(),
             calls: Vec::new(),
             builtin_refs: Vec::new(),
@@ -668,6 +728,7 @@ impl TypeChecker {
             }
             params.push(ParamInfo {
                 name: p.name.clone(),
+                name_span: p.name_span,
                 ty,
                 is_mut: p.is_mut,
                 has_default,
@@ -689,6 +750,7 @@ impl TypeChecker {
             extern_symbol: None,
             is_static: skip_self && !has_self,
             self_is_mut,
+            symbol_id: None,
         }
     }
 
@@ -708,6 +770,7 @@ impl TypeChecker {
             }
             params.push(ParamInfo {
                 name: p.name.clone(),
+                name_span: p.name_span,
                 ty,
                 is_mut: p.is_mut,
                 has_default,
@@ -729,6 +792,7 @@ impl TypeChecker {
             extern_symbol: Some(ef.symbol.clone()),
             is_static: false,
             self_is_mut: false,
+            symbol_id: None,
         }
     }
 
@@ -737,8 +801,10 @@ impl TypeChecker {
         et: &ExternTypeDecl,
         attrs: &[Attribute],
         doc: Option<String>,
+        item_span: Span,
         visible: bool,
-    ) {
+        origin_pkg: Option<(&str, Option<PathBuf>)>,
+    ) -> SymbolId {
         let drop_sym = attrs
             .iter()
             .find(|a| a.name == "drop")
@@ -748,12 +814,36 @@ impl TypeChecker {
             self.visible_extern_types
                 .insert(et.name.clone(), et.name.clone());
         }
+        let et_sym = match &origin_pkg {
+            Some((mod_name, file_path)) => self.alloc_external_symbol(
+                et.name.clone(),
+                SymbolKind::Struct,
+                SymbolOrigin {
+                    module: (*mod_name).to_string(),
+                    file_path: file_path.clone(),
+                    def_span: et.name_span,
+                },
+                Ty::Handle(et.name.clone()),
+                None,
+            ),
+            None => self.alloc_symbol(
+                et.name.clone(),
+                SymbolKind::Struct,
+                et.name_span,
+                item_span,
+                Ty::Handle(et.name.clone()),
+                false,
+                None,
+            ),
+        };
+        self.set_symbol_doc(et_sym, doc.clone());
         self.extern_types.entry(et.name.clone()).or_insert_with(|| {
             ExternTypeInfo {
                 name: et.name.clone(),
                 doc: doc.clone(),
                 fields: IndexMap::new(),
                 drop_sym: drop_sym.clone(),
+                symbol_id: Some(et_sym),
             }
         });
         let mut fields = IndexMap::new();
@@ -769,6 +859,29 @@ impl TypeChecker {
                 .iter()
                 .find(|a| a.name == "index_get")
                 .and_then(|a| a.args.first().cloned());
+            let fsym = match &origin_pkg {
+                Some((mod_name, file_path)) => self.alloc_external_symbol(
+                    f.name.clone(),
+                    SymbolKind::Field,
+                    SymbolOrigin {
+                        module: (*mod_name).to_string(),
+                        file_path: file_path.clone(),
+                        def_span: f.name_span,
+                    },
+                    ty.clone(),
+                    Some(et.name.clone()),
+                ),
+                None => self.alloc_symbol(
+                    f.name.clone(),
+                    SymbolKind::Field,
+                    f.name_span,
+                    f.span,
+                    ty.clone(),
+                    false,
+                    Some(et.name.clone()),
+                ),
+            };
+            self.set_symbol_doc(fsym, f.doc.clone());
             fields.insert(
                 f.name.clone(),
                 ExternFieldInfo {
@@ -777,6 +890,7 @@ impl TypeChecker {
                     doc: f.doc.clone(),
                     getter_sym,
                     index_getter_sym,
+                    symbol_id: Some(fsym),
                 },
             );
         }
@@ -787,8 +901,10 @@ impl TypeChecker {
                 doc,
                 fields,
                 drop_sym,
+                symbol_id: Some(et_sym),
             },
         );
+        et_sym
     }
 
     /// Load parsed SciScript packages (e.g., `std.*` and any user packages) without
@@ -797,23 +913,46 @@ impl TypeChecker {
         // Pass A1: register all package module entries, extern type names, and placeholder structs
         // (all packages, including `std.*`, require explicit `use` imports to enter lexical scope).
         for pkg in packages {
+            let mod_sym = self.alloc_external_symbol(
+                pkg.name.clone(),
+                SymbolKind::Module,
+                SymbolOrigin {
+                    module: pkg.name.clone(),
+                    file_path: pkg.source_path.clone(),
+                    def_span: Span::DUMMY,
+                },
+                Ty::Handle(format!("mod:{}", pkg.name)),
+                None,
+            );
+            self.set_symbol_doc(mod_sym, pkg.doc.clone());
             let mut exported_types = Vec::new();
+            let mut type_symbols = IndexMap::new();
             for item in &pkg.program.items {
                 match &item.kind {
                     ItemKind::ExternType(et) => {
-                        self.register_extern_type(et, &item.attrs, item.doc.clone(), false);
+                        let et_sym = self.register_extern_type(
+                            et,
+                            &item.attrs,
+                            item.doc.clone(),
+                            item.span,
+                            false,
+                            Some((&pkg.name, pkg.source_path.clone())),
+                        );
                         if item.is_pub {
                             exported_types.push(et.name.clone());
+                            type_symbols.insert(et.name.clone(), et_sym);
                         }
                     }
                     ItemKind::Struct(s) => {
-                        let s_sym = self.alloc_symbol(
+                        let s_sym = self.alloc_external_symbol(
                             s.name.clone(),
                             SymbolKind::Struct,
-                            Span::DUMMY,
-                            Span::DUMMY,
+                            SymbolOrigin {
+                                module: pkg.name.clone(),
+                                file_path: pkg.source_path.clone(),
+                                def_span: s.name_span,
+                            },
                             Ty::Struct(s.name.clone()),
-                            false,
                             None,
                         );
                         self.set_symbol_doc(s_sym, item.doc.clone());
@@ -829,6 +968,33 @@ impl TypeChecker {
                         );
                         if item.is_pub {
                             exported_types.push(s.name.clone());
+                            type_symbols.insert(s.name.clone(), s_sym);
+                        }
+                    }
+                    ItemKind::Enum(e) => {
+                        let e_sym = self.alloc_external_symbol(
+                            e.name.clone(),
+                            SymbolKind::Enum,
+                            SymbolOrigin {
+                                module: pkg.name.clone(),
+                                file_path: pkg.source_path.clone(),
+                                def_span: e.name_span,
+                            },
+                            Ty::Enum(e.name.clone()),
+                            None,
+                        );
+                        self.set_symbol_doc(e_sym, item.doc.clone());
+                        self.enums.insert(
+                            e.name.clone(),
+                            EnumInfo {
+                                name: e.name.clone(),
+                                variants: IndexMap::new(),
+                                symbol_id: e_sym,
+                            },
+                        );
+                        if item.is_pub {
+                            exported_types.push(e.name.clone());
+                            type_symbols.insert(e.name.clone(), e_sym);
                         }
                     }
                     _ => {}
@@ -838,9 +1004,15 @@ impl TypeChecker {
                 path: pkg.path.clone(),
                 name: pkg.name.clone(),
                 doc: pkg.doc.clone(),
+                source_path: pkg.source_path.clone(),
+                symbol_id: mod_sym,
                 functions: IndexMap::new(),
+                fn_symbols: IndexMap::new(),
                 consts: IndexMap::new(),
+                const_symbols: IndexMap::new(),
                 exported_types,
+                type_symbols,
+                type_aliases: IndexMap::new(),
             };
             self.modules.insert(pkg.name.clone(), mod_info);
         }
@@ -851,10 +1023,12 @@ impl TypeChecker {
             let prev_vis_mods = self.visible_modules.clone();
             let prev_vis_ext = self.visible_extern_types.clone();
             let prev_vis_structs = self.visible_structs.clone();
+            let prev_vis_enums = self.visible_enums.clone();
             let prev_mod_aliases = self.module_aliases.clone();
             let prev_type_aliases = self.type_aliases.clone();
             let prev_diags = std::mem::take(&mut self.diags);
             let prev_refs = std::mem::take(&mut self.refs);
+            let prev_seen_refs = std::mem::take(&mut self.seen_refs);
             let prev_brefs = std::mem::take(&mut self.builtin_refs);
 
             for item in &pkg.program.items {
@@ -868,97 +1042,190 @@ impl TypeChecker {
                         self.visible_structs
                             .insert(s.name.clone(), s.name.clone());
                     }
+                    ItemKind::Enum(e) => {
+                        self.visible_enums
+                            .insert(e.name.clone(), e.name.clone());
+                    }
                     _ => {}
                 }
             }
+            let mut exported_aliases = IndexMap::new();
             for item in &pkg.program.items {
                 if let ItemKind::TypeAlias(a) = &item.kind {
                     let resolved = self.resolve_type(&a.ty);
-                    let sym = self.alloc_symbol(
+                    let sym = self.alloc_external_symbol(
                         a.name.clone(),
                         SymbolKind::TypeAlias,
-                        Span::DUMMY,
-                        Span::DUMMY,
+                        SymbolOrigin {
+                            module: pkg.name.clone(),
+                            file_path: pkg.source_path.clone(),
+                            def_span: a.name_span,
+                        },
                         resolved.clone(),
-                        false,
                         None,
                     );
-                    self.type_aliases.insert(a.name.clone(), (resolved, sym));
+                    self.set_symbol_doc(sym, item.doc.clone());
+                    self.type_aliases.insert(a.name.clone(), (resolved.clone(), sym));
+                    if item.is_pub {
+                        exported_aliases.insert(a.name.clone(), (resolved, sym));
+                    }
+                }
+            }
+            if !exported_aliases.is_empty() {
+                if let Some(m) = self.modules.get_mut(&pkg.name) {
+                    for (aname, (_, asym)) in &exported_aliases {
+                        if !m.exported_types.contains(aname) {
+                            m.exported_types.push(aname.clone());
+                        }
+                        m.type_symbols.insert(aname.clone(), *asym);
+                    }
+                    m.type_aliases = exported_aliases;
                 }
             }
             for item in &pkg.program.items {
-                if let ItemKind::Struct(s) = &item.kind {
-                    let s_sym = self
-                        .structs
-                        .get(&s.name)
-                        .map(|i| i.symbol_id)
-                        .unwrap_or_else(|| {
-                            self.alloc_symbol(
-                                s.name.clone(),
-                                SymbolKind::Struct,
-                                Span::DUMMY,
-                                Span::DUMMY,
-                                Ty::Struct(s.name.clone()),
-                                false,
-                                None,
-                            )
-                        });
-                    let mut fields = IndexMap::new();
-                    let mut field_symbols = IndexMap::new();
-                    let mut required_fields = Vec::new();
-                    for f in &s.fields {
-                        let fty = self.resolve_type(&f.ty);
-                        let fsym = self.alloc_symbol(
-                            f.name.clone(),
-                            SymbolKind::Field,
-                            Span::DUMMY,
-                            Span::DUMMY,
-                            fty.clone(),
-                            false,
-                            Some(s.name.clone()),
-                        );
-                        self.set_symbol_doc(fsym, f.doc.clone());
-                        if f.default.is_none() {
-                            required_fields.push(f.name.clone());
+                match &item.kind {
+                    ItemKind::Struct(s) => {
+                        let s_sym = self
+                            .structs
+                            .get(&s.name)
+                            .map(|i| i.symbol_id)
+                            .unwrap_or_else(|| {
+                                self.alloc_external_symbol(
+                                    s.name.clone(),
+                                    SymbolKind::Struct,
+                                    SymbolOrigin {
+                                        module: pkg.name.clone(),
+                                        file_path: pkg.source_path.clone(),
+                                        def_span: s.name_span,
+                                    },
+                                    Ty::Struct(s.name.clone()),
+                                    None,
+                                )
+                            });
+                        let mut fields = IndexMap::new();
+                        let mut field_symbols = IndexMap::new();
+                        let mut required_fields = Vec::new();
+                        for f in &s.fields {
+                            let fty = self.resolve_type(&f.ty);
+                            let fsym = self.alloc_external_symbol(
+                                f.name.clone(),
+                                SymbolKind::Field,
+                                SymbolOrigin {
+                                    module: pkg.name.clone(),
+                                    file_path: pkg.source_path.clone(),
+                                    def_span: f.name_span,
+                                },
+                                fty.clone(),
+                                Some(s.name.clone()),
+                            );
+                            self.set_symbol_doc(fsym, f.doc.clone());
+                            if f.default.is_none() {
+                                required_fields.push(f.name.clone());
+                            }
+                            fields.insert(f.name.clone(), fty);
+                            field_symbols.insert(f.name.clone(), fsym);
                         }
-                        fields.insert(f.name.clone(), fty);
-                        field_symbols.insert(f.name.clone(), fsym);
+                        self.structs.insert(
+                            s.name.clone(),
+                            StructInfo {
+                                name: s.name.clone(),
+                                fields,
+                                field_symbols,
+                                required_fields,
+                                symbol_id: s_sym,
+                            },
+                        );
                     }
-                    self.structs.insert(
-                        s.name.clone(),
-                        StructInfo {
-                            name: s.name.clone(),
-                            fields,
-                            field_symbols,
-                            required_fields,
-                            symbol_id: s_sym,
-                        },
-                    );
+                    ItemKind::Enum(e) => {
+                        let e_sym = self
+                            .enums
+                            .get(&e.name)
+                            .map(|i| i.symbol_id)
+                            .unwrap_or_else(|| {
+                                self.alloc_external_symbol(
+                                    e.name.clone(),
+                                    SymbolKind::Enum,
+                                    SymbolOrigin {
+                                        module: pkg.name.clone(),
+                                        file_path: pkg.source_path.clone(),
+                                        def_span: e.name_span,
+                                    },
+                                    Ty::Enum(e.name.clone()),
+                                    None,
+                                )
+                            });
+                        let mut variants = IndexMap::new();
+                        for (idx, v) in e.variants.iter().enumerate() {
+                            let fields: Vec<(Option<String>, Ty)> = v
+                                .fields
+                                .iter()
+                                .map(|(fname, fty)| (fname.clone(), self.resolve_type(fty)))
+                                .collect();
+                            let vsym = self.alloc_external_symbol(
+                                v.name.clone(),
+                                SymbolKind::EnumVariant,
+                                SymbolOrigin {
+                                    module: pkg.name.clone(),
+                                    file_path: pkg.source_path.clone(),
+                                    def_span: v.name_span,
+                                },
+                                Ty::Enum(e.name.clone()),
+                                Some(e.name.clone()),
+                            );
+                            self.set_symbol_doc(vsym, v.doc.clone());
+                            variants.insert(
+                                v.name.clone(),
+                                EnumVariantInfo {
+                                    name: v.name.clone(),
+                                    index: idx,
+                                    fields,
+                                    span: v.span,
+                                    symbol_id: vsym,
+                                    doc: v.doc.clone(),
+                                },
+                            );
+                        }
+                        self.enums.insert(
+                            e.name.clone(),
+                            EnumInfo {
+                                name: e.name.clone(),
+                                variants,
+                                symbol_id: e_sym,
+                            },
+                        );
+                    }
+                    _ => {}
                 }
             }
 
             self.visible_modules = prev_vis_mods;
             self.visible_extern_types = prev_vis_ext;
             self.visible_structs = prev_vis_structs;
+            self.visible_enums = prev_vis_enums;
             self.module_aliases = prev_mod_aliases;
             self.type_aliases = prev_type_aliases;
             self.diags = prev_diags;
             self.refs = prev_refs;
+            self.seen_refs = prev_seen_refs;
             self.builtin_refs = prev_brefs;
         }
 
         // Pass B: register package functions, constants, and `impl` methods.
         for pkg in packages {
             let mut mod_fns = IndexMap::new();
+            let mut mod_fn_symbols = IndexMap::new();
             let mut mod_consts = IndexMap::new();
+            let mut mod_const_symbols = IndexMap::new();
 
             let prev_vis_mods = self.visible_modules.clone();
             let prev_vis_ext = self.visible_extern_types.clone();
             let prev_vis_structs = self.visible_structs.clone();
+            let prev_vis_enums = self.visible_enums.clone();
             let prev_mod_aliases = self.module_aliases.clone();
             let prev_type_aliases = self.type_aliases.clone();
             let prev_diags = std::mem::take(&mut self.diags);
             let prev_refs = std::mem::take(&mut self.refs);
+            let prev_seen_refs = std::mem::take(&mut self.seen_refs);
             let prev_brefs = std::mem::take(&mut self.builtin_refs);
 
             for item in &pkg.program.items {
@@ -972,21 +1239,33 @@ impl TypeChecker {
                         self.visible_structs
                             .insert(s.name.clone(), s.name.clone());
                     }
+                    ItemKind::Enum(e) => {
+                        self.visible_enums
+                            .insert(e.name.clone(), e.name.clone());
+                    }
                     _ => {}
                 }
             }
             for item in &pkg.program.items {
                 if let ItemKind::TypeAlias(a) = &item.kind {
                     let resolved = self.resolve_type(&a.ty);
-                    let sym = self.alloc_symbol(
-                        a.name.clone(),
-                        SymbolKind::TypeAlias,
-                        Span::DUMMY,
-                        Span::DUMMY,
-                        resolved.clone(),
-                        false,
-                        None,
-                    );
+                    let sym = self
+                        .modules
+                        .get(&pkg.name)
+                        .and_then(|m| m.type_aliases.get(&a.name).map(|(_, s)| *s))
+                        .unwrap_or_else(|| {
+                            self.alloc_external_symbol(
+                                a.name.clone(),
+                                SymbolKind::TypeAlias,
+                                SymbolOrigin {
+                                    module: pkg.name.clone(),
+                                    file_path: pkg.source_path.clone(),
+                                    def_span: a.name_span,
+                                },
+                                resolved.clone(),
+                                None,
+                            )
+                        });
                     self.type_aliases.insert(a.name.clone(), (resolved, sym));
                 }
             }
@@ -996,15 +1275,66 @@ impl TypeChecker {
                     ItemKind::Fn(f)
                         if item.is_pub && !item.attrs.iter().any(|a| a.name == "test") =>
                     {
-                        let callable = self.build_callable_from_fn(f, false, item.doc.clone());
+                        let mut callable = self.build_callable_from_fn(f, false, item.doc.clone());
+                        let fn_ty = Ty::Fn {
+                            params: callable.params.iter().map(|p| p.ty.clone()).collect(),
+                            param_muts: callable.params.iter().map(|p| p.is_mut).collect(),
+                            ret: Box::new(callable.ret.clone()),
+                        };
+                        let fsym = self.alloc_external_symbol(
+                            f.name.clone(),
+                            SymbolKind::Function,
+                            SymbolOrigin {
+                                module: pkg.name.clone(),
+                                file_path: pkg.source_path.clone(),
+                                def_span: f.name_span,
+                            },
+                            fn_ty,
+                            None,
+                        );
+                        self.set_symbol_doc(fsym, callable.doc.clone());
+                        callable.symbol_id = Some(fsym);
+                        mod_fn_symbols.insert(f.name.clone(), fsym);
                         mod_fns.insert(f.name.clone(), callable);
                     }
                     ItemKind::ExternFn(ef) if item.is_pub => {
-                        let callable = self.build_callable_from_extern_fn(ef, item.doc.clone());
+                        let mut callable = self.build_callable_from_extern_fn(ef, item.doc.clone());
+                        let fn_ty = Ty::Fn {
+                            params: callable.params.iter().map(|p| p.ty.clone()).collect(),
+                            param_muts: callable.params.iter().map(|p| p.is_mut).collect(),
+                            ret: Box::new(callable.ret.clone()),
+                        };
+                        let fsym = self.alloc_external_symbol(
+                            ef.name.clone(),
+                            SymbolKind::Function,
+                            SymbolOrigin {
+                                module: pkg.name.clone(),
+                                file_path: pkg.source_path.clone(),
+                                def_span: ef.name_span,
+                            },
+                            fn_ty,
+                            None,
+                        );
+                        self.set_symbol_doc(fsym, callable.doc.clone());
+                        callable.symbol_id = Some(fsym);
+                        mod_fn_symbols.insert(ef.name.clone(), fsym);
                         mod_fns.insert(ef.name.clone(), callable);
                     }
                     ItemKind::Const(c) if item.is_pub => {
                         let ty = self.resolve_type(&c.ty);
+                        let csym = self.alloc_external_symbol(
+                            c.name.clone(),
+                            SymbolKind::Const,
+                            SymbolOrigin {
+                                module: pkg.name.clone(),
+                                file_path: pkg.source_path.clone(),
+                                def_span: c.name_span,
+                            },
+                            ty.clone(),
+                            None,
+                        );
+                        self.set_symbol_doc(csym, item.doc.clone());
+                        mod_const_symbols.insert(c.name.clone(), csym);
                         mod_consts.insert(
                             c.name.clone(),
                             ModuleConstInfo {
@@ -1021,13 +1351,33 @@ impl TypeChecker {
                         };
                         let self_ty = if self.structs.contains_key(&target_name) {
                             Ty::Struct(target_name.clone())
+                        } else if self.enums.contains_key(&target_name) {
+                            Ty::Enum(target_name.clone())
                         } else {
                             Ty::Handle(target_name.clone())
                         };
                         let prev_self = self.active_self_ty.replace(self_ty);
                         self.push_generics(&imp.generics);
                         for m in &imp.methods {
-                            let callable = self.build_callable_from_fn(m, true, m.doc.clone());
+                            let mut callable = self.build_callable_from_fn(m, true, m.doc.clone());
+                            let m_ty = Ty::Fn {
+                                params: callable.params.iter().map(|p| p.ty.clone()).collect(),
+                                param_muts: callable.params.iter().map(|p| p.is_mut).collect(),
+                                ret: Box::new(callable.ret.clone()),
+                            };
+                            let msym = self.alloc_external_symbol(
+                                m.name.clone(),
+                                SymbolKind::Method,
+                                SymbolOrigin {
+                                    module: pkg.name.clone(),
+                                    file_path: pkg.source_path.clone(),
+                                    def_span: m.name_span,
+                                },
+                                m_ty,
+                                Some(target_name.clone()),
+                            );
+                            self.set_symbol_doc(msym, callable.doc.clone());
+                            callable.symbol_id = Some(msym);
                             self.methods
                                 .entry(target_name.clone())
                                 .or_default()
@@ -1043,15 +1393,19 @@ impl TypeChecker {
             self.visible_modules = prev_vis_mods;
             self.visible_extern_types = prev_vis_ext;
             self.visible_structs = prev_vis_structs;
+            self.visible_enums = prev_vis_enums;
             self.module_aliases = prev_mod_aliases;
             self.type_aliases = prev_type_aliases;
             self.diags = prev_diags;
             self.refs = prev_refs;
+            self.seen_refs = prev_seen_refs;
             self.builtin_refs = prev_brefs;
 
             if let Some(m) = self.modules.get_mut(&pkg.name) {
                 m.functions = mod_fns;
+                m.fn_symbols = mod_fn_symbols;
                 m.consts = mod_consts;
+                m.const_symbols = mod_const_symbols;
             }
         }
 
@@ -1062,6 +1416,7 @@ impl TypeChecker {
             let prev_vis_mods = self.visible_modules.clone();
             let prev_vis_ext = self.visible_extern_types.clone();
             let prev_vis_structs = self.visible_structs.clone();
+            let prev_vis_enums = self.visible_enums.clone();
             let prev_mod_aliases = self.module_aliases.clone();
             let prev_type_aliases = self.type_aliases.clone();
             let prev_functions = self.functions.clone();
@@ -1071,6 +1426,7 @@ impl TypeChecker {
             let prev_diags = std::mem::take(&mut self.diags);
             let prev_inlay = std::mem::take(&mut self.inlay_hints);
             let prev_refs = std::mem::take(&mut self.refs);
+            let prev_seen_refs = std::mem::take(&mut self.seen_refs);
             let prev_calls = std::mem::take(&mut self.calls);
             let prev_brefs = std::mem::take(&mut self.builtin_refs);
             let prev_str_spans = std::mem::take(&mut self.string_spans);
@@ -1089,6 +1445,10 @@ impl TypeChecker {
                     ItemKind::Struct(s) => {
                         self.visible_structs
                             .insert(s.name.clone(), s.name.clone());
+                    }
+                    ItemKind::Enum(e) => {
+                        self.visible_enums
+                            .insert(e.name.clone(), e.name.clone());
                     }
                     _ => {}
                 }
@@ -1167,6 +1527,8 @@ impl TypeChecker {
                         };
                         let self_ty = if self.structs.contains_key(&target_name) {
                             Ty::Struct(target_name)
+                        } else if self.enums.contains_key(&target_name) {
+                            Ty::Enum(target_name)
                         } else {
                             Ty::Handle(target_name)
                         };
@@ -1198,6 +1560,7 @@ impl TypeChecker {
             self.visible_modules = prev_vis_mods;
             self.visible_extern_types = prev_vis_ext;
             self.visible_structs = prev_vis_structs;
+            self.visible_enums = prev_vis_enums;
             self.module_aliases = prev_mod_aliases;
             self.type_aliases = prev_type_aliases;
             self.functions = prev_functions;
@@ -1207,6 +1570,7 @@ impl TypeChecker {
             self.diags = prev_diags;
             self.inlay_hints = prev_inlay;
             self.refs = prev_refs;
+            self.seen_refs = prev_seen_refs;
             self.calls = prev_calls;
             self.builtin_refs = prev_brefs;
             self.string_spans = prev_str_spans;
@@ -1232,8 +1596,34 @@ impl TypeChecker {
             kind,
             def_span,
             full_span,
+            origin: None,
             ty,
             mutable,
+            is_test: false,
+            container,
+            doc: None,
+        });
+        id
+    }
+
+    fn alloc_external_symbol(
+        &mut self,
+        name: String,
+        kind: SymbolKind,
+        origin: SymbolOrigin,
+        ty: Ty,
+        container: Option<String>,
+    ) -> SymbolId {
+        let id = SymbolId(self.symbols.len() as u32);
+        self.symbols.push(SymbolDef {
+            id,
+            name,
+            kind,
+            def_span: Span::DUMMY,
+            full_span: Span::DUMMY,
+            origin: Some(origin),
+            ty,
+            mutable: false,
             is_test: false,
             container,
             doc: None,
@@ -1246,7 +1636,7 @@ impl TypeChecker {
     }
 
     fn record_ref(&mut self, symbol: SymbolId, span: Span) {
-        if !span.is_empty() {
+        if !span.is_empty() && self.seen_refs.insert((symbol, span.start, span.end)) {
             self.refs.push(SymbolRef {
                 symbol,
                 span,
@@ -1342,6 +1732,9 @@ impl TypeChecker {
     }
 
     fn apply_use_item(&mut self, u: &UseDecl, span: Span, report_errors: bool) {
+        if u.path.is_empty() || u.path.iter().any(|s| s.is_empty() || s == "<error>") {
+            return;
+        }
         // Resolve `use a.b`, `use a.b as alias`, `use a.b.{x, y}`, or `use a.b.item`
         let mut matched_mod: Option<(String, Option<String>)> = None;
         for (mname, minfo) in &self.modules {
@@ -1349,7 +1742,8 @@ impl TypeChecker {
                 matched_mod = Some((mname.clone(), None));
                 break;
             }
-            if u.path.len() == minfo.path.len() + 1
+            if u.imports.is_none()
+                && u.path.len() == minfo.path.len() + 1
                 && u.path[..minfo.path.len()] == minfo.path[..]
             {
                 matched_mod = Some((mname.clone(), Some(u.path.last().unwrap().clone())));
@@ -1358,7 +1752,7 @@ impl TypeChecker {
         }
         // Fallback for sibling/relative imports (e.g. `use beam_elements` inside `elements/elements.sci`
         // when the module was already discovered as `elements.beam_elements`).
-        if matched_mod.is_none() && !u.path.is_empty() {
+        if matched_mod.is_none() {
             if u.path.len() == 1 {
                 if let Some((mname, _)) = self
                     .modules
@@ -1367,7 +1761,7 @@ impl TypeChecker {
                 {
                     matched_mod = Some((mname.clone(), None));
                 }
-            } else if u.path.len() == 2 {
+            } else if u.imports.is_none() && u.path.len() == 2 {
                 if let Some((mname, _)) = self
                     .modules
                     .iter()
@@ -1380,7 +1774,14 @@ impl TypeChecker {
         if let Some((canonical, single_member)) = matched_mod {
             if let Some(minfo) = self.modules.get(&canonical).cloned() {
                 if let Some(list) = &u.imports {
-                    for item_name in list {
+                    if let Some(&mod_span) = u.path_spans.last() {
+                        self.record_ref(minfo.symbol_id, mod_span);
+                    }
+                    for (idx, item_name) in list.iter().enumerate() {
+                        if item_name.is_empty() || item_name == "<error>" {
+                            continue;
+                        }
+                        let ispan = u.import_spans.get(idx).copied().unwrap_or(Span::DUMMY);
                         if item_name == "self" {
                             let local_name = u.alias.clone().unwrap_or_else(|| canonical.clone());
                             self.visible_modules
@@ -1388,14 +1789,35 @@ impl TypeChecker {
                             if local_name != canonical {
                                 self.module_aliases.insert(local_name, canonical.clone());
                             }
+                            self.record_ref(minfo.symbol_id, ispan);
+                            if let Some(aspan) = u.alias_span {
+                                self.record_ref(minfo.symbol_id, aspan);
+                            }
                         } else if let Some(cinfo) = minfo.consts.get(item_name) {
+                            let csym = minfo.const_symbols.get(item_name).copied();
+                            if let Some(s) = csym {
+                                self.record_ref(s, ispan);
+                            }
                             self.consts
-                                .insert(item_name.clone(), (cinfo.ty.clone(), None));
+                                .insert(item_name.clone(), (cinfo.ty.clone(), csym));
                         } else if let Some(finfo) = minfo.functions.get(item_name) {
+                            if let Some(s) = finfo.symbol_id {
+                                self.record_ref(s, ispan);
+                            }
                             self.extern_fns.insert(item_name.clone(), finfo.clone());
+                        } else if let Some((aty, asym)) = minfo.type_aliases.get(item_name) {
+                            self.record_ref(*asym, ispan);
+                            self.type_aliases
+                                .insert(item_name.clone(), (aty.clone(), *asym));
                         } else if minfo.exported_types.contains(item_name) {
+                            if let Some(&tsym) = minfo.type_symbols.get(item_name) {
+                                self.record_ref(tsym, ispan);
+                            }
                             if self.structs.contains_key(item_name) {
                                 self.visible_structs
+                                    .insert(item_name.clone(), item_name.clone());
+                            } else if self.enums.contains_key(item_name) {
+                                self.visible_enums
                                     .insert(item_name.clone(), item_name.clone());
                             } else {
                                 self.visible_extern_types
@@ -1408,19 +1830,53 @@ impl TypeChecker {
                                     minfo.path.join(".")
                                 ))
                                 .with_code("E0202")
-                                .with_label(span, "unknown imported item"),
+                                .with_label(
+                                    if ispan.is_empty() { span } else { ispan },
+                                    "unknown imported item",
+                                ),
                             );
                         }
                     }
                 } else if let Some(item_name) = single_member {
+                    if u.path_spans.len() >= 2 {
+                        self.record_ref(minfo.symbol_id, u.path_spans[u.path_spans.len() - 2]);
+                    }
+                    let ispan = u.path_spans.last().copied().unwrap_or(Span::DUMMY);
                     let local_item = u.alias.clone().unwrap_or_else(|| item_name.clone());
                     if let Some(cinfo) = minfo.consts.get(&item_name) {
-                        self.consts.insert(local_item, (cinfo.ty.clone(), None));
+                        let csym = minfo.const_symbols.get(&item_name).copied();
+                        if let Some(s) = csym {
+                            self.record_ref(s, ispan);
+                            if let Some(aspan) = u.alias_span {
+                                self.record_ref(s, aspan);
+                            }
+                        }
+                        self.consts.insert(local_item, (cinfo.ty.clone(), csym));
                     } else if let Some(finfo) = minfo.functions.get(&item_name) {
+                        if let Some(s) = finfo.symbol_id {
+                            self.record_ref(s, ispan);
+                            if let Some(aspan) = u.alias_span {
+                                self.record_ref(s, aspan);
+                            }
+                        }
                         self.extern_fns.insert(local_item, finfo.clone());
+                    } else if let Some((aty, asym)) = minfo.type_aliases.get(&item_name) {
+                        self.record_ref(*asym, ispan);
+                        if let Some(aspan) = u.alias_span {
+                            self.record_ref(*asym, aspan);
+                        }
+                        self.type_aliases.insert(local_item, (aty.clone(), *asym));
                     } else if minfo.exported_types.contains(&item_name) {
+                        if let Some(&tsym) = minfo.type_symbols.get(&item_name) {
+                            self.record_ref(tsym, ispan);
+                            if let Some(aspan) = u.alias_span {
+                                self.record_ref(tsym, aspan);
+                            }
+                        }
                         if self.structs.contains_key(&item_name) {
                             self.visible_structs.insert(local_item, item_name);
+                        } else if self.enums.contains_key(&item_name) {
+                            self.visible_enums.insert(local_item, item_name);
                         } else {
                             self.visible_extern_types.insert(local_item, item_name);
                         }
@@ -1431,10 +1887,19 @@ impl TypeChecker {
                                 minfo.path.join(".")
                             ))
                             .with_code("E0202")
-                            .with_label(span, "unknown imported item"),
+                            .with_label(
+                                if ispan.is_empty() { span } else { ispan },
+                                "unknown imported item",
+                            ),
                         );
                     }
                 } else {
+                    if let Some(&mod_span) = u.path_spans.last() {
+                        self.record_ref(minfo.symbol_id, mod_span);
+                    }
+                    if let Some(aspan) = u.alias_span {
+                        self.record_ref(minfo.symbol_id, aspan);
+                    }
                     let local_name = u.alias.clone().unwrap_or_else(|| canonical.clone());
                     self.visible_modules
                         .insert(local_name.clone(), canonical.clone());
@@ -1442,14 +1907,102 @@ impl TypeChecker {
                         self.module_aliases.insert(local_name, canonical.clone());
                     }
                 }
+            } else {
+                let target_span = u.path_spans.last().copied().unwrap_or(span);
+                self.builtin_refs
+                    .push((target_span, format!("mod:{canonical}")));
             }
-            self.builtin_refs.push((span, format!("mod:{canonical}")));
-        } else if u.path.len() >= 2 && u.path[0] == "std" {
-            let mname = u.path[1].clone();
-            if let Some(alias) = &u.alias {
-                self.module_aliases.insert(alias.clone(), mname.clone());
+        } else if u.path.len() >= 2 && u.path[0] == "std" && u.path[1] == "ad" {
+            const AD_EXPORTS: &[&str] = &["deriv", "grad"];
+            let mod_span = u.path_spans.get(1).copied().unwrap_or(span);
+            if u.path.len() == 2 {
+                if let Some(list) = &u.imports {
+                    self.builtin_refs.push((mod_span, "mod:ad".into()));
+                    for (idx, item_name) in list.iter().enumerate() {
+                        if item_name.is_empty() || item_name == "<error>" {
+                            continue;
+                        }
+                        let ispan = u.import_spans.get(idx).copied().unwrap_or(Span::DUMMY);
+                        if item_name == "self" {
+                            if let Some(alias) = &u.alias {
+                                self.module_aliases.insert(alias.clone(), "ad".into());
+                            }
+                            self.builtin_refs.push((ispan, "mod:ad".into()));
+                        } else if AD_EXPORTS.contains(&item_name.as_str()) {
+                            self.builtin_refs.push((ispan, format!("ad.{item_name}")));
+                        } else if report_errors {
+                            self.diags.push(
+                                Diagnostic::error(format!(
+                                    "module `std.ad` has no exported item `{item_name}`"
+                                ))
+                                .with_code("E0202")
+                                .with_label(
+                                    if ispan.is_empty() { span } else { ispan },
+                                    "unknown imported item",
+                                ),
+                            );
+                        }
+                    }
+                } else {
+                    if let Some(alias) = &u.alias {
+                        self.module_aliases.insert(alias.clone(), "ad".into());
+                    }
+                    self.builtin_refs.push((mod_span, "mod:ad".into()));
+                    if let Some(aspan) = u.alias_span {
+                        self.builtin_refs.push((aspan, "mod:ad".into()));
+                    }
+                }
+            } else if u.path.len() == 3 && u.imports.is_none() {
+                let item_name = &u.path[2];
+                let ispan = u.path_spans.get(2).copied().unwrap_or(span);
+                self.builtin_refs.push((mod_span, "mod:ad".into()));
+                if AD_EXPORTS.contains(&item_name.as_str()) {
+                    self.builtin_refs.push((ispan, format!("ad.{item_name}")));
+                } else if report_errors {
+                    self.diags.push(
+                        Diagnostic::error(format!(
+                            "module `std.ad` has no exported item `{item_name}`"
+                        ))
+                        .with_code("E0202")
+                        .with_label(ispan, "unknown imported item"),
+                    );
+                }
+            } else if report_errors {
+                let err_span = u
+                    .path_spans
+                    .first()
+                    .zip(u.path_spans.last())
+                    .map(|(a, b)| a.merge(*b))
+                    .unwrap_or(span);
+                self.diags.push(
+                    Diagnostic::error(format!("unknown module `{}`", u.path.join(".")))
+                        .with_code("E0215")
+                        .with_label(err_span, "module not found"),
+                );
             }
-            self.builtin_refs.push((span, format!("mod:{mname}")));
+        } else if report_errors {
+            let err_span = u
+                .path_spans
+                .first()
+                .zip(u.path_spans.last())
+                .map(|(a, b)| a.merge(*b))
+                .unwrap_or(span);
+            let msg = if u.path == ["std"] && u.imports.is_none() {
+                "cannot import bare namespace `std`; specify a standard-library module such as `use std.ode` or `use std.plot`"
+                    .to_string()
+            } else if u.path[0] == "std" {
+                format!("unknown standard-library module `{}`", u.path.join("."))
+            } else {
+                format!(
+                    "unknown module `{}` (no matching `.sci` file found)",
+                    u.path.join(".")
+                )
+            };
+            self.diags.push(
+                Diagnostic::error(msg)
+                    .with_code("E0215")
+                    .with_label(err_span, "module not found"),
+            );
         }
     }
 
@@ -1461,7 +2014,7 @@ impl TypeChecker {
                     self.apply_use_item(u, item.span, true);
                 }
                 ItemKind::ExternType(et) => {
-                    self.register_extern_type(et, &item.attrs, item.doc.clone(), true);
+                    self.register_extern_type(et, &item.attrs, item.doc.clone(), item.span, true, None);
                 }
                 ItemKind::DimDecl(d) => match self.units.resolve(&d.unit_expr) {
                     Ok(u) => {
@@ -1523,7 +2076,53 @@ impl TypeChecker {
                         None,
                     );
                     self.set_symbol_doc(sym, item.doc.clone());
-                    self.enums.insert(e.name.clone(), sym);
+                    self.visible_enums.insert(e.name.clone(), e.name.clone());
+                    // Pre-register so self-referential / mutually recursive fields resolve.
+                    self.enums.insert(
+                        e.name.clone(),
+                        EnumInfo {
+                            name: e.name.clone(),
+                            variants: IndexMap::new(),
+                            symbol_id: sym,
+                        },
+                    );
+                    let mut variants = IndexMap::new();
+                    for (idx, v) in e.variants.iter().enumerate() {
+                        let fields = v
+                            .fields
+                            .iter()
+                            .map(|(fname, fty)| (fname.clone(), self.resolve_type(fty)))
+                            .collect();
+                        let vsym = self.alloc_symbol(
+                            v.name.clone(),
+                            SymbolKind::EnumVariant,
+                            v.name_span,
+                            v.span,
+                            Ty::Enum(e.name.clone()),
+                            false,
+                            Some(e.name.clone()),
+                        );
+                        self.set_symbol_doc(vsym, v.doc.clone());
+                        variants.insert(
+                            v.name.clone(),
+                            EnumVariantInfo {
+                                name: v.name.clone(),
+                                index: idx,
+                                fields,
+                                span: v.span,
+                                symbol_id: vsym,
+                                doc: v.doc.clone(),
+                            },
+                        );
+                    }
+                    self.enums.insert(
+                        e.name.clone(),
+                        EnumInfo {
+                            name: e.name.clone(),
+                            variants,
+                            symbol_id: sym,
+                        },
+                    );
                 }
                 ItemKind::Struct(s) => {
                     let s_sym = self.alloc_symbol(
@@ -1624,7 +2223,23 @@ impl TypeChecker {
                     );
                 }
                 ItemKind::ExternFn(ef) => {
-                    let callable = self.build_callable_from_extern_fn(ef, item.doc.clone());
+                    let mut callable = self.build_callable_from_extern_fn(ef, item.doc.clone());
+                    let fn_ty = Ty::Fn {
+                        params: callable.params.iter().map(|p| p.ty.clone()).collect(),
+                        param_muts: callable.params.iter().map(|p| p.is_mut).collect(),
+                        ret: Box::new(callable.ret.clone()),
+                    };
+                    let sym = self.alloc_symbol(
+                        ef.name.clone(),
+                        SymbolKind::Function,
+                        ef.name_span,
+                        item.span,
+                        fn_ty,
+                        false,
+                        None,
+                    );
+                    self.set_symbol_doc(sym, item.doc.clone());
+                    callable.symbol_id = Some(sym);
                     self.extern_fns.insert(ef.name.clone(), callable);
                 }
                 ItemKind::Impl(imp) => {
@@ -1636,7 +2251,23 @@ impl TypeChecker {
                     let prev_self = self.active_self_ty.replace(self_ty);
                     self.push_generics(&imp.generics);
                     for m in &imp.methods {
-                        let callable = self.build_callable_from_fn(m, true, m.doc.clone());
+                        let mut callable = self.build_callable_from_fn(m, true, m.doc.clone());
+                        let fn_ty = Ty::Fn {
+                            params: callable.params.iter().map(|p| p.ty.clone()).collect(),
+                            param_muts: callable.params.iter().map(|p| p.is_mut).collect(),
+                            ret: Box::new(callable.ret.clone()),
+                        };
+                        let sym = self.alloc_symbol(
+                            m.name.clone(),
+                            SymbolKind::Method,
+                            m.name_span,
+                            m.name_span.merge(m.body.span),
+                            fn_ty,
+                            false,
+                            Some(target_name.clone()),
+                        );
+                        self.set_symbol_doc(sym, callable.doc.clone());
+                        callable.symbol_id = Some(sym);
                         self.methods
                             .entry(target_name.clone())
                             .or_default()
@@ -1671,11 +2302,25 @@ impl TypeChecker {
             match &item.kind {
                 ItemKind::Fn(f) => self.check_fn(f),
                 ItemKind::Impl(imp) => {
+                    let target_name = match &imp.target_ty.kind {
+                        TypeKind::Path { name, .. } => name.clone(),
+                        _ => String::new(),
+                    };
                     let self_ty = self.resolve_type(&imp.target_ty);
                     let prev_self = self.active_self_ty.replace(self_ty);
                     self.push_generics(&imp.generics);
                     for m in &imp.methods {
-                        self.check_fn(m);
+                        let m_sym = self
+                            .methods
+                            .get(&target_name)
+                            .and_then(|ms| ms.get(&m.name))
+                            .and_then(|c| c.symbol_id);
+                        let scope_name = if target_name.is_empty() {
+                            m.name.clone()
+                        } else {
+                            format!("{target_name}.{}", m.name)
+                        };
+                        self.check_fn_with_meta(m, m_sym, scope_name);
                     }
                     self.pop_generics(&imp.generics);
                     self.active_self_ty = prev_self;
@@ -1796,6 +2441,9 @@ impl TypeChecker {
                 if self.active_const_params.contains(name) {
                     ShapeDim::Param(DimParamName::new(name))
                 } else if let Some(&v) = self.const_ints.get(name) {
+                    if let Some((_, Some(csym))) = self.consts.get(name) {
+                        self.record_ref(*csym, *tspan);
+                    }
                     if v >= 0 {
                         ShapeDim::Const(v as usize)
                     } else {
@@ -1878,7 +2526,31 @@ impl TypeChecker {
                 }
             }
             TypeKind::Path { name, args } => match name.as_str() {
-                "Self" => self.active_self_ty.clone().unwrap_or(Ty::Error),
+                "Self" => {
+                    let self_ty = self.active_self_ty.clone().unwrap_or(Ty::Error);
+                    if !ty.span.is_empty() {
+                        match &self_ty {
+                            Ty::Struct(sname) => {
+                                if let Some(info) = self.structs.get(sname) {
+                                    self.record_ref(info.symbol_id, ty.span);
+                                }
+                            }
+                            Ty::Enum(ename) => {
+                                if let Some(info) = self.enums.get(ename) {
+                                    self.record_ref(info.symbol_id, ty.span);
+                                }
+                            }
+                            Ty::Handle(h) => {
+                                if let Some(sym) = self.extern_types.get(h).and_then(|e| e.symbol_id)
+                                {
+                                    self.record_ref(sym, ty.span);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    self_ty
+                }
                 "int" => Ty::Int,
                 "float" => Ty::float_dimless(),
                 "complex" => Ty::complex_dimless(),
@@ -1966,22 +2638,47 @@ impl TypeChecker {
                             self.record_ref(sym, ty.span);
                         }
                         Ty::Struct(canonical)
-                    } else if let Some(&sym) = self.enums.get(other) {
-                        self.record_ref(sym, ty.span);
-                        Ty::Enum(other.to_string())
+                    } else if let Some(canonical) = self.visible_enums.get(other).cloned() {
+                        if let Some(info) = self.enums.get(&canonical) {
+                            let sym = info.symbol_id;
+                            self.record_ref(sym, ty.span);
+                        }
+                        Ty::Enum(canonical)
                     } else if let Some((mod_name, type_name)) = other.split_once('.') {
                         if let Some(canonical) = self.visible_modules.get(mod_name).cloned() {
-                            if self
-                                .modules
-                                .get(&canonical)
-                                .is_some_and(|m| m.exported_types.iter().any(|t| t == type_name))
-                            {
-                                self.builtin_refs
-                                    .push((ty.span, format!("{canonical}.{type_name}")));
-                                if self.structs.contains_key(type_name) {
-                                    return Ty::Struct(type_name.to_string());
+                            if let Some(minfo) = self.modules.get(&canonical).cloned() {
+                                if minfo.exported_types.iter().any(|t| t == type_name) {
+                                    let mod_len = mod_name.len() as u32;
+                                    let type_len = type_name.len() as u32;
+                                    if ty.span.len() >= mod_len + 1 + type_len {
+                                        let mspan = Span::new(
+                                            ty.span.file,
+                                            ty.span.start,
+                                            ty.span.start + mod_len,
+                                        );
+                                        let tspan = Span::new(
+                                            ty.span.file,
+                                            ty.span.end - type_len,
+                                            ty.span.end,
+                                        );
+                                        self.record_ref(minfo.symbol_id, mspan);
+                                        if let Some(&tsym) = minfo.type_symbols.get(type_name) {
+                                            self.record_ref(tsym, tspan);
+                                        }
+                                    } else if let Some(&tsym) = minfo.type_symbols.get(type_name) {
+                                        self.record_ref(tsym, ty.span);
+                                    }
+                                    if let Some((aty, _)) = minfo.type_aliases.get(type_name) {
+                                        return aty.clone();
+                                    }
+                                    if self.structs.contains_key(type_name) {
+                                        return Ty::Struct(type_name.to_string());
+                                    }
+                                    if self.enums.contains_key(type_name) {
+                                        return Ty::Enum(type_name.to_string());
+                                    }
+                                    return Ty::Handle(type_name.to_string());
                                 }
-                                return Ty::Handle(type_name.to_string());
                             }
                         }
                         self.diags.push(
@@ -1991,6 +2688,10 @@ impl TypeChecker {
                         );
                         Ty::Error
                     } else if let Some(canonical) = self.visible_extern_types.get(other).cloned() {
+                        if let Some(sym) = self.extern_types.get(&canonical).and_then(|e| e.symbol_id)
+                        {
+                            self.record_ref(sym, ty.span);
+                        }
                         Ty::Handle(canonical)
                     } else {
                         self.diags.push(
@@ -2006,6 +2707,16 @@ impl TypeChecker {
     }
 
     fn check_fn(&mut self, f: &FnDecl) {
+        let fn_sym = self.functions.get(&f.name).and_then(|fi| fi.symbol_id);
+        self.check_fn_with_meta(f, fn_sym, f.name.clone());
+    }
+
+    fn check_fn_with_meta(
+        &mut self,
+        f: &FnDecl,
+        fn_sym: Option<SymbolId>,
+        scope_name: String,
+    ) {
         self.push_scope();
         self.push_generics(&f.generics);
         let ret_ty = f
@@ -2014,8 +2725,7 @@ impl TypeChecker {
             .map(|t| self.resolve_type(t))
             .unwrap_or(Ty::Unit);
         let prev_ret = self.current_ret.replace(ret_ty.clone());
-        let prev_fn = self.current_fn_name.replace(f.name.clone());
-        let fn_sym = self.functions.get(&f.name).and_then(|fi| fi.symbol_id);
+        let prev_fn = self.current_fn_name.replace(scope_name.clone());
         let prev_fn_sym = std::mem::replace(&mut self.current_fn_sym, fn_sym);
         let prev_saw = self.saw_return;
         self.saw_return = false;
@@ -2033,7 +2743,7 @@ impl TypeChecker {
                 p.span,
                 pty.clone(),
                 p.is_mut,
-                Some(f.name.clone()),
+                Some(scope_name.clone()),
             );
             self.record_ty(p.name_span, &pty);
             self.define_var(p.name.clone(), pty, p.is_mut, Some(sym));
@@ -2259,6 +2969,52 @@ impl TypeChecker {
     ) {
         match pat {
             Pattern::Ident(name, span) => {
+                if let Ty::Enum(ref ename) = ty {
+                    if let Some(einfo) = self.enums.get(ename).cloned() {
+                        let vname = name.rsplit('.').next().unwrap_or(name.as_str());
+                        if let Some(vinfo) = einfo.variants.get(vname) {
+                            if let Some((prefix, _)) = name.rsplit_once('.') {
+                                let plen = prefix.len() as u32;
+                                let vlen = vname.len() as u32;
+                                if span.len() >= plen + 1 + vlen {
+                                    self.record_ref(
+                                        einfo.symbol_id,
+                                        Span::new(span.file, span.start, span.start + plen),
+                                    );
+                                    self.record_ref(
+                                        vinfo.symbol_id,
+                                        Span::new(span.file, span.end - vlen, span.end),
+                                    );
+                                } else {
+                                    self.record_ref(vinfo.symbol_id, *span);
+                                }
+                            } else {
+                                self.record_ref(vinfo.symbol_id, *span);
+                            }
+                            if !vinfo.fields.is_empty() {
+                                self.diags.push(
+                                    Diagnostic::error(format!(
+                                        "enum variant `{ename}.{vname}` expects {} field(s)",
+                                        vinfo.fields.len()
+                                    ))
+                                    .with_code("E0204")
+                                    .with_label(*span, "missing variant payload pattern"),
+                                );
+                            }
+                            self.record_ty(*span, &ty);
+                            return;
+                        } else if name.contains('.') {
+                            self.diags.push(
+                                Diagnostic::error(format!(
+                                    "unknown variant `{name}` on enum `{ename}`"
+                                ))
+                                .with_code("E0207")
+                                .with_label(*span, "unknown enum variant"),
+                            );
+                            return;
+                        }
+                    }
+                }
                 let sym = self.alloc_symbol(
                     name.clone(),
                     SymbolKind::Variable,
@@ -2279,6 +3035,89 @@ impl TypeChecker {
                     });
                 }
                 self.define_var(name.clone(), ty, mutable, Some(sym));
+            }
+            Pattern::Variant {
+                name,
+                name_span,
+                args,
+                span,
+            } => {
+                if let Ty::Enum(ref ename) = ty {
+                    if let Some(einfo) = self.enums.get(ename).cloned() {
+                        let vname = name.rsplit('.').next().unwrap_or(name.as_str());
+                        if let Some(vinfo) = einfo.variants.get(vname) {
+                            if let Some((prefix, _)) = name.rsplit_once('.') {
+                                let plen = prefix.len() as u32;
+                                let vlen = vname.len() as u32;
+                                if name_span.len() >= plen + 1 + vlen {
+                                    self.record_ref(
+                                        einfo.symbol_id,
+                                        Span::new(
+                                            name_span.file,
+                                            name_span.start,
+                                            name_span.start + plen,
+                                        ),
+                                    );
+                                    self.record_ref(
+                                        vinfo.symbol_id,
+                                        Span::new(
+                                            name_span.file,
+                                            name_span.end - vlen,
+                                            name_span.end,
+                                        ),
+                                    );
+                                } else {
+                                    self.record_ref(vinfo.symbol_id, *name_span);
+                                }
+                            } else {
+                                self.record_ref(vinfo.symbol_id, *name_span);
+                            }
+                            if args.len() != vinfo.fields.len() {
+                                self.diags.push(
+                                    Diagnostic::error(format!(
+                                        "enum variant `{ename}.{vname}` expects {} field(s), found {}",
+                                        vinfo.fields.len(),
+                                        args.len()
+                                    ))
+                                    .with_code("E0204")
+                                    .with_label(*span, "mismatched variant arity"),
+                                );
+                            }
+                            for (i, subpat) in args.iter().enumerate() {
+                                let fty = vinfo
+                                    .fields
+                                    .get(i)
+                                    .map(|(_, t)| t.clone())
+                                    .unwrap_or(Ty::Error);
+                                self.bind_pattern(subpat, fty, mutable, full_span, emit_hint);
+                            }
+                        } else {
+                            self.diags.push(
+                                Diagnostic::error(format!(
+                                    "unknown variant `{name}` on enum `{ename}`"
+                                ))
+                                .with_code("E0207")
+                                .with_label(*span, "unknown enum variant"),
+                            );
+                            for subpat in args {
+                                self.bind_pattern(subpat, Ty::Error, mutable, full_span, false);
+                            }
+                        }
+                    }
+                } else {
+                    if ty != Ty::Error {
+                        self.diags.push(
+                            Diagnostic::error(format!(
+                                "cannot match variant pattern `{name}` against non-enum type `{ty}`"
+                            ))
+                            .with_code("E0204")
+                            .with_label(*span, "expected enum"),
+                        );
+                    }
+                    for subpat in args {
+                        self.bind_pattern(subpat, Ty::Error, mutable, full_span, false);
+                    }
+                }
             }
             Pattern::Tuple(pats, span) => {
                 if let Ty::Tuple(elem_tys) = ty {
@@ -2372,6 +3211,9 @@ impl TypeChecker {
                     };
                 }
                 if let Some(ef) = self.extern_fns.get(name).cloned() {
+                    if let Some(s) = ef.symbol_id {
+                        self.record_ref(s, expr.span);
+                    }
                     return Ty::Fn {
                         params: ef.params.iter().map(|p| p.ty.clone()).collect(),
                         param_muts: ef.params.iter().map(|p| p.is_mut).collect(),
@@ -2379,13 +3221,30 @@ impl TypeChecker {
                     };
                 }
                 if let Some(canonical) = self.visible_modules.get(name).cloned() {
-                    self.builtin_refs.push((expr.span, format!("mod:{canonical}")));
+                    if let Some(minfo) = self.modules.get(&canonical) {
+                        self.record_ref(minfo.symbol_id, expr.span);
+                    } else {
+                        self.builtin_refs
+                            .push((expr.span, format!("mod:{canonical}")));
+                    }
                     return Ty::Handle(format!("mod:{canonical}"));
                 }
                 if let Some(canonical) = self.visible_extern_types.get(name).cloned() {
+                    if let Some(sym) = self.extern_types.get(&canonical).and_then(|e| e.symbol_id) {
+                        self.record_ref(sym, expr.span);
+                    }
                     return Ty::Handle(format!("type:{canonical}"));
                 }
                 if let Some(canonical) = self.visible_structs.get(name).cloned() {
+                    if let Some(info) = self.structs.get(&canonical) {
+                        self.record_ref(info.symbol_id, expr.span);
+                    }
+                    return Ty::Handle(format!("type:{canonical}"));
+                }
+                if let Some(canonical) = self.visible_enums.get(name).cloned() {
+                    if let Some(info) = self.enums.get(&canonical) {
+                        self.record_ref(info.symbol_id, expr.span);
+                    }
                     return Ty::Handle(format!("type:{canonical}"));
                 }
                 if matches!(name.as_str(), "std" | "ad" | "print" | "println") {
@@ -2580,6 +3439,9 @@ impl TypeChecker {
                         }
                     }
                     ExprKind::Field { .. } | ExprKind::Index { .. } => {
+                        if let ExprKind::Field { name_span, .. } = &target.kind {
+                            self.mark_ref_write(*name_span);
+                        }
                         if let Some((root_name, root_span)) = root_lvalue_ident(target) {
                             self.mark_ref_write(root_span);
                             if let Some(binding) = self.lookup_var(&root_name) {
@@ -2774,13 +3636,21 @@ impl TypeChecker {
                         let mod_name = h.strip_prefix("mod:").unwrap_or("");
                         if let Some(minfo) = self.modules.get(mod_name).cloned() {
                             if let Some(cinfo) = minfo.consts.get(name) {
-                                self.builtin_refs
-                                    .push((*name_span, format!("{mod_name}.{name}")));
+                                if let Some(&csym) = minfo.const_symbols.get(name) {
+                                    self.record_ref(csym, *name_span);
+                                } else {
+                                    self.builtin_refs
+                                        .push((*name_span, format!("{mod_name}.{name}")));
+                                }
                                 return cinfo.ty.clone();
                             }
                             if minfo.functions.contains_key(name) {
-                                self.builtin_refs
-                                    .push((*name_span, format!("{mod_name}.{name}")));
+                                if let Some(&fsym) = minfo.fn_symbols.get(name) {
+                                    self.record_ref(fsym, *name_span);
+                                } else {
+                                    self.builtin_refs
+                                        .push((*name_span, format!("{mod_name}.{name}")));
+                                }
                                 let finfo = &minfo.functions[name];
                                 return Ty::Fn {
                                     params: finfo.params.iter().map(|p| p.ty.clone()).collect(),
@@ -2789,8 +3659,12 @@ impl TypeChecker {
                                 };
                             }
                             if minfo.exported_types.iter().any(|t| t == name) {
-                                self.builtin_refs
-                                    .push((*name_span, format!("{mod_name}.{name}")));
+                                if let Some(&tsym) = minfo.type_symbols.get(name) {
+                                    self.record_ref(tsym, *name_span);
+                                } else {
+                                    self.builtin_refs
+                                        .push((*name_span, format!("{mod_name}.{name}")));
+                                }
                                 return Ty::Handle(format!("type:{name}"));
                             }
                             self.diags.push(
@@ -2805,11 +3679,49 @@ impl TypeChecker {
                         }
                         Ty::Handle(format!("{h}.{name}"))
                     }
+                    Ty::Handle(h) if h.starts_with("type:") => {
+                        let tname = h.strip_prefix("type:").unwrap_or("");
+                        if let Some(einfo) = self.enums.get(tname).cloned() {
+                            if let Some(vinfo) = einfo.variants.get(name) {
+                                self.record_ref(vinfo.symbol_id, *name_span);
+                                if vinfo.fields.is_empty() {
+                                    return Ty::Enum(tname.to_string());
+                                }
+                                self.diags.push(
+                                    Diagnostic::error(format!(
+                                        "enum variant `{tname}.{name}` expects {} argument(s)",
+                                        vinfo.fields.len()
+                                    ))
+                                    .with_code("E0203")
+                                    .with_label(*name_span, "missing variant arguments"),
+                                );
+                                return Ty::Error;
+                            }
+                            self.diags.push(
+                                Diagnostic::error(format!(
+                                    "enum `{tname}` has no variant `{name}`"
+                                ))
+                                .with_code("E0207")
+                                .with_label(*name_span, "unknown enum variant"),
+                            );
+                            return Ty::Error;
+                        }
+                        self.diags.push(
+                            Diagnostic::error(format!("no field `{name}` on type `{tname}`"))
+                                .with_code("E0207")
+                                .with_label(*name_span, "unknown field"),
+                        );
+                        Ty::Error
+                    }
                     Ty::Handle(h) => {
                         if let Some(et) = self.extern_types.get(h.as_str()).cloned() {
                             if let Some(finfo) = et.fields.get(name) {
-                                self.builtin_refs
-                                    .push((*name_span, format!("{h}.{name}")));
+                                if let Some(fsym) = finfo.symbol_id {
+                                    self.record_ref(fsym, *name_span);
+                                } else {
+                                    self.builtin_refs
+                                        .push((*name_span, format!("{h}.{name}")));
+                                }
                                 return finfo.ty.clone();
                             }
                             self.diags.push(
@@ -2987,8 +3899,14 @@ impl TypeChecker {
                 broadcast,
             } => self.check_call(callee, args, *broadcast, expr.span),
             ExprKind::Try(inner) => self.check_expr_expected(inner, expected),
-            ExprKind::StructInit { path, fields } => {
+            ExprKind::StructInit {
+                path,
+                path_spans,
+                fields,
+                field_spans,
+            } => {
                 let display_name = path.join(".");
+                let mut mod_sym_for_path: Option<SymbolId> = None;
                 let canonical = if path.len() == 1 {
                     self.visible_structs.get(&path[0]).cloned()
                 } else if path.len() == 2 {
@@ -2996,13 +3914,28 @@ impl TypeChecker {
                         self.modules
                             .get(mod_canon)
                             .filter(|m| m.exported_types.iter().any(|t| t == &path[1]))
-                            .map(|_| path[1].clone())
+                            .map(|m| {
+                                mod_sym_for_path = Some(m.symbol_id);
+                                path[1].clone()
+                            })
                     })
                 } else {
                     None
                 };
                 if let Some(sname) = canonical.filter(|s| self.structs.contains_key(s)) {
                     let info = self.structs.get(&sname).cloned().unwrap();
+                    if path.len() == 1 {
+                        if let Some(&sp) = path_spans.first() {
+                            self.record_ref(info.symbol_id, sp);
+                        }
+                    } else if path.len() == 2 {
+                        if let (Some(msym), Some(&msp)) = (mod_sym_for_path, path_spans.first()) {
+                            self.record_ref(msym, msp);
+                        }
+                        if let Some(&ssp) = path_spans.get(1) {
+                            self.record_ref(info.symbol_id, ssp);
+                        }
+                    }
                     let mut seen_fields = std::collections::BTreeSet::new();
                     for req in &info.required_fields {
                         if !fields.iter().any(|(fname, _)| fname == req) {
@@ -3015,7 +3948,7 @@ impl TypeChecker {
                             );
                         }
                     }
-                    for (fname, fexpr) in fields {
+                    for (idx, (fname, fexpr)) in fields.iter().enumerate() {
                         if !seen_fields.insert(fname.as_str()) {
                             self.diags.push(
                                 Diagnostic::error(format!(
@@ -3026,6 +3959,11 @@ impl TypeChecker {
                             );
                         }
                         if let Some(expected_field) = info.fields.get(fname) {
+                            if let (Some(&fsym), Some(&fspan)) =
+                                (info.field_symbols.get(fname), field_spans.get(idx))
+                            {
+                                self.record_ref(fsym, fspan);
+                            }
                             let got = self.check_expr_expected(fexpr, Some(expected_field));
                             self.expect_compatible(expected_field, &got, fexpr.span);
                         } else {
@@ -3123,7 +4061,11 @@ impl TypeChecker {
             }
             ExprKind::Match { scrutinee, arms } => {
                 let scrut_ty = self.check_expr(scrutinee);
-                let mut arm_ty = Ty::Unit;
+                let mut arm_ty = expected
+                    .filter(|e| **e != Ty::Error)
+                    .cloned()
+                    .unwrap_or(Ty::Unit);
+                let has_expected = expected.is_some_and(|e| *e != Ty::Error);
                 for (i, arm) in arms.iter().enumerate() {
                     self.push_scope();
                     self.bind_pattern(&arm.pat, scrut_ty.clone(), false, arm.span, false);
@@ -3145,7 +4087,9 @@ impl TypeChecker {
                         None
                     });
                     let t = self.check_expr_expected(&arm.body, arm_expected);
-                    if i == 0 {
+                    if has_expected {
+                        self.expect_compatible(&arm_ty, &t, arm.body.span);
+                    } else if i == 0 {
                         arm_ty = t;
                     } else {
                         arm_ty = self.join_types(&arm_ty, &t, arm.body.span);
@@ -3217,6 +4161,7 @@ impl TypeChecker {
         if op == BinaryOp::Pipe {
             let mut new_args = vec![CallArg {
                 name: None,
+                name_span: None,
                 value: lhs.clone(),
             }];
             return match &rhs.kind {
@@ -4214,6 +5159,16 @@ impl TypeChecker {
                     }
                 }
                 if let Some(ef) = self.extern_fns.get(fname).cloned() {
+                    if let Some(s) = ef.symbol_id {
+                        self.record_ref(s, callee.span);
+                        if let Some(caller) = self.current_fn_sym {
+                            self.calls.push(CallEdge {
+                                caller,
+                                callee: s,
+                                call_span: callee.span,
+                            });
+                        }
+                    }
                     return self.check_callable_call(fname, &ef, args, span);
                 }
             }
@@ -4236,10 +5191,10 @@ impl TypeChecker {
             if let Ty::Handle(ref h) = receiver {
                 if let Some(mod_name) = h.strip_prefix("mod:") {
                     let mod_fn = format!("{mod_name}.{name}");
-                    self.builtin_refs.push((callee.span, mod_fn.clone()));
-                    self.builtin_refs.push((*name_span, mod_fn.clone()));
                     // Core compiler-intrinsic AD module (`ad.deriv`, `ad.grad`)
                     if mod_name == "ad" {
+                        self.builtin_refs.push((callee.span, mod_fn.clone()));
+                        self.builtin_refs.push((*name_span, mod_fn.clone()));
                         return match name.as_str() {
                             "deriv" => {
                                 let mut arg_tys = Vec::with_capacity(args.len());
@@ -4449,6 +5404,18 @@ impl TypeChecker {
                     // Package-defined module functions (loaded dynamically from `.sci` files)
                     if let Some(minfo) = self.modules.get(mod_name).cloned() {
                         if let Some(callable) = minfo.functions.get(name) {
+                            if let Some(fsym) = callable.symbol_id {
+                                self.record_ref(fsym, *name_span);
+                                if let Some(caller) = self.current_fn_sym {
+                                    self.calls.push(CallEdge {
+                                        caller,
+                                        callee: fsym,
+                                        call_span: *name_span,
+                                    });
+                                }
+                            } else {
+                                self.builtin_refs.push((*name_span, mod_fn.clone()));
+                            }
                             return self.check_callable_call(&mod_fn, callable, args, span);
                         }
                     }
@@ -4462,8 +5429,39 @@ impl TypeChecker {
                     );
                     return Ty::Error;
                 }
-                // Static/associated `impl` method calls on a type (`Counter.new(...)`, `counter.Counter.new(...)`)
+                // Static/associated `impl` method calls or enum variant constructors (`Counter.new(...)`, `Color.Rgb(...)`)
                 if let Some(tname) = h.strip_prefix("type:") {
+                    if let Some(einfo) = self.enums.get(tname).cloned() {
+                        if let Some(vinfo) = einfo.variants.get(name) {
+                            self.record_ref(vinfo.symbol_id, *name_span);
+                            let params: Vec<ParamInfo> = vinfo
+                                .fields
+                                .iter()
+                                .enumerate()
+                                .map(|(i, (fname, fty))| ParamInfo {
+                                    name: fname.clone().unwrap_or_else(|| format!("arg{i}")),
+                                    name_span: Span::DUMMY,
+                                    ty: fty.clone(),
+                                    is_mut: false,
+                                    has_default: false,
+                                })
+                                .collect();
+                            let callable = CallableInfo {
+                                name: name.to_string(),
+                                generics: Vec::new(),
+                                required_params: params.len(),
+                                params,
+                                ret: Ty::Enum(tname.to_string()),
+                                doc: vinfo.doc.clone(),
+                                extern_symbol: None,
+                                is_static: true,
+                                self_is_mut: false,
+                                symbol_id: Some(vinfo.symbol_id),
+                            };
+                            let qualified = format!("{tname}.{name}");
+                            return self.check_callable_call(&qualified, &callable, args, span);
+                        }
+                    }
                     if let Some(callable) = self
                         .methods
                         .get(tname)
@@ -4484,7 +5482,18 @@ impl TypeChecker {
                             return Ty::Error;
                         }
                         let qualified = format!("{tname}.{name}");
-                        self.builtin_refs.push((*name_span, qualified.clone()));
+                        if let Some(msym) = callable.symbol_id {
+                            self.record_ref(msym, *name_span);
+                            if let Some(caller) = self.current_fn_sym {
+                                self.calls.push(CallEdge {
+                                    caller,
+                                    callee: msym,
+                                    call_span: *name_span,
+                                });
+                            }
+                        } else {
+                            self.builtin_refs.push((*name_span, qualified.clone()));
+                        }
                         return self.check_callable_call(&qualified, &callable, args, span);
                     }
                     for a in args {
@@ -4560,7 +5569,18 @@ impl TypeChecker {
                         return Ty::Error;
                     }
                     let qualified = format!("{tname}.{name}");
-                    self.builtin_refs.push((*name_span, qualified.clone()));
+                    if let Some(msym) = callable.symbol_id {
+                        self.record_ref(msym, *name_span);
+                        if let Some(caller) = self.current_fn_sym {
+                            self.calls.push(CallEdge {
+                                caller,
+                                callee: msym,
+                                call_span: *name_span,
+                            });
+                        }
+                    } else {
+                        self.builtin_refs.push((*name_span, qualified.clone()));
+                    }
                     if callable.self_is_mut {
                         self.check_mut_arg(target, "self", &qualified);
                     }
@@ -5556,6 +6576,7 @@ impl TypeChecker {
                 if *op == BinaryOp::Pipe {
                     let mut new_args = vec![CallArg {
                         name: None,
+                        name_span: None,
                         value: (**lhs).clone(),
                     }];
                     return match &rhs.kind {

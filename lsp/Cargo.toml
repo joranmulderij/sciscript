@@ -4,7 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+sciscript-ast.workspace = true
 sciscript-driver.workspace = true
+sciscript-parser.workspace = true
 sciscript-span.workspace = true
 sciscript-diag.workspace = true
 sciscript-ty.workspace = true

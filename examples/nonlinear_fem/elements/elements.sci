@@ -1,93 +1,44 @@
-// Unified ElementBehavior abstraction dispatching to beam and truss element modules.
+// Enum-based ElementBehavior abstraction dispatching to beam and truss element modules.
 
 use beam_elements
 use truss_elements
 
-pub const KIND_RIGID_BEAM: int = 0
-pub const KIND_RECT_RIGID_BEAM: int = 1
-pub const KIND_RECT_FLEX_BEAM: int = 2
-pub const KIND_RIGID_TRUSS: int = 3
-pub const KIND_PHYSICAL_RIGID_TRUSS: int = 4
-pub const KIND_FLEX_TRUSS: int = 5
+/// Section metadata attached to an `ElementOutput` for stress and gradient post-processing.
+pub enum ElementSection {
+    /// Element without physical section properties (no stress output).
+    NoSection
+    /// Rectangular beam cross-section (`width`, `height`).
+    RectBeam(width: float, height: float)
+    /// Truss cross-sectional area (`A`).
+    Truss(A: float)
+}
 
-/// Polymorphic element behavior supporting all beam and truss formulations:
-/// - `ElementBehavior.rigid_beam()`
-/// - `ElementBehavior.rect_rigid_beam(width, height, density)`
-/// - `ElementBehavior.rect_flex_beam(E, G, width, height, density)`
-/// - `ElementBehavior.rigid_truss()`
-/// - `ElementBehavior.physical_rigid_truss(A, density)`
-/// - `ElementBehavior.flex_truss(E, A, density)`
-pub struct ElementBehavior {
-    pub kind: int
-    pub E: float = 0.0
-    pub G: float = 0.0
-    pub width: float = 0.0
-    pub height: float = 0.0
-    pub A: float = 0.0
-    pub density: float = 0.0
+/// Polymorphic element behavior supporting all beam and truss formulations,
+/// with each variant storing only the properties required by that element type.
+pub enum ElementBehavior {
+    /// Rigid beam element behavior without mass or stress calculations.
+    RigidBeam
+    /// Rigid beam element behavior with rectangular cross-section and density.
+    RectRigidBeam(width: float, height: float, density: float)
+    /// Flexible Timoshenko beam element behavior with rectangular cross-section.
+    RectFlexBeam(E: float, G: float, width: float, height: float, density: float)
+    /// Rigid truss element behavior without mass or stress calculations.
+    RigidTruss
+    /// Rigid truss element behavior with cross-sectional area `A` and density.
+    PhysicalRigidTruss(A: float, density: float)
+    /// Flexible axial truss element behavior.
+    FlexTruss(E: float, A: float, density: float)
 }
 
 impl ElementBehavior {
-    /// Rigid beam element behavior without mass or stress calculations.
-    pub fn rigid_beam() -> Self {
-        ElementBehavior { kind: KIND_RIGID_BEAM }
-    }
-
-    /// Rigid beam element behavior with rectangular cross-section and density.
-    pub fn rect_rigid_beam(width: float, height: float, density: float) -> Self {
-        assert width > 0.0 && height > 0.0, "Section width and height must be positive."
-        ElementBehavior {
-            kind: KIND_RECT_RIGID_BEAM,
-            width: width,
-            height: height,
-            density: density,
-        }
-    }
-
-    /// Flexible Timoshenko beam element behavior with rectangular cross-section.
-    pub fn rect_flex_beam(E: float, G: float, width: float, height: float, density: float) -> Self {
-        assert width > 0.0 && height > 0.0, "Section width and height must be positive."
-        ElementBehavior {
-            kind: KIND_RECT_FLEX_BEAM,
-            E: E,
-            G: G,
-            width: width,
-            height: height,
-            density: density,
-        }
-    }
-
-    /// Rigid truss element behavior without mass or stress calculations.
-    pub fn rigid_truss() -> Self {
-        ElementBehavior { kind: KIND_RIGID_TRUSS }
-    }
-
-    /// Rigid truss element behavior with cross-sectional area `A` and density.
-    pub fn physical_rigid_truss(A: float, density: float) -> Self {
-        assert A > 0.0, "Cross-sectional area A must be positive."
-        ElementBehavior {
-            kind: KIND_PHYSICAL_RIGID_TRUSS,
-            A: A,
-            density: density,
-        }
-    }
-
-    /// Flexible axial truss element behavior.
-    pub fn flex_truss(E: float, A: float, density: float) -> Self {
-        assert A > 0.0, "Cross-sectional area A must be positive."
-        ElementBehavior {
-            kind: KIND_FLEX_TRUSS,
-            E: E,
-            A: A,
-            density: density,
-        }
-    }
-
     /// Returns `true` for beam elements (3 generalized strains).
     pub fn is_beam(self) -> bool {
-        self.kind == KIND_RIGID_BEAM
-            || self.kind == KIND_RECT_RIGID_BEAM
-            || self.kind == KIND_RECT_FLEX_BEAM
+        match self {
+            RigidBeam => true
+            RectRigidBeam(_, _, _) => true
+            RectFlexBeam(_, _, _, _, _) => true
+            _ => false
+        }
     }
 
     /// Returns `true` for truss elements (1 generalized strain).
@@ -95,93 +46,74 @@ impl ElementBehavior {
         !self.is_beam()
     }
 
+    /// Returns the section descriptor used by `ElementOutput` for stress calculations.
+    pub fn section(self) -> ElementSection {
+        match self {
+            RectRigidBeam(width, height, _) => ElementSection.RectBeam(width, height)
+            RectFlexBeam(_, _, width, height, _) => ElementSection.RectBeam(width, height)
+            PhysicalRigidTruss(A, _) => ElementSection.Truss(A)
+            FlexTruss(_, A, _) => ElementSection.Truss(A)
+            _ => ElementSection.NoSection
+        }
+    }
+
     /// Returns a boolean mask indicating which generalized strains are free (`true`)
     /// vs prescribed (`false`).
     pub fn free_generalized_strains(self) -> Vec<bool, ?> {
-        if self.kind == KIND_RECT_FLEX_BEAM {
-            return [true, true, true]
+        match self {
+            RectFlexBeam(_, _, _, _, _) => [true, true, true]
+            RigidBeam => [false, false, false]
+            RectRigidBeam(_, _, _) => [false, false, false]
+            FlexTruss(_, _, _) => [true]
+            RigidTruss => [false]
+            PhysicalRigidTruss(_, _) => [false]
         }
-        if self.kind == KIND_RIGID_BEAM || self.kind == KIND_RECT_RIGID_BEAM {
-            return [false, false, false]
-        }
-        if self.kind == KIND_FLEX_TRUSS {
-            return [true]
-        }
-        [false]
     }
 
     /// Returns the elemental stiffness matrix `S_e` for initial length `L0`.
     pub fn stiffness_matrix(self, L0: float) -> Mat<float, ?, ?> {
-        if self.kind == KIND_RECT_FLEX_BEAM {
-            return beam_elements.rect_flex_beam_stiffness_matrix(
-                self.E,
-                self.G,
-                self.width,
-                self.height,
-                L0,
-            )
+        match self {
+            RectFlexBeam(E, G, width, height, _) => beam_elements.rect_flex_beam_stiffness_matrix(E, G, width, height, L0)
+            RigidBeam => beam_elements.rigid_beam_stiffness_matrix(L0)
+            RectRigidBeam(_, _, _) => beam_elements.rigid_beam_stiffness_matrix(L0)
+            FlexTruss(E, A, _) => truss_elements.flex_truss_stiffness_matrix(E, A, L0)
+            RigidTruss => truss_elements.rigid_truss_stiffness_matrix(L0)
+            PhysicalRigidTruss(_, _) => truss_elements.rigid_truss_stiffness_matrix(L0)
         }
-        if self.kind == KIND_RIGID_BEAM || self.kind == KIND_RECT_RIGID_BEAM {
-            return beam_elements.rigid_beam_stiffness_matrix(L0)
-        }
-        if self.kind == KIND_FLEX_TRUSS {
-            return truss_elements.flex_truss_stiffness_matrix(self.E, self.A, L0)
-        }
-        truss_elements.rigid_truss_stiffness_matrix(L0)
     }
 
     /// Returns `(has_derivative, dS_e / d(parameter))` for initial length `L0`.
     pub fn stiffness_matrix_derivative(self, L0: float, parameter: str) -> (bool, Mat<float, ?, ?>) {
-        if self.kind == KIND_RECT_FLEX_BEAM {
-            return beam_elements.rect_flex_beam_stiffness_matrix_derivative(
-                self.E,
-                self.G,
-                self.width,
-                self.height,
-                L0,
-                parameter,
-            )
+        match self {
+            RectFlexBeam(E, G, width, height, _) => beam_elements.rect_flex_beam_stiffness_matrix_derivative(E, G, width, height, L0, parameter)
+            FlexTruss(E, A, _) => truss_elements.flex_truss_stiffness_matrix_derivative(E, A, L0, parameter)
+            RigidBeam => (false, zeros(3, 3))
+            RectRigidBeam(_, _, _) => (false, zeros(3, 3))
+            RigidTruss => (false, zeros(1, 1))
+            PhysicalRigidTruss(_, _) => (false, zeros(1, 1))
         }
-        if self.kind == KIND_FLEX_TRUSS {
-            return truss_elements.flex_truss_stiffness_matrix_derivative(
-                self.E,
-                self.A,
-                L0,
-                parameter,
-            )
-        }
-        if self.is_beam() {
-            return (false, zeros(3, 3))
-        }
-        (false, zeros(1, 1))
     }
 
     /// Returns the element mass for initial length `L0`.
     pub fn mass(self, L0: float) -> float {
-        if self.kind == KIND_RECT_RIGID_BEAM || self.kind == KIND_RECT_FLEX_BEAM {
-            return beam_elements.rect_beam_mass(self.width, self.height, self.density, L0)
+        match self {
+            RectRigidBeam(width, height, density) => beam_elements.rect_beam_mass(width, height, density, L0)
+            RectFlexBeam(_, _, width, height, density) => beam_elements.rect_beam_mass(width, height, density, L0)
+            PhysicalRigidTruss(A, density) => truss_elements.truss_mass(A, density, L0)
+            FlexTruss(_, A, density) => truss_elements.truss_mass(A, density, L0)
+            _ => 0.0
         }
-        if self.kind == KIND_PHYSICAL_RIGID_TRUSS || self.kind == KIND_FLEX_TRUSS {
-            return truss_elements.truss_mass(self.A, self.density, L0)
-        }
-        0.0
     }
 
     /// Returns the partial derivative `dm / d(parameter)` for initial length `L0`.
     pub fn mass_derivative(self, L0: float, parameter: str) -> float {
-        if self.kind == KIND_RECT_RIGID_BEAM || self.kind == KIND_RECT_FLEX_BEAM {
-            return beam_elements.rect_beam_mass_derivative(
-                self.width,
-                self.height,
-                self.density,
-                L0,
-                parameter,
-            )
+        match self {
+            RectRigidBeam(width, height, density) => beam_elements.rect_beam_mass_derivative(width, height, density, L0, parameter)
+            RectFlexBeam(_, _, width, height, density) => beam_elements.rect_beam_mass_derivative(width, height, density, L0, parameter)
+            PhysicalRigidTruss(A, density) => truss_elements.truss_mass_derivative(A, density, L0, parameter)
+            FlexTruss(_, A, density) => truss_elements.truss_mass_derivative(A, density, L0, parameter)
+            _ => 0.0
         }
-        if self.kind == KIND_PHYSICAL_RIGID_TRUSS || self.kind == KIND_FLEX_TRUSS {
-            return truss_elements.truss_mass_derivative(self.A, self.density, L0, parameter)
-        }
-        0.0
     }
 
     /// Computes element generalized strains `De` and Jacobian `De_x`.

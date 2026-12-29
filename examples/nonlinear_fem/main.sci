@@ -12,7 +12,7 @@ fn main() {
     let E = 210.0e9
     let nu = 0.3
     let G = E / (2.0 * (1.0 + nu))
-    let beam = ElementBehavior.rect_flex_beam(
+    let beam = ElementBehavior.RectFlexBeam(
         E: E,
         G: G,
         width: 0.02,

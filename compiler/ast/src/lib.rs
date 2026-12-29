@@ -1,6 +1,7 @@
 //! Typed Abstract Syntax Tree for SciScript.
 
 use sciscript_span::Span;
+use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
 pub struct Program {
@@ -20,6 +21,8 @@ pub struct PackageSource {
     pub name: String,
     /// Optional module-level documentation comment.
     pub doc: Option<String>,
+    /// Filesystem path of the package `.sci` file when loaded from disk (None for embedded stdlib).
+    pub source_path: Option<PathBuf>,
     /// Parsed AST of the package `.sci` file.
     pub program: Program,
 }
@@ -77,8 +80,11 @@ pub struct ExternTypeDecl {
 #[derive(Clone, Debug)]
 pub struct UseDecl {
     pub path: Vec<String>,
+    pub path_spans: Vec<Span>,
     pub alias: Option<String>,
+    pub alias_span: Option<Span>,
     pub imports: Option<Vec<String>>,
+    pub import_spans: Vec<Span>,
 }
 
 #[derive(Clone, Debug)]
@@ -141,7 +147,9 @@ pub struct StructDecl {
 
 #[derive(Clone, Debug)]
 pub struct EnumVariant {
+    pub doc: Option<String>,
     pub name: String,
+    pub name_span: Span,
     pub fields: Vec<(Option<String>, TypeExpr)>,
     pub span: Span,
 }
@@ -300,6 +308,7 @@ pub enum Pattern {
     Tuple(Vec<Pattern>, Span),
     Variant {
         name: String,
+        name_span: Span,
         args: Vec<Pattern>,
         span: Span,
     },
@@ -373,6 +382,7 @@ pub enum AssignOp {
 #[derive(Clone, Debug)]
 pub struct CallArg {
     pub name: Option<String>,
+    pub name_span: Option<Span>,
     pub value: Expr,
 }
 
@@ -480,7 +490,9 @@ pub enum ExprKind {
     },
     StructInit {
         path: Vec<String>,
+        path_spans: Vec<Span>,
         fields: Vec<(String, Expr)>,
+        field_spans: Vec<Span>,
     },
     Range {
         start: Box<Expr>,

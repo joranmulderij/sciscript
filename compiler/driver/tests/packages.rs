@@ -193,3 +193,83 @@ fn main() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn enums_variants_match_and_impl_work_across_modules() {
+    let dir = std::env::temp_dir().join(format!(
+        "sciscript_pkg_enums_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    std::fs::write(
+        dir.join("shapes.sci"),
+        r#"
+pub enum Shape {
+    Point
+    Circle(r: float)
+    Rect(w: float, h: float)
+}
+
+impl Shape {
+    pub fn area(self) -> float {
+        match self {
+            Shape.Point => 0.0
+            Shape.Circle(r) => PI * r * r
+            Shape.Rect(w, h) => w * h
+        }
+    }
+
+    pub fn dims(self) -> Vec<float, ?> {
+        match self {
+            Point => []
+            Circle(r) => [r]
+            Rect(w, h) => [w, h]
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let main_file = dir.join("main.sci");
+    let main_src = r#"
+use shapes
+use shapes.{Shape}
+
+fn main() {
+    let p = Shape.Point
+    let c = Shape.Circle(r: 2.0)
+    let r = shapes.Shape.Rect(3.0, 4.0)
+    let all = [p, c, r]
+
+    assert abs(all[0].area() - 0.0) < 1e-12
+    assert abs(all[1].area() - 4.0 * PI) < 1e-12
+    assert abs(all[2].area() - 12.0) < 1e-12
+    assert all[0].dims().len() == 0
+    assert all[1].dims().len() == 1
+    assert all[2].dims().len() == 2
+
+    let label = match all[2] {
+        Shape.Point => "pt"
+        Shape.Circle(_) => "circ"
+        Shape.Rect(w, h) if w < h => "tall"
+        Shape.Rect(_, _) => "wide"
+    }
+    assert label == "tall"
+}
+"#;
+    std::fs::write(&main_file, main_src).unwrap();
+
+    let res = check_source(&main_file.display().to_string(), main_src);
+    assert!(
+        !res.diags.has_errors(),
+        "unexpected errors:\n{}",
+        res.diags.render_all(&res.sources)
+    );
+    run_source(&main_file.display().to_string(), main_src)
+        .expect("cross-module enums, variants, impls, and match should execute cleanly");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

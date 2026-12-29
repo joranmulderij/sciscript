@@ -1,9 +1,13 @@
 use packages.counter
-use fkj
+use packages.counter.Counter
 
 struct A {
     pub a: float
     pub b: float = 2
+}
+
+enum En {
+    A(f: int)
 }
 
 fn main() {
@@ -18,6 +22,9 @@ fn main() {
 
     let a = A { a: 2 }
     print(a)
+
+    let e = En.A(2)
+    print(e)
 }
 
 fn function(mut a: Vec<float, 1>) {

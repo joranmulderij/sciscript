@@ -60,6 +60,7 @@ fn parse_all_stdlib_packages() -> Vec<PackageSource> {
                 path: path.iter().map(|s| (*s).to_string()).collect(),
                 name: path.last().unwrap().to_string(),
                 doc: None,
+                source_path: None,
                 program,
             }
         })
@@ -297,6 +298,7 @@ fn packages_for_sci_file(
                 path: mod_path,
                 name,
                 doc: None,
+                source_path: Some(file_path),
                 program,
             });
             if !child_uses.is_empty() {

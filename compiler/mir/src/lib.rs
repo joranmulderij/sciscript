@@ -619,6 +619,8 @@ pub fn lower_program_with_packages_checked(
                     if let TypeKind::Path { name: tname, .. } = &imp.target_ty.kind {
                         let self_ty = if checked.structs.contains_key(tname) {
                             Ty::Struct(tname.clone())
+                        } else if checked.enums.contains_key(tname) {
+                            Ty::Enum(tname.clone())
                         } else {
                             Ty::Handle(tname.clone())
                         };
@@ -665,6 +667,8 @@ pub fn lower_program_with_packages_checked(
                 if let TypeKind::Path { name: tname, .. } = &imp.target_ty.kind {
                     let self_ty = if checked.structs.contains_key(tname) {
                         Ty::Struct(tname.clone())
+                    } else if checked.enums.contains_key(tname) {
+                        Ty::Enum(tname.clone())
                     } else {
                         Ty::Handle(tname.clone())
                     };
@@ -793,6 +797,8 @@ fn resolve_ast_ty_for_mir(ty: &TypeExpr, checked: &CheckedProgram) -> Ty {
                 let canonical = other.rsplit('.').next().unwrap_or(other);
                 if checked.structs.contains_key(canonical) {
                     Ty::Struct(canonical.to_string())
+                } else if checked.enums.contains_key(canonical) {
+                    Ty::Enum(canonical.to_string())
                 } else {
                     Ty::Handle(canonical.to_string())
                 }
@@ -874,6 +880,7 @@ impl<'a> LowerCtx<'a> {
             Ty::Fn { .. } => MirTy::RawPtr,
             Ty::Handle(name) => {
                 if self.checked.structs.contains_key(name)
+                    || self.checked.enums.contains_key(name)
                     || self
                         .checked
                         .extern_types
@@ -1644,7 +1651,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             } => self.lower_set_builder(body, generators, filter.as_deref(), inferred_ty),
             ExprKind::Index { target, indices } => self.lower_index(target, indices, inferred_ty),
             ExprKind::Field { target, name, .. } => self.lower_field(target, name, inferred_ty),
-            ExprKind::StructInit { path, fields } => {
+            ExprKind::StructInit { path, fields, .. } => {
                 // Store struct fields in declaration order inside a typed `SciTuple` container
                 // so scalars, vectors, matrices, strings, nested structs, and handles are all
                 // reference-counted and support shallow `copy` / recursive `deepcopy`.
@@ -1865,53 +1872,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     let body_bb = self.new_block();
                     let next_bb = self.new_block();
 
-                    let pat_ok = match &arm.pat {
-                        Pattern::Wildcard(_) | Pattern::Ident(_, _) => None,
-                        Pattern::IntLit(n, _) => {
-                            let lit = self.new_local(MirTy::I64);
-                            self.emit(MirInst::ConstInt { dst: lit, val: *n });
-                            let eq = self.new_local(MirTy::Bool);
-                            self.emit(MirInst::Binary {
-                                dst: eq,
-                                op: MirBinOp::IEq,
-                                lhs: scrut_val,
-                                rhs: lit,
-                            });
-                            Some(eq)
-                        }
-                        Pattern::BoolLit(b, _) => {
-                            let lit = self.new_local(MirTy::Bool);
-                            self.emit(MirInst::ConstBool { dst: lit, val: *b });
-                            let eq = self.new_local(MirTy::Bool);
-                            self.emit(MirInst::Binary {
-                                dst: eq,
-                                op: MirBinOp::IEq,
-                                lhs: scrut_val,
-                                rhs: lit,
-                            });
-                            Some(eq)
-                        }
-                        Pattern::StrLit(s, _) => {
-                            let str_id = self.ctx.intern_str(s.clone());
-                            let lit = self.new_local(MirTy::Ptr);
-                            self.emit(MirInst::RuntimeCallWithStr {
-                                dst: Some(lit),
-                                symbol: "sci_str_new".into(),
-                                prefix_args: Vec::new(),
-                                str_id,
-                                ret_ty: MirTy::Ptr,
-                            });
-                            let eq = self.new_local(MirTy::Bool);
-                            self.emit(MirInst::RuntimeCall {
-                                dst: Some(eq),
-                                symbol: "sci_str_eq".into(),
-                                args: vec![scrut_val, lit],
-                                ret_ty: MirTy::Bool,
-                            });
-                            Some(eq)
-                        }
-                        _ => None,
-                    };
+                    let pat_ok = self.emit_pat_cond(&arm.pat, scrut_val, &scrut_ty);
 
                     if let Some(cond) = pat_ok {
                         let guard_bb = if arm.guard.is_some() {
@@ -2150,6 +2111,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         if op == BinaryOp::Pipe {
             let mut new_args = vec![CallArg {
                 name: None,
+                name_span: None,
                 value: lhs.clone(),
             }];
             return match &rhs.kind {
@@ -3553,6 +3515,44 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             }
         }
 
+        // Unit enum variant (`ElementBehavior.RigidBeam` or `elements.ElementBehavior.RigidBeam`)
+        if let Some(ename) = self.extract_enum_type_target(target) {
+            if let Some(vinfo) = self
+                .ctx
+                .checked
+                .enums
+                .get(&ename)
+                .and_then(|e| e.variants.get(name))
+                .cloned()
+            {
+                if vinfo.fields.is_empty() {
+                    let len_loc = self.new_local(MirTy::I64);
+                    self.emit(MirInst::ConstInt { dst: len_loc, val: 1 });
+                    let ptr = self.new_local(MirTy::Ptr);
+                    self.emit(MirInst::RuntimeCall {
+                        dst: Some(ptr),
+                        symbol: "sci_tuple_new".into(),
+                        args: vec![len_loc],
+                        ret_ty: MirTy::Ptr,
+                    });
+                    let z = self.new_local(MirTy::I64);
+                    self.emit(MirInst::ConstInt { dst: z, val: 0 });
+                    let tag = self.new_local(MirTy::I64);
+                    self.emit(MirInst::ConstInt {
+                        dst: tag,
+                        val: vinfo.index as i64,
+                    });
+                    self.emit(MirInst::RuntimeCall {
+                        dst: None,
+                        symbol: "sci_tuple_set_i64".into(),
+                        args: vec![ptr, z, tag],
+                        ret_ty: MirTy::Void,
+                    });
+                    return Some((ptr, Ty::Enum(ename)));
+                }
+            }
+        }
+
         let (ptr, ty) = self.lower_expr(target)?;
         match &ty {
             Ty::Struct(sname) => {
@@ -4033,6 +4033,84 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 }
             }
 
+            // Enum payload variant constructor (`ElementBehavior.RectFlexBeam(...)` or `mod.Enum.Var(...)`)
+            if let Some(ename) = self.extract_enum_type_target(target) {
+                if let Some(vinfo) = self
+                    .ctx
+                    .checked
+                    .enums
+                    .get(&ename)
+                    .and_then(|e| e.variants.get(name))
+                    .cloned()
+                {
+                    let total_len = (1 + vinfo.fields.len()) as i64;
+                    let len_loc = self.new_local(MirTy::I64);
+                    self.emit(MirInst::ConstInt {
+                        dst: len_loc,
+                        val: total_len,
+                    });
+                    let ptr = self.new_local(MirTy::Ptr);
+                    self.emit(MirInst::RuntimeCall {
+                        dst: Some(ptr),
+                        symbol: "sci_tuple_new".into(),
+                        args: vec![len_loc],
+                        ret_ty: MirTy::Ptr,
+                    });
+                    let z = self.new_local(MirTy::I64);
+                    self.emit(MirInst::ConstInt { dst: z, val: 0 });
+                    let tag = self.new_local(MirTy::I64);
+                    self.emit(MirInst::ConstInt {
+                        dst: tag,
+                        val: vinfo.index as i64,
+                    });
+                    self.emit(MirInst::RuntimeCall {
+                        dst: None,
+                        symbol: "sci_tuple_set_i64".into(),
+                        args: vec![ptr, z, tag],
+                        ret_ty: MirTy::Void,
+                    });
+                    for (idx, (opt_fname, fty)) in vinfo.fields.iter().enumerate() {
+                        let arg_expr = opt_fname
+                            .as_deref()
+                            .and_then(|fnm| {
+                                args.iter()
+                                    .find(|a| a.name.as_deref() == Some(fnm))
+                                    .map(|a| &a.value)
+                            })
+                            .or_else(|| args.get(idx).filter(|a| a.name.is_none()).map(|a| &a.value));
+                        if let Some(e) = arg_expr {
+                            if let Some((fval, fval_ty)) = self.lower_expr(e) {
+                                let target_mty = self.ctx.mir_ty_of(fty);
+                                let val_to_store = if target_mty == MirTy::F64 {
+                                    self.ensure_f64(fval, &fval_ty)
+                                } else {
+                                    fval
+                                };
+                                let set_sym = match target_mty {
+                                    MirTy::F64 => "sci_tuple_set_f64",
+                                    MirTy::I64 => "sci_tuple_set_i64",
+                                    MirTy::Bool => "sci_tuple_set_bool",
+                                    MirTy::RawPtr => "sci_tuple_set_raw_ptr",
+                                    _ => "sci_tuple_set_ptr",
+                                };
+                                let iloc = self.new_local(MirTy::I64);
+                                self.emit(MirInst::ConstInt {
+                                    dst: iloc,
+                                    val: (idx + 1) as i64,
+                                });
+                                self.emit(MirInst::RuntimeCall {
+                                    dst: None,
+                                    symbol: set_sym.into(),
+                                    args: vec![ptr, iloc, val_to_store],
+                                    ret_ty: MirTy::Void,
+                                });
+                            }
+                        }
+                    }
+                    return Some((ptr, Ty::Enum(ename)));
+                }
+            }
+
             // Receiver method calls
             let (recv, recv_ty) = self.lower_expr(target)?;
             // 1. Package-defined or user-defined `impl` method calls
@@ -4126,7 +4204,167 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         wrapped
     }
 
+    fn extract_enum_type_target(&self, target: &Expr) -> Option<String> {
+        match &target.kind {
+            ExprKind::Ident(ename)
+                if self.lookup_var(ename).is_none()
+                    && self.ctx.checked.enums.contains_key(ename) =>
+            {
+                Some(ename.clone())
+            }
+            ExprKind::Field {
+                target: inner,
+                name: ename,
+                ..
+            } => {
+                if let ExprKind::Ident(m) = &inner.kind {
+                    if self.resolve_mod_canonical(m).is_some()
+                        && self.ctx.checked.enums.contains_key(ename)
+                    {
+                        return Some(ename.clone());
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_enum_variant_pat<'p>(
+        &self,
+        pat: &'p Pattern,
+        ty: &Ty,
+    ) -> Option<(sciscript_ty::EnumVariantInfo, &'p [Pattern])> {
+        let Ty::Enum(ename) = ty else {
+            return None;
+        };
+        let einfo = self.ctx.checked.enums.get(ename)?;
+        match pat {
+            Pattern::Variant { name, args, .. } => {
+                let vname = name.rsplit('.').next().unwrap_or(name.as_str());
+                einfo
+                    .variants
+                    .get(vname)
+                    .map(|v| (v.clone(), args.as_slice()))
+            }
+            Pattern::Ident(name, _) => {
+                let vname = name.rsplit('.').next().unwrap_or(name.as_str());
+                if name.contains('.') || einfo.variants.contains_key(vname) {
+                    einfo.variants.get(vname).map(|v| (v.clone(), &[][..]))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn emit_pat_cond(&mut self, pat: &Pattern, val: LocalId, ty: &Ty) -> Option<LocalId> {
+        if let Some((vinfo, _)) = self.resolve_enum_variant_pat(pat, ty) {
+            let z = self.new_local(MirTy::I64);
+            self.emit(MirInst::ConstInt { dst: z, val: 0 });
+            let tag = self.new_local(MirTy::I64);
+            self.emit(MirInst::RuntimeCall {
+                dst: Some(tag),
+                symbol: "sci_tuple_get_i64".into(),
+                args: vec![val, z],
+                ret_ty: MirTy::I64,
+            });
+            let expected = self.new_local(MirTy::I64);
+            self.emit(MirInst::ConstInt {
+                dst: expected,
+                val: vinfo.index as i64,
+            });
+            let eq = self.new_local(MirTy::Bool);
+            self.emit(MirInst::Binary {
+                dst: eq,
+                op: MirBinOp::IEq,
+                lhs: tag,
+                rhs: expected,
+            });
+            return Some(eq);
+        }
+        match pat {
+            Pattern::Wildcard(_) | Pattern::Ident(_, _) => None,
+            Pattern::IntLit(n, _) => {
+                let lit = self.new_local(MirTy::I64);
+                self.emit(MirInst::ConstInt { dst: lit, val: *n });
+                let eq = self.new_local(MirTy::Bool);
+                self.emit(MirInst::Binary {
+                    dst: eq,
+                    op: MirBinOp::IEq,
+                    lhs: val,
+                    rhs: lit,
+                });
+                Some(eq)
+            }
+            Pattern::BoolLit(b, _) => {
+                let lit = self.new_local(MirTy::Bool);
+                self.emit(MirInst::ConstBool { dst: lit, val: *b });
+                let eq = self.new_local(MirTy::Bool);
+                self.emit(MirInst::Binary {
+                    dst: eq,
+                    op: MirBinOp::IEq,
+                    lhs: val,
+                    rhs: lit,
+                });
+                Some(eq)
+            }
+            Pattern::StrLit(s, _) => {
+                let str_id = self.ctx.intern_str(s.clone());
+                let lit = self.new_local(MirTy::Ptr);
+                self.emit(MirInst::RuntimeCallWithStr {
+                    dst: Some(lit),
+                    symbol: "sci_str_new".into(),
+                    prefix_args: Vec::new(),
+                    str_id,
+                    ret_ty: MirTy::Ptr,
+                });
+                let eq = self.new_local(MirTy::Bool);
+                self.emit(MirInst::RuntimeCall {
+                    dst: Some(eq),
+                    symbol: "sci_str_eq".into(),
+                    args: vec![val, lit],
+                    ret_ty: MirTy::Bool,
+                });
+                Some(eq)
+            }
+            _ => None,
+        }
+    }
+
     fn bind_pattern(&mut self, pat: &Pattern, val: LocalId, ty: Ty) {
+        if let Some((vinfo, subpats)) = self.resolve_enum_variant_pat(pat, &ty) {
+            for (i, subpat) in subpats.iter().enumerate() {
+                let ety = vinfo
+                    .fields
+                    .get(i)
+                    .map(|(_, t)| t.clone())
+                    .unwrap_or_else(Ty::float_dimless);
+                let mty = self.ctx.mir_ty_of(&ety);
+                let get_sym = match mty {
+                    MirTy::F64 => "sci_tuple_get_f64",
+                    MirTy::I64 => "sci_tuple_get_i64",
+                    MirTy::Bool => "sci_tuple_get_bool",
+                    MirTy::RawPtr => "sci_tuple_get_raw_ptr",
+                    _ => "sci_tuple_get_ptr",
+                };
+                let iloc = self.new_local(MirTy::I64);
+                self.emit(MirInst::ConstInt {
+                    dst: iloc,
+                    val: (i + 1) as i64,
+                });
+                let dst = self.new_local(mty);
+                self.emit(MirInst::RuntimeCall {
+                    dst: Some(dst),
+                    symbol: get_sym.into(),
+                    args: vec![val, iloc],
+                    ret_ty: mty,
+                });
+                self.bind_pattern(subpat, dst, ety);
+            }
+            return;
+        }
         match pat {
             Pattern::Ident(name, _) => {
                 // Always allocate a dedicated local slot for each binding so rebinding another

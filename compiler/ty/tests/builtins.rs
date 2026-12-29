@@ -30,6 +30,7 @@ fn checked_with_packages(src: &str, pkg_sources: &[(&[&str], &str)]) -> CheckedP
                 path: path.iter().map(|s| (*s).to_string()).collect(),
                 name: path.last().unwrap().to_string(),
                 doc: if doc.is_empty() { None } else { Some(doc) },
+                source_path: None,
                 program,
             }
         })

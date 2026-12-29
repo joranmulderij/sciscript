@@ -95,7 +95,7 @@ impl Solver {
         var node_ids = [-1 | _ in 0..nnodes]
         var model_node_to_solver_node = [-1 | _ in 0..n_model_nodes]
 
-        let dummy_behavior = ElementBehavior.rigid_truss()
+        let dummy_behavior = ElementBehavior.RigidTruss
         var element_behaviors = [dummy_behavior | _ in 0..ne]
         var enodes1 = [0 | _ in 0..ne]
         var enodes2 = [0 | _ in 0..ne]
@@ -133,7 +133,7 @@ impl Solver {
 
                 enodes1[e_cursor] = last_idx
                 enodes2[e_cursor] = mid_idx
-                element_behaviors[e_cursor] = copy(el_behavior)
+                element_behaviors[e_cursor] = el_behavior
                 e_cursor += 1
                 last_idx = mid_idx
             }
@@ -148,7 +148,7 @@ impl Solver {
             let n2_idx = model_node_to_solver_node[m2]
             enodes1[e_cursor] = last_idx
             enodes2[e_cursor] = n2_idx
-            element_behaviors[e_cursor] = copy(el_behavior)
+            element_behaviors[e_cursor] = el_behavior
             e_cursor += 1
         }
 
@@ -331,7 +331,6 @@ impl Solver {
             beta0: 0.0,
             epsilon: zeros(0),
             sigma: zeros(0),
-            kind: 0,
         }
         var element_outputs = [dummy_el | _ in 0..self.ne]
         for i in 0..self.ne {
@@ -355,10 +354,7 @@ impl Solver {
                 beta0: self.beta0[i],
                 epsilon: epsilon_e,
                 sigma: sigma_e,
-                kind: beh.kind,
-                width: beh.width,
-                height: beh.height,
-                A: beh.A,
+                section: beh.section(),
             }
         }
 
