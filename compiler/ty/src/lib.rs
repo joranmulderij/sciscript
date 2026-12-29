@@ -425,6 +425,8 @@ pub struct CheckedProgram {
     pub units: UnitRegistry,
     pub expr_types: IndexMap<(u32, u32), Ty>,
     pub unit_scales: IndexMap<(u32, u32), UnitScale>,
+    pub pkg_expr_types: IndexMap<String, IndexMap<(u32, u32), Ty>>,
+    pub pkg_unit_scales: IndexMap<String, IndexMap<(u32, u32), UnitScale>>,
     pub symbols: Vec<SymbolDef>,
     pub refs: Vec<SymbolRef>,
     pub inlay_hints: Vec<InlayHintInfo>,
@@ -505,6 +507,8 @@ pub fn check_with_packages(
         units: tc.units,
         expr_types: tc.expr_types,
         unit_scales: tc.unit_scales,
+        pkg_expr_types: tc.pkg_expr_types,
+        pkg_unit_scales: tc.pkg_unit_scales,
         symbols: tc.symbols,
         refs: tc.refs,
         inlay_hints: tc.inlay_hints,
@@ -536,6 +540,8 @@ struct TypeChecker {
     visible_modules: IndexMap<String, String>,
     /// Types visible in the current program's scope (std.* prelude + `use` imports).
     visible_extern_types: IndexMap<String, String>,
+    /// Struct types visible in the current program's bare lexical scope.
+    visible_structs: IndexMap<String, String>,
     /// Explicit aliases created via `use a.b as alias`.
     module_aliases: IndexMap<String, String>,
     functions: IndexMap<String, FnInfo>,
@@ -544,6 +550,9 @@ struct TypeChecker {
     scopes: Vec<IndexMap<String, VarBinding>>,
     expr_types: IndexMap<(u32, u32), Ty>,
     unit_scales: IndexMap<(u32, u32), UnitScale>,
+    pkg_expr_types: IndexMap<String, IndexMap<(u32, u32), Ty>>,
+    pkg_unit_scales: IndexMap<String, IndexMap<(u32, u32), UnitScale>>,
+    active_pkg: Option<String>,
     symbols: Vec<SymbolDef>,
     refs: Vec<SymbolRef>,
     inlay_hints: Vec<InlayHintInfo>,
@@ -578,6 +587,7 @@ impl TypeChecker {
             modules: IndexMap::new(),
             visible_modules: IndexMap::new(),
             visible_extern_types: IndexMap::new(),
+            visible_structs: IndexMap::new(),
             module_aliases: IndexMap::new(),
             functions: IndexMap::new(),
             consts: IndexMap::new(),
@@ -585,6 +595,9 @@ impl TypeChecker {
             scopes: vec![IndexMap::new()],
             expr_types: IndexMap::new(),
             unit_scales: IndexMap::new(),
+            pkg_expr_types: IndexMap::new(),
+            pkg_unit_scales: IndexMap::new(),
+            active_pkg: None,
             symbols: Vec::new(),
             refs: Vec::new(),
             inlay_hints: Vec::new(),
@@ -781,16 +794,44 @@ impl TypeChecker {
     /// Load parsed SciScript packages (e.g., `std.*` and any user packages) without
     /// hardcoding any package names, types, or functions in the type checker.
     fn load_packages(&mut self, packages: &[PackageSource]) {
-        // Pass A: register all package types and modules (all packages, including `std.*`,
-        // require explicit `use` imports to enter lexical scope).
+        // Pass A1: register all package module entries, extern type names, and placeholder structs
+        // (all packages, including `std.*`, require explicit `use` imports to enter lexical scope).
         for pkg in packages {
             let mut exported_types = Vec::new();
             for item in &pkg.program.items {
-                if let ItemKind::ExternType(et) = &item.kind {
-                    self.register_extern_type(et, &item.attrs, item.doc.clone(), false);
-                    if item.is_pub {
-                        exported_types.push(et.name.clone());
+                match &item.kind {
+                    ItemKind::ExternType(et) => {
+                        self.register_extern_type(et, &item.attrs, item.doc.clone(), false);
+                        if item.is_pub {
+                            exported_types.push(et.name.clone());
+                        }
                     }
+                    ItemKind::Struct(s) => {
+                        let s_sym = self.alloc_symbol(
+                            s.name.clone(),
+                            SymbolKind::Struct,
+                            Span::DUMMY,
+                            Span::DUMMY,
+                            Ty::Struct(s.name.clone()),
+                            false,
+                            None,
+                        );
+                        self.set_symbol_doc(s_sym, item.doc.clone());
+                        self.structs.insert(
+                            s.name.clone(),
+                            StructInfo {
+                                name: s.name.clone(),
+                                fields: IndexMap::new(),
+                                field_symbols: IndexMap::new(),
+                                required_fields: Vec::new(),
+                                symbol_id: s_sym,
+                            },
+                        );
+                        if item.is_pub {
+                            exported_types.push(s.name.clone());
+                        }
+                    }
+                    _ => {}
                 }
             }
             let mod_info = ModuleDefInfo {
@@ -804,17 +845,149 @@ impl TypeChecker {
             self.modules.insert(pkg.name.clone(), mod_info);
         }
 
+        // Pass A2: resolve package `type` aliases and `struct` field types (with each package's
+        // own `use` imports and local types visible).
+        for pkg in packages {
+            let prev_vis_mods = self.visible_modules.clone();
+            let prev_vis_ext = self.visible_extern_types.clone();
+            let prev_vis_structs = self.visible_structs.clone();
+            let prev_mod_aliases = self.module_aliases.clone();
+            let prev_type_aliases = self.type_aliases.clone();
+            let prev_diags = std::mem::take(&mut self.diags);
+            let prev_refs = std::mem::take(&mut self.refs);
+            let prev_brefs = std::mem::take(&mut self.builtin_refs);
+
+            for item in &pkg.program.items {
+                match &item.kind {
+                    ItemKind::Use(u) => self.apply_use_item(u, item.span, false),
+                    ItemKind::ExternType(et) => {
+                        self.visible_extern_types
+                            .insert(et.name.clone(), et.name.clone());
+                    }
+                    ItemKind::Struct(s) => {
+                        self.visible_structs
+                            .insert(s.name.clone(), s.name.clone());
+                    }
+                    _ => {}
+                }
+            }
+            for item in &pkg.program.items {
+                if let ItemKind::TypeAlias(a) = &item.kind {
+                    let resolved = self.resolve_type(&a.ty);
+                    let sym = self.alloc_symbol(
+                        a.name.clone(),
+                        SymbolKind::TypeAlias,
+                        Span::DUMMY,
+                        Span::DUMMY,
+                        resolved.clone(),
+                        false,
+                        None,
+                    );
+                    self.type_aliases.insert(a.name.clone(), (resolved, sym));
+                }
+            }
+            for item in &pkg.program.items {
+                if let ItemKind::Struct(s) = &item.kind {
+                    let s_sym = self
+                        .structs
+                        .get(&s.name)
+                        .map(|i| i.symbol_id)
+                        .unwrap_or_else(|| {
+                            self.alloc_symbol(
+                                s.name.clone(),
+                                SymbolKind::Struct,
+                                Span::DUMMY,
+                                Span::DUMMY,
+                                Ty::Struct(s.name.clone()),
+                                false,
+                                None,
+                            )
+                        });
+                    let mut fields = IndexMap::new();
+                    let mut field_symbols = IndexMap::new();
+                    let mut required_fields = Vec::new();
+                    for f in &s.fields {
+                        let fty = self.resolve_type(&f.ty);
+                        let fsym = self.alloc_symbol(
+                            f.name.clone(),
+                            SymbolKind::Field,
+                            Span::DUMMY,
+                            Span::DUMMY,
+                            fty.clone(),
+                            false,
+                            Some(s.name.clone()),
+                        );
+                        self.set_symbol_doc(fsym, f.doc.clone());
+                        if f.default.is_none() {
+                            required_fields.push(f.name.clone());
+                        }
+                        fields.insert(f.name.clone(), fty);
+                        field_symbols.insert(f.name.clone(), fsym);
+                    }
+                    self.structs.insert(
+                        s.name.clone(),
+                        StructInfo {
+                            name: s.name.clone(),
+                            fields,
+                            field_symbols,
+                            required_fields,
+                            symbol_id: s_sym,
+                        },
+                    );
+                }
+            }
+
+            self.visible_modules = prev_vis_mods;
+            self.visible_extern_types = prev_vis_ext;
+            self.visible_structs = prev_vis_structs;
+            self.module_aliases = prev_mod_aliases;
+            self.type_aliases = prev_type_aliases;
+            self.diags = prev_diags;
+            self.refs = prev_refs;
+            self.builtin_refs = prev_brefs;
+        }
+
         // Pass B: register package functions, constants, and `impl` methods.
         for pkg in packages {
             let mut mod_fns = IndexMap::new();
             let mut mod_consts = IndexMap::new();
 
-            // Temporarily make this package's own extern types visible while resolving signatures.
-            let prev_visible_types = self.visible_extern_types.clone();
+            let prev_vis_mods = self.visible_modules.clone();
+            let prev_vis_ext = self.visible_extern_types.clone();
+            let prev_vis_structs = self.visible_structs.clone();
+            let prev_mod_aliases = self.module_aliases.clone();
+            let prev_type_aliases = self.type_aliases.clone();
+            let prev_diags = std::mem::take(&mut self.diags);
+            let prev_refs = std::mem::take(&mut self.refs);
+            let prev_brefs = std::mem::take(&mut self.builtin_refs);
+
             for item in &pkg.program.items {
-                if let ItemKind::ExternType(et) = &item.kind {
-                    self.visible_extern_types
-                        .insert(et.name.clone(), et.name.clone());
+                match &item.kind {
+                    ItemKind::Use(u) => self.apply_use_item(u, item.span, false),
+                    ItemKind::ExternType(et) => {
+                        self.visible_extern_types
+                            .insert(et.name.clone(), et.name.clone());
+                    }
+                    ItemKind::Struct(s) => {
+                        self.visible_structs
+                            .insert(s.name.clone(), s.name.clone());
+                    }
+                    _ => {}
+                }
+            }
+            for item in &pkg.program.items {
+                if let ItemKind::TypeAlias(a) = &item.kind {
+                    let resolved = self.resolve_type(&a.ty);
+                    let sym = self.alloc_symbol(
+                        a.name.clone(),
+                        SymbolKind::TypeAlias,
+                        Span::DUMMY,
+                        Span::DUMMY,
+                        resolved.clone(),
+                        false,
+                        None,
+                    );
+                    self.type_aliases.insert(a.name.clone(), (resolved, sym));
                 }
             }
 
@@ -846,7 +1019,12 @@ impl TypeChecker {
                             TypeKind::Path { name, .. } => name.clone(),
                             _ => continue,
                         };
-                        let prev_self = self.active_self_ty.replace(Ty::Handle(target_name.clone()));
+                        let self_ty = if self.structs.contains_key(&target_name) {
+                            Ty::Struct(target_name.clone())
+                        } else {
+                            Ty::Handle(target_name.clone())
+                        };
+                        let prev_self = self.active_self_ty.replace(self_ty);
                         self.push_generics(&imp.generics);
                         for m in &imp.methods {
                             let callable = self.build_callable_from_fn(m, true, m.doc.clone());
@@ -862,11 +1040,178 @@ impl TypeChecker {
                 }
             }
 
-            self.visible_extern_types = prev_visible_types;
+            self.visible_modules = prev_vis_mods;
+            self.visible_extern_types = prev_vis_ext;
+            self.visible_structs = prev_vis_structs;
+            self.module_aliases = prev_mod_aliases;
+            self.type_aliases = prev_type_aliases;
+            self.diags = prev_diags;
+            self.refs = prev_refs;
+            self.builtin_refs = prev_brefs;
+
             if let Some(m) = self.modules.get_mut(&pkg.name) {
                 m.functions = mod_fns;
                 m.consts = mod_consts;
             }
+        }
+
+        // Pass C: type-check every package's function bodies, `impl` methods, consts, and
+        // struct field defaults into per-package `pkg_expr_types` / `pkg_unit_scales` so
+        // MIR lowering of imported `.sci` packages has exact expression types without span collisions.
+        for pkg in packages {
+            let prev_vis_mods = self.visible_modules.clone();
+            let prev_vis_ext = self.visible_extern_types.clone();
+            let prev_vis_structs = self.visible_structs.clone();
+            let prev_mod_aliases = self.module_aliases.clone();
+            let prev_type_aliases = self.type_aliases.clone();
+            let prev_functions = self.functions.clone();
+            let prev_extern_fns = self.extern_fns.clone();
+            let prev_consts = self.consts.clone();
+            let prev_const_ints = self.const_ints.clone();
+            let prev_diags = std::mem::take(&mut self.diags);
+            let prev_inlay = std::mem::take(&mut self.inlay_hints);
+            let prev_refs = std::mem::take(&mut self.refs);
+            let prev_calls = std::mem::take(&mut self.calls);
+            let prev_brefs = std::mem::take(&mut self.builtin_refs);
+            let prev_str_spans = std::mem::take(&mut self.string_spans);
+            let prev_ad = std::mem::take(&mut self.ad_deriv_requests);
+            let prev_symbols_len = self.symbols.len();
+
+            self.active_pkg = Some(pkg.name.clone());
+
+            for item in &pkg.program.items {
+                match &item.kind {
+                    ItemKind::Use(u) => self.apply_use_item(u, item.span, false),
+                    ItemKind::ExternType(et) => {
+                        self.visible_extern_types
+                            .insert(et.name.clone(), et.name.clone());
+                    }
+                    ItemKind::Struct(s) => {
+                        self.visible_structs
+                            .insert(s.name.clone(), s.name.clone());
+                    }
+                    _ => {}
+                }
+            }
+            for item in &pkg.program.items {
+                if let ItemKind::TypeAlias(a) = &item.kind {
+                    let resolved = self.resolve_type(&a.ty);
+                    let sym = self.alloc_symbol(
+                        a.name.clone(),
+                        SymbolKind::TypeAlias,
+                        Span::DUMMY,
+                        Span::DUMMY,
+                        resolved.clone(),
+                        false,
+                        None,
+                    );
+                    self.type_aliases.insert(a.name.clone(), (resolved, sym));
+                }
+            }
+            for item in &pkg.program.items {
+                match &item.kind {
+                    ItemKind::Fn(f) if !item.attrs.iter().any(|a| a.name == "test") => {
+                        self.push_generics(&f.generics);
+                        let params: Vec<(String, Ty)> = f
+                            .params
+                            .iter()
+                            .map(|p| (p.name.clone(), self.resolve_type(&p.ty)))
+                            .collect();
+                        let param_muts: Vec<bool> = f.params.iter().map(|p| p.is_mut).collect();
+                        let required_params =
+                            f.params.iter().filter(|p| p.default.is_none()).count();
+                        let ret = f
+                            .ret_ty
+                            .as_ref()
+                            .map(|t| self.resolve_type(t))
+                            .unwrap_or(Ty::Unit);
+                        self.pop_generics(&f.generics);
+                        self.functions.insert(
+                            f.name.clone(),
+                            FnInfo {
+                                name: f.name.clone(),
+                                generics: f.generics.clone(),
+                                params,
+                                param_muts,
+                                required_params,
+                                ret,
+                                symbol_id: None,
+                                doc: item.doc.clone(),
+                            },
+                        );
+                    }
+                    ItemKind::ExternFn(ef) => {
+                        let callable = self.build_callable_from_extern_fn(ef, item.doc.clone());
+                        self.extern_fns.insert(ef.name.clone(), callable);
+                    }
+                    ItemKind::Const(c) => {
+                        let ty = self.resolve_type(&c.ty);
+                        if let Some(v) = self.eval_const_int(&c.value) {
+                            self.const_ints.insert(c.name.clone(), v);
+                        }
+                        self.consts.insert(c.name.clone(), (ty, None));
+                    }
+                    _ => {}
+                }
+            }
+
+            for item in &pkg.program.items {
+                match &item.kind {
+                    ItemKind::Fn(f) if !item.attrs.iter().any(|a| a.name == "test") => {
+                        self.check_fn(f);
+                    }
+                    ItemKind::Impl(imp) => {
+                        let target_name = match &imp.target_ty.kind {
+                            TypeKind::Path { name, .. } => name.clone(),
+                            _ => continue,
+                        };
+                        let self_ty = if self.structs.contains_key(&target_name) {
+                            Ty::Struct(target_name)
+                        } else {
+                            Ty::Handle(target_name)
+                        };
+                        let prev_self = self.active_self_ty.replace(self_ty);
+                        self.push_generics(&imp.generics);
+                        for m in &imp.methods {
+                            self.check_fn(m);
+                        }
+                        self.pop_generics(&imp.generics);
+                        self.active_self_ty = prev_self;
+                    }
+                    ItemKind::Const(c) => {
+                        let expected = self.resolve_type(&c.ty);
+                        let _ = self.check_expr_expected(&c.value, Some(&expected));
+                    }
+                    ItemKind::Struct(s) => {
+                        for f in &s.fields {
+                            if let Some(def) = &f.default {
+                                let expected = self.resolve_type(&f.ty);
+                                let _ = self.check_expr_expected(def, Some(&expected));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            self.active_pkg = None;
+            self.visible_modules = prev_vis_mods;
+            self.visible_extern_types = prev_vis_ext;
+            self.visible_structs = prev_vis_structs;
+            self.module_aliases = prev_mod_aliases;
+            self.type_aliases = prev_type_aliases;
+            self.functions = prev_functions;
+            self.extern_fns = prev_extern_fns;
+            self.consts = prev_consts;
+            self.const_ints = prev_const_ints;
+            self.diags = prev_diags;
+            self.inlay_hints = prev_inlay;
+            self.refs = prev_refs;
+            self.calls = prev_calls;
+            self.builtin_refs = prev_brefs;
+            self.string_spans = prev_str_spans;
+            self.ad_deriv_requests = prev_ad;
+            self.symbols.truncate(prev_symbols_len);
         }
     }
 
@@ -972,7 +1317,139 @@ impl TypeChecker {
 
     fn record_ty(&mut self, span: Span, ty: &Ty) {
         if !span.is_empty() {
-            self.expr_types.insert((span.start, span.end), ty.clone());
+            if let Some(pkg) = &self.active_pkg {
+                self.pkg_expr_types
+                    .entry(pkg.clone())
+                    .or_default()
+                    .insert((span.start, span.end), ty.clone());
+            } else {
+                self.expr_types.insert((span.start, span.end), ty.clone());
+            }
+        }
+    }
+
+    fn record_unit_scale(&mut self, span: Span, scale: UnitScale) {
+        if !span.is_empty() {
+            if let Some(pkg) = &self.active_pkg {
+                self.pkg_unit_scales
+                    .entry(pkg.clone())
+                    .or_default()
+                    .insert((span.start, span.end), scale);
+            } else {
+                self.unit_scales.insert((span.start, span.end), scale);
+            }
+        }
+    }
+
+    fn apply_use_item(&mut self, u: &UseDecl, span: Span, report_errors: bool) {
+        // Resolve `use a.b`, `use a.b as alias`, `use a.b.{x, y}`, or `use a.b.item`
+        let mut matched_mod: Option<(String, Option<String>)> = None;
+        for (mname, minfo) in &self.modules {
+            if minfo.path == u.path {
+                matched_mod = Some((mname.clone(), None));
+                break;
+            }
+            if u.path.len() == minfo.path.len() + 1
+                && u.path[..minfo.path.len()] == minfo.path[..]
+            {
+                matched_mod = Some((mname.clone(), Some(u.path.last().unwrap().clone())));
+                break;
+            }
+        }
+        // Fallback for sibling/relative imports (e.g. `use beam_elements` inside `elements/elements.sci`
+        // when the module was already discovered as `elements.beam_elements`).
+        if matched_mod.is_none() && !u.path.is_empty() {
+            if u.path.len() == 1 {
+                if let Some((mname, _)) = self
+                    .modules
+                    .iter()
+                    .find(|(_, mi)| mi.name == u.path[0] && mi.path.first().map(String::as_str) != Some("std"))
+                {
+                    matched_mod = Some((mname.clone(), None));
+                }
+            } else if u.path.len() == 2 {
+                if let Some((mname, _)) = self
+                    .modules
+                    .iter()
+                    .find(|(_, mi)| mi.name == u.path[0] && mi.path.first().map(String::as_str) != Some("std"))
+                {
+                    matched_mod = Some((mname.clone(), Some(u.path[1].clone())));
+                }
+            }
+        }
+        if let Some((canonical, single_member)) = matched_mod {
+            if let Some(minfo) = self.modules.get(&canonical).cloned() {
+                if let Some(list) = &u.imports {
+                    for item_name in list {
+                        if item_name == "self" {
+                            let local_name = u.alias.clone().unwrap_or_else(|| canonical.clone());
+                            self.visible_modules
+                                .insert(local_name.clone(), canonical.clone());
+                            if local_name != canonical {
+                                self.module_aliases.insert(local_name, canonical.clone());
+                            }
+                        } else if let Some(cinfo) = minfo.consts.get(item_name) {
+                            self.consts
+                                .insert(item_name.clone(), (cinfo.ty.clone(), None));
+                        } else if let Some(finfo) = minfo.functions.get(item_name) {
+                            self.extern_fns.insert(item_name.clone(), finfo.clone());
+                        } else if minfo.exported_types.contains(item_name) {
+                            if self.structs.contains_key(item_name) {
+                                self.visible_structs
+                                    .insert(item_name.clone(), item_name.clone());
+                            } else {
+                                self.visible_extern_types
+                                    .insert(item_name.clone(), item_name.clone());
+                            }
+                        } else if report_errors {
+                            self.diags.push(
+                                Diagnostic::error(format!(
+                                    "module `{}` has no exported item `{item_name}`",
+                                    minfo.path.join(".")
+                                ))
+                                .with_code("E0202")
+                                .with_label(span, "unknown imported item"),
+                            );
+                        }
+                    }
+                } else if let Some(item_name) = single_member {
+                    let local_item = u.alias.clone().unwrap_or_else(|| item_name.clone());
+                    if let Some(cinfo) = minfo.consts.get(&item_name) {
+                        self.consts.insert(local_item, (cinfo.ty.clone(), None));
+                    } else if let Some(finfo) = minfo.functions.get(&item_name) {
+                        self.extern_fns.insert(local_item, finfo.clone());
+                    } else if minfo.exported_types.contains(&item_name) {
+                        if self.structs.contains_key(&item_name) {
+                            self.visible_structs.insert(local_item, item_name);
+                        } else {
+                            self.visible_extern_types.insert(local_item, item_name);
+                        }
+                    } else if report_errors {
+                        self.diags.push(
+                            Diagnostic::error(format!(
+                                "module `{}` has no exported item `{item_name}`",
+                                minfo.path.join(".")
+                            ))
+                            .with_code("E0202")
+                            .with_label(span, "unknown imported item"),
+                        );
+                    }
+                } else {
+                    let local_name = u.alias.clone().unwrap_or_else(|| canonical.clone());
+                    self.visible_modules
+                        .insert(local_name.clone(), canonical.clone());
+                    if local_name != canonical {
+                        self.module_aliases.insert(local_name, canonical.clone());
+                    }
+                }
+            }
+            self.builtin_refs.push((span, format!("mod:{canonical}")));
+        } else if u.path.len() >= 2 && u.path[0] == "std" {
+            let mname = u.path[1].clone();
+            if let Some(alias) = &u.alias {
+                self.module_aliases.insert(alias.clone(), mname.clone());
+            }
+            self.builtin_refs.push((span, format!("mod:{mname}")));
         }
     }
 
@@ -981,102 +1458,7 @@ impl TypeChecker {
         for item in &prog.items {
             match &item.kind {
                 ItemKind::Use(u) => {
-                    // Resolve `use a.b`, `use a.b as alias`, `use a.b.{x, y}`, or `use a.b.item`
-                    let mut matched_mod: Option<(String, Option<String>)> = None;
-                    for (mname, minfo) in &self.modules {
-                        if minfo.path == u.path {
-                            matched_mod = Some((mname.clone(), None));
-                            break;
-                        }
-                        if u.path.len() == minfo.path.len() + 1
-                            && u.path[..minfo.path.len()] == minfo.path[..]
-                        {
-                            matched_mod =
-                                Some((mname.clone(), Some(u.path.last().unwrap().clone())));
-                            break;
-                        }
-                    }
-                    if let Some((canonical, single_member)) = matched_mod {
-                        if let Some(minfo) = self.modules.get(&canonical).cloned() {
-                            if let Some(list) = &u.imports {
-                                // Selective braced import: `use pkg.{a, b}` (or `use pkg.{self, a}`)
-                                // Only binds the listed items — does NOT bind the module name unless `self` is listed.
-                                for item_name in list {
-                                    if item_name == "self" {
-                                        let local_name =
-                                            u.alias.clone().unwrap_or_else(|| canonical.clone());
-                                        self.visible_modules
-                                            .insert(local_name.clone(), canonical.clone());
-                                        if local_name != canonical {
-                                            self.module_aliases
-                                                .insert(local_name, canonical.clone());
-                                        }
-                                    } else if let Some(cinfo) = minfo.consts.get(item_name) {
-                                        self.consts
-                                            .insert(item_name.clone(), (cinfo.ty.clone(), None));
-                                    } else if let Some(finfo) = minfo.functions.get(item_name) {
-                                        self.extern_fns.insert(item_name.clone(), finfo.clone());
-                                    } else if minfo.exported_types.contains(item_name) {
-                                        self.visible_extern_types
-                                            .insert(item_name.clone(), item_name.clone());
-                                    } else {
-                                        self.diags.push(
-                                            Diagnostic::error(format!(
-                                                "module `{}` has no exported item `{item_name}`",
-                                                minfo.path.join(".")
-                                            ))
-                                            .with_code("E0202")
-                                            .with_label(item.span, "unknown imported item"),
-                                        );
-                                    }
-                                }
-                            } else if let Some(item_name) = single_member {
-                                // Single-item import: `use pkg.item` or `use pkg.item as alias`
-                                // Only binds the imported item — does NOT bind the module name.
-                                let local_item =
-                                    u.alias.clone().unwrap_or_else(|| item_name.clone());
-                                if let Some(cinfo) = minfo.consts.get(&item_name) {
-                                    self.consts
-                                        .insert(local_item, (cinfo.ty.clone(), None));
-                                } else if let Some(finfo) = minfo.functions.get(&item_name) {
-                                    self.extern_fns.insert(local_item, finfo.clone());
-                                } else if minfo.exported_types.contains(&item_name) {
-                                    self.visible_extern_types
-                                        .insert(local_item, item_name);
-                                } else {
-                                    self.diags.push(
-                                        Diagnostic::error(format!(
-                                            "module `{}` has no exported item `{item_name}`",
-                                            minfo.path.join(".")
-                                        ))
-                                        .with_code("E0202")
-                                        .with_label(item.span, "unknown imported item"),
-                                    );
-                                }
-                            } else {
-                                // Whole-module import: `use pkg` or `use pkg as alias`
-                                // Types remain module-scoped (`pkg.MyType` / `alias.MyType`);
-                                // use `use pkg.MyType` or `use pkg.{MyType}` to bring them into bare scope.
-                                let local_name =
-                                    u.alias.clone().unwrap_or_else(|| canonical.clone());
-                                self.visible_modules
-                                    .insert(local_name.clone(), canonical.clone());
-                                if local_name != canonical {
-                                    self.module_aliases
-                                        .insert(local_name, canonical.clone());
-                                }
-                            }
-                        }
-                        self.builtin_refs
-                            .push((item.span, format!("mod:{canonical}")));
-                    } else if u.path.len() >= 2 && u.path[0] == "std" {
-                        // Builtin compiler module (e.g. `use std.ad`)
-                        let mname = u.path[1].clone();
-                        if let Some(alias) = &u.alias {
-                            self.module_aliases.insert(alias.clone(), mname.clone());
-                        }
-                        self.builtin_refs.push((item.span, format!("mod:{mname}")));
-                    }
+                    self.apply_use_item(u, item.span, true);
                 }
                 ItemKind::ExternType(et) => {
                     self.register_extern_type(et, &item.attrs, item.doc.clone(), true);
@@ -1175,6 +1557,8 @@ impl TypeChecker {
                         fields.insert(f.name.clone(), fty);
                         field_symbols.insert(f.name.clone(), fsym);
                     }
+                    self.visible_structs
+                        .insert(s.name.clone(), s.name.clone());
                     self.structs.insert(
                         s.name.clone(),
                         StructInfo {
@@ -1300,6 +1684,15 @@ impl TypeChecker {
                     let expected = self.resolve_type(&c.ty);
                     let got = self.check_expr_expected(&c.value, Some(&expected));
                     self.expect_compatible(&expected, &got, c.value.span);
+                }
+                ItemKind::Struct(s) => {
+                    for f in &s.fields {
+                        if let Some(def) = &f.default {
+                            let expected = self.resolve_type(&f.ty);
+                            let got = self.check_expr_expected(def, Some(&expected));
+                            self.expect_compatible(&expected, &got, def.span);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -1567,10 +1960,12 @@ impl TypeChecker {
                     } else if let Some((aliased, sym)) = self.type_aliases.get(other).cloned() {
                         self.record_ref(sym, ty.span);
                         aliased
-                    } else if let Some(info) = self.structs.get(other) {
-                        let sym = info.symbol_id;
-                        self.record_ref(sym, ty.span);
-                        Ty::Struct(other.to_string())
+                    } else if let Some(canonical) = self.visible_structs.get(other).cloned() {
+                        if let Some(info) = self.structs.get(&canonical) {
+                            let sym = info.symbol_id;
+                            self.record_ref(sym, ty.span);
+                        }
+                        Ty::Struct(canonical)
                     } else if let Some(&sym) = self.enums.get(other) {
                         self.record_ref(sym, ty.span);
                         Ty::Enum(other.to_string())
@@ -1583,6 +1978,9 @@ impl TypeChecker {
                             {
                                 self.builtin_refs
                                     .push((ty.span, format!("{canonical}.{type_name}")));
+                                if self.structs.contains_key(type_name) {
+                                    return Ty::Struct(type_name.to_string());
+                                }
                                 return Ty::Handle(type_name.to_string());
                             }
                         }
@@ -1987,8 +2385,8 @@ impl TypeChecker {
                 if let Some(canonical) = self.visible_extern_types.get(name).cloned() {
                     return Ty::Handle(format!("type:{canonical}"));
                 }
-                if self.structs.contains_key(name) {
-                    return Ty::Handle(format!("type:{name}"));
+                if let Some(canonical) = self.visible_structs.get(name).cloned() {
+                    return Ty::Handle(format!("type:{canonical}"));
                 }
                 if matches!(name.as_str(), "std" | "ad" | "print" | "println") {
                     self.builtin_refs.push((expr.span, format!("mod:{name}")));
@@ -2018,8 +2416,7 @@ impl TypeChecker {
                 }
                 match self.units.resolve(unit) {
                     Ok(u) => {
-                        self.unit_scales
-                            .insert((expr.span.start, expr.span.end), u.scale);
+                        self.record_unit_scale(expr.span, u.scale);
                         inner_ty.with_dim(u.dim)
                     }
                     Err(msg) => {
@@ -2060,8 +2457,7 @@ impl TypeChecker {
                             );
                             return Ty::Error;
                         }
-                        self.unit_scales
-                            .insert((expr.span.start, expr.span.end), target.scale);
+                        self.record_unit_scale(expr.span, target.scale);
                         inner_ty.with_dim(Dimension::DIMENSIONLESS)
                     }
                     Err(msg) => {
@@ -2592,14 +2988,27 @@ impl TypeChecker {
             } => self.check_call(callee, args, *broadcast, expr.span),
             ExprKind::Try(inner) => self.check_expr_expected(inner, expected),
             ExprKind::StructInit { path, fields } => {
-                let name = path.join(".");
-                if let Some(info) = self.structs.get(&name).cloned() {
+                let display_name = path.join(".");
+                let canonical = if path.len() == 1 {
+                    self.visible_structs.get(&path[0]).cloned()
+                } else if path.len() == 2 {
+                    self.visible_modules.get(&path[0]).and_then(|mod_canon| {
+                        self.modules
+                            .get(mod_canon)
+                            .filter(|m| m.exported_types.iter().any(|t| t == &path[1]))
+                            .map(|_| path[1].clone())
+                    })
+                } else {
+                    None
+                };
+                if let Some(sname) = canonical.filter(|s| self.structs.contains_key(s)) {
+                    let info = self.structs.get(&sname).cloned().unwrap();
                     let mut seen_fields = std::collections::BTreeSet::new();
                     for req in &info.required_fields {
                         if !fields.iter().any(|(fname, _)| fname == req) {
                             self.diags.push(
                                 Diagnostic::error(format!(
-                                    "missing required field `{req}` in `{name}` literal"
+                                    "missing required field `{req}` in `{display_name}` literal"
                                 ))
                                 .with_code("E0207")
                                 .with_label(expr.span, format!("missing `{req}`")),
@@ -2610,7 +3019,7 @@ impl TypeChecker {
                         if !seen_fields.insert(fname.as_str()) {
                             self.diags.push(
                                 Diagnostic::error(format!(
-                                    "duplicate field `{fname}` in `{name}` literal"
+                                    "duplicate field `{fname}` in `{display_name}` literal"
                                 ))
                                 .with_code("E0207")
                                 .with_label(fexpr.span, "duplicate field"),
@@ -2622,19 +3031,21 @@ impl TypeChecker {
                         } else {
                             self.check_expr(fexpr);
                             self.diags.push(
-                                Diagnostic::error(format!("struct `{name}` has no field `{fname}`"))
-                                    .with_code("E0207")
-                                    .with_label(fexpr.span, "unknown field"),
+                                Diagnostic::error(format!(
+                                    "struct `{display_name}` has no field `{fname}`"
+                                ))
+                                .with_code("E0207")
+                                .with_label(fexpr.span, "unknown field"),
                             );
                         }
                     }
-                    Ty::Struct(name)
+                    Ty::Struct(sname)
                 } else {
                     for (_, val) in fields {
                         self.check_expr(val);
                     }
                     self.diags.push(
-                        Diagnostic::error(format!("unknown struct `{name}`"))
+                        Diagnostic::error(format!("unknown struct `{display_name}`"))
                             .with_code("E0208")
                             .with_label(expr.span, "struct not found in scope"),
                     );

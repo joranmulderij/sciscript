@@ -118,3 +118,78 @@ fn main() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn multi_file_package_structs_defaults_and_dynamic_matrix_ops() {
+    let dir = std::env::temp_dir().join(format!(
+        "sciscript_pkg_structs_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+
+    std::fs::write(
+        dir.join("sub/matutil.sci"),
+        r#"
+pub fn diag_mat(n: int) -> Mat<float, ?, ?> {
+    var m = zeros(n, n)
+    for i in 0..n {
+        m[i, i] = (i + 1) as float
+    }
+    m
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.join("model.sci"),
+        r#"
+use sub.matutil
+
+pub struct Boxed {
+    pub x: float
+    pub scale: float = 10.0
+}
+
+impl Boxed {
+    pub fn scaled(self) -> float {
+        self.x * self.scale
+    }
+
+    pub fn solve_diag(self, n: int) -> Vec<float, ?> {
+        let m = matutil.diag_mat(n)
+        let rhs = self.scaled() * ones(n)
+        m.T \ rhs
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let main_file = dir.join("main.sci");
+    let main_src = r#"
+use model.{Boxed}
+
+fn main() {
+    let b = Boxed { x: 1.5 }
+    assert abs(b.scaled() - 15.0) < 1e-12
+    let sol = b.solve_diag(3)
+    assert abs(sol[0] - 15.0) < 1e-12
+    assert abs(sol[1] - 7.5) < 1e-12
+    assert abs(sol[2] - 5.0) < 1e-12
+}
+"#;
+    std::fs::write(&main_file, main_src).unwrap();
+
+    let res = check_source(&main_file.display().to_string(), main_src);
+    assert!(
+        !res.diags.has_errors(),
+        "unexpected errors:\n{}",
+        res.diags.render_all(&res.sources)
+    );
+    run_source(&main_file.display().to_string(), main_src)
+        .expect("multi-file structs, defaults, and matrix ops should execute cleanly");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

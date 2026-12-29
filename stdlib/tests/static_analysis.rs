@@ -187,73 +187,120 @@ fn all_stdlib_abi_symbols_exist_in_runtime_or_stdlib() {
     }
 }
 
-fn packages_for_sci_file(path: &Path, stdlib_pkgs: &[PackageSource]) -> Vec<PackageSource> {
-    let mut pkgs = stdlib_pkgs.to_vec();
-    if let Some(parent) = path.parent() {
-        let is_pkg_example = parent
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            == Some("packages");
-        if is_pkg_example {
-            if let Some(dir_name) = parent.file_name().and_then(|n| n.to_str()) {
-                let sibling_pkg = parent.join(format!("{dir_name}.sci"));
-                if sibling_pkg.exists() && sibling_pkg != path {
-                    let src = std::fs::read_to_string(&sibling_pkg).unwrap_or_else(|e| {
-                        panic!("failed to read sibling package `{}`: {e}", sibling_pkg.display())
-                    });
-                    let mut sm = SourceMap::new();
-                    let fid = sm.add_file(sibling_pkg.display().to_string(), &src);
-                    let (program, diags) = parse(fid, &src);
-                    assert!(
-                        !diags.has_errors(),
-                        "parse errors in custom package `{}`:\n{}",
-                        sibling_pkg.display(),
-                        diags.render_all(&sm)
-                    );
-                    pkgs.push(PackageSource {
-                        path: vec![dir_name.to_string()],
-                        name: dir_name.to_string(),
-                        doc: None,
-                        program,
-                    });
-                }
-            }
+fn find_local_pkg(roots: &[PathBuf], segs: &[String]) -> Option<PathBuf> {
+    if segs.is_empty() {
+        return None;
+    }
+    let rel: PathBuf = segs.iter().collect();
+    let last = segs.last()?;
+    for root in roots {
+        let c1 = root.join(rel.with_extension("sci"));
+        if c1.is_file() {
+            return Some(c1);
         }
-        // Also discover `packages/<name>/<name>.sci` packages relative to the file's directory
-        // (mirrors `sciscript-driver` auto-discovery for imports like `use packages.counter`).
-        let pkgs_subdir = parent.join("packages");
-        if pkgs_subdir.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&pkgs_subdir) {
-                for entry in entries.flatten() {
-                    let dir = entry.path();
-                    if !dir.is_dir() {
-                        continue;
+        let c2 = root.join(&rel).join(format!("{last}.sci"));
+        if c2.is_file() {
+            return Some(c2);
+        }
+        let c3 = root.join(&rel).join("mod.sci");
+        if c3.is_file() {
+            return Some(c3);
+        }
+    }
+    None
+}
+
+fn packages_for_sci_file(
+    path: &Path,
+    entry_prog: &sciscript_ast::Program,
+    stdlib_pkgs: &[PackageSource],
+) -> Vec<PackageSource> {
+    let mut pkgs = stdlib_pkgs.to_vec();
+    let mut loaded_paths: std::collections::HashSet<Vec<String>> =
+        pkgs.iter().map(|p| p.path.clone()).collect();
+    let mut seen_files: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        seen_files.insert(canon);
+    }
+
+    let Some(entry_dir) = path.parent().map(Path::to_path_buf) else {
+        return pkgs;
+    };
+
+    let extract_uses = |p: &sciscript_ast::Program| -> Vec<(Vec<String>, bool)> {
+        p.items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ItemKind::Use(u) => Some((u.path.clone(), u.imports.is_some())),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let mut queue: std::collections::VecDeque<(Vec<(Vec<String>, bool)>, PathBuf)> =
+        std::collections::VecDeque::new();
+    queue.push_back((extract_uses(entry_prog), entry_dir.clone()));
+
+    while let Some((uses, local_dir)) = queue.pop_front() {
+        let roots = if local_dir == entry_dir {
+            vec![entry_dir.clone()]
+        } else {
+            vec![local_dir.clone(), entry_dir.clone()]
+        };
+        for (u_path, has_braced) in uses {
+            if u_path.is_empty() || u_path[0] == "std" {
+                continue;
+            }
+            if loaded_paths.contains(&u_path) {
+                continue;
+            }
+            if !has_braced
+                && u_path.len() >= 2
+                && loaded_paths.contains(&u_path[..u_path.len() - 1])
+            {
+                continue;
+            }
+            let resolved = find_local_pkg(&roots, &u_path)
+                .map(|f| (u_path.clone(), f))
+                .or_else(|| {
+                    if !has_braced && u_path.len() >= 2 {
+                        let prefix = u_path[..u_path.len() - 1].to_vec();
+                        find_local_pkg(&roots, &prefix).map(|f| (prefix, f))
+                    } else {
+                        None
                     }
-                    if let Some(dir_name) = dir.file_name().and_then(|n| n.to_str()) {
-                        let pkg_file = dir.join(format!("{dir_name}.sci"));
-                        if pkg_file.exists() && pkg_file != path {
-                            let src = std::fs::read_to_string(&pkg_file).unwrap_or_else(|e| {
-                                panic!("failed to read package `{}`: {e}", pkg_file.display())
-                            });
-                            let mut sm = SourceMap::new();
-                            let fid = sm.add_file(pkg_file.display().to_string(), &src);
-                            let (program, diags) = parse(fid, &src);
-                            assert!(
-                                !diags.has_errors(),
-                                "parse errors in package `{}`:\n{}",
-                                pkg_file.display(),
-                                diags.render_all(&sm)
-                            );
-                            pkgs.push(PackageSource {
-                                path: vec!["packages".to_string(), dir_name.to_string()],
-                                name: dir_name.to_string(),
-                                doc: None,
-                                program,
-                            });
-                        }
-                    }
-                }
+                });
+            let Some((mod_path, file_path)) = resolved else {
+                continue;
+            };
+            let canon = std::fs::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
+            if !seen_files.insert(canon) {
+                continue;
+            }
+            let src = std::fs::read_to_string(&file_path).unwrap_or_else(|e| {
+                panic!("failed to read package `{}`: {e}", file_path.display())
+            });
+            let mut sm = SourceMap::new();
+            let fid = sm.add_file(file_path.display().to_string(), &src);
+            let (program, diags) = parse(fid, &src);
+            assert!(
+                !diags.has_errors(),
+                "parse errors in package `{}`:\n{}",
+                file_path.display(),
+                diags.render_all(&sm)
+            );
+            let child_uses = extract_uses(&program);
+            let child_dir = file_path.parent().unwrap_or(&entry_dir).to_path_buf();
+            let name = mod_path.last().cloned().unwrap_or_default();
+            loaded_paths.insert(mod_path.clone());
+            pkgs.push(PackageSource {
+                path: mod_path,
+                name,
+                doc: None,
+                program,
+            });
+            if !child_uses.is_empty() {
+                queue.push_back((child_uses, child_dir));
             }
         }
     }
@@ -278,7 +325,7 @@ fn all_example_sci_files_pass_static_analysis() {
         let mut sm = SourceMap::new();
         let fid = sm.add_file(path.display().to_string(), &src);
         let (prog, mut diags) = parse(fid, &src);
-        let pkgs = packages_for_sci_file(path, &stdlib_pkgs);
+        let pkgs = packages_for_sci_file(path, &prog, &stdlib_pkgs);
         let (_, ty_diags) = check_with_packages(&prog, &pkgs);
         diags.extend(ty_diags);
         assert!(
@@ -308,7 +355,7 @@ fn every_sci_file_in_workspace_passes_static_analysis() {
         let (_, ty_diags) = if path.starts_with(&stdlib_dir) {
             check(&prog)
         } else {
-            let pkgs = packages_for_sci_file(path, &stdlib_pkgs);
+            let pkgs = packages_for_sci_file(path, &prog, &stdlib_pkgs);
             check_with_packages(&prog, &pkgs)
         };
         diags.extend(ty_diags);

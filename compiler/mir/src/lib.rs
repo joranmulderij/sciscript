@@ -162,6 +162,8 @@ struct LoweredFnSig {
     extern_symbol: Option<String>,
     /// Whether this signature originated from an external `.sci` package (so default expr spans belong to that package).
     from_pkg: bool,
+    /// Canonical package name if `from_pkg` is true.
+    pkg_name: Option<String>,
     /// True for static/associated `impl` methods without a `self` receiver.
     is_static: bool,
 }
@@ -196,11 +198,15 @@ pub fn lower_program_with_packages_checked(
         user_fns: IndexMap::new(),
         pkg_fns: IndexMap::new(),
         pkg_private_fns: IndexMap::new(),
+        pkg_imported_fns: IndexMap::new(),
+        pkg_imported_consts: IndexMap::new(),
+        pkg_module_aliases: IndexMap::new(),
         method_fns: IndexMap::new(),
         module_consts: IndexMap::new(),
         imported_fns: IndexMap::new(),
         imported_consts: IndexMap::new(),
         user_consts: IndexMap::new(),
+        struct_defaults: IndexMap::new(),
         cur_pkg: None,
         in_pkg_expr: false,
         units: UnitRegistry::new(),
@@ -217,12 +223,12 @@ pub fn lower_program_with_packages_checked(
                     let param_tys: Vec<Ty> = ef
                         .params
                         .iter()
-                        .map(|p| resolve_ast_ty_for_mir(&p.ty))
+                        .map(|p| resolve_ast_ty_for_mir(&p.ty, checked))
                         .collect();
                     let ret_ty = ef
                         .ret_ty
                         .as_ref()
-                        .map(resolve_ast_ty_for_mir)
+                        .map(|t| resolve_ast_ty_for_mir(t, checked))
                         .unwrap_or(Ty::Unit);
                     let sig = LoweredFnSig {
                         mir_name: ef.symbol.clone(),
@@ -231,6 +237,7 @@ pub fn lower_program_with_packages_checked(
                         ret_ty,
                         extern_symbol: Some(ef.symbol.clone()),
                         from_pkg: true,
+                        pkg_name: Some(pkg.name.clone()),
                         is_static: false,
                     };
                     priv_map.insert(ef.name.clone(), sig.clone());
@@ -252,11 +259,11 @@ pub fn lower_program_with_packages_checked(
                             (
                                 f.params
                                     .iter()
-                                    .map(|p| resolve_ast_ty_for_mir(&p.ty))
+                                    .map(|p| resolve_ast_ty_for_mir(&p.ty, checked))
                                     .collect(),
                                 f.ret_ty
                                     .as_ref()
-                                    .map(resolve_ast_ty_for_mir)
+                                    .map(|t| resolve_ast_ty_for_mir(t, checked))
                                     .unwrap_or(Ty::Unit),
                             )
                         });
@@ -267,6 +274,7 @@ pub fn lower_program_with_packages_checked(
                         ret_ty,
                         extern_symbol: None,
                         from_pkg: true,
+                        pkg_name: Some(pkg.name.clone()),
                         is_static: false,
                     };
                     priv_map.insert(f.name.clone(), sig.clone());
@@ -278,9 +286,20 @@ pub fn lower_program_with_packages_checked(
                     let cty = mod_info
                         .and_then(|m| m.consts.get(&c.name))
                         .map(|ci| ci.ty.clone())
-                        .unwrap_or_else(|| resolve_ast_ty_for_mir(&c.ty));
+                        .unwrap_or_else(|| resolve_ast_ty_for_mir(&c.ty, checked));
                     ctx.module_consts
                         .insert((pkg.name.clone(), c.name.clone()), (c.value.clone(), cty));
+                }
+                ItemKind::Struct(s) => {
+                    let mut defs = IndexMap::new();
+                    for f in &s.fields {
+                        if let Some(def) = &f.default {
+                            defs.insert(f.name.clone(), (def.clone(), Some(pkg.name.clone())));
+                        }
+                    }
+                    if !defs.is_empty() {
+                        ctx.struct_defaults.insert(s.name.clone(), defs);
+                    }
                 }
                 ItemKind::Impl(imp) => {
                     if let TypeKind::Path { name: tname, .. } = &imp.target_ty.kind {
@@ -306,11 +325,11 @@ pub fn lower_program_with_packages_checked(
                                     (
                                         params_no_self
                                             .iter()
-                                            .map(|p| resolve_ast_ty_for_mir(&p.ty))
+                                            .map(|p| resolve_ast_ty_for_mir(&p.ty, checked))
                                             .collect(),
                                         m.ret_ty
                                             .as_ref()
-                                            .map(resolve_ast_ty_for_mir)
+                                            .map(|t| resolve_ast_ty_for_mir(t, checked))
                                             .unwrap_or(Ty::Unit),
                                     )
                                 });
@@ -323,6 +342,7 @@ pub fn lower_program_with_packages_checked(
                                     ret_ty,
                                     extern_symbol: None,
                                     from_pkg: true,
+                                    pkg_name: Some(pkg.name.clone()),
                                     is_static: !has_self,
                                 },
                             );
@@ -333,6 +353,76 @@ pub fn lower_program_with_packages_checked(
             }
         }
         ctx.pkg_private_fns.insert(pkg.name.clone(), priv_map);
+    }
+
+    // 1b. Resolve each package's own `use` imports (aliases, imported fns, imported consts)
+    for pkg in packages {
+        let mut p_imp_fns: IndexMap<String, LoweredFnSig> = IndexMap::new();
+        let mut p_imp_consts: IndexMap<String, (Expr, Ty, String)> = IndexMap::new();
+        let mut p_aliases: IndexMap<String, String> = IndexMap::new();
+        for item in &pkg.program.items {
+            if let ItemKind::Use(u) = &item.kind {
+                for target_pkg in packages {
+                    let mut direct: Vec<(String, String)> = Vec::new();
+                    let exact_mod = target_pkg.path == u.path
+                        || (u.path.len() == 1
+                            && target_pkg.name == u.path[0]
+                            && target_pkg.path.first().map(String::as_str) != Some("std"));
+                    let single_item = (u.path.len() == target_pkg.path.len() + 1
+                        && u.path[..target_pkg.path.len()] == target_pkg.path[..])
+                        || (u.path.len() == 2
+                            && target_pkg.name == u.path[0]
+                            && target_pkg.path.first().map(String::as_str) != Some("std"));
+                    if exact_mod {
+                        if let Some(list) = &u.imports {
+                            for item_name in list {
+                                if item_name == "self" {
+                                    let local = u
+                                        .alias
+                                        .clone()
+                                        .unwrap_or_else(|| target_pkg.name.clone());
+                                    p_aliases.insert(local, target_pkg.name.clone());
+                                } else {
+                                    direct.push((item_name.clone(), item_name.clone()));
+                                }
+                            }
+                        } else {
+                            let local = u
+                                .alias
+                                .clone()
+                                .unwrap_or_else(|| target_pkg.name.clone());
+                            p_aliases.insert(local, target_pkg.name.clone());
+                        }
+                    } else if single_item {
+                        if let Some(last) = u.path.last() {
+                            let local = u.alias.clone().unwrap_or_else(|| last.clone());
+                            direct.push((last.clone(), local));
+                        }
+                    }
+                    for (item_name, local_name) in direct {
+                        if let Some(sig) = ctx
+                            .pkg_fns
+                            .get(&(target_pkg.name.clone(), item_name.clone()))
+                            .cloned()
+                        {
+                            p_imp_fns.insert(local_name.clone(), sig);
+                        }
+                        if let Some((cexpr, cty)) = ctx
+                            .module_consts
+                            .get(&(target_pkg.name.clone(), item_name))
+                            .cloned()
+                        {
+                            p_imp_consts
+                                .insert(local_name, (cexpr, cty, target_pkg.name.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        ctx.pkg_imported_fns.insert(pkg.name.clone(), p_imp_fns);
+        ctx.pkg_imported_consts
+            .insert(pkg.name.clone(), p_imp_consts);
+        ctx.pkg_module_aliases.insert(pkg.name.clone(), p_aliases);
     }
 
     // 2. Register user program functions, extern fns, impl methods, and direct `use` imports
@@ -362,8 +452,8 @@ pub fn lower_program_with_packages_checked(
                         if let Some(sig) = ctx.pkg_fns.get(&(pkg.name.clone(), item_name.clone())).cloned() {
                             ctx.imported_fns.insert(local_name.clone(), sig);
                         }
-                        if let Some(cval) = ctx.module_consts.get(&(pkg.name.clone(), item_name)).cloned() {
-                            ctx.imported_consts.insert(local_name, cval);
+                        if let Some((cexpr, cty)) = ctx.module_consts.get(&(pkg.name.clone(), item_name)).cloned() {
+                            ctx.imported_consts.insert(local_name, (cexpr, cty, pkg.name.clone()));
                         }
                     }
                 }
@@ -375,7 +465,7 @@ pub fn lower_program_with_packages_checked(
                     .unwrap_or_else(|| {
                         f.params
                             .iter()
-                            .map(|p| resolve_ast_ty_for_mir(&p.ty))
+                            .map(|p| resolve_ast_ty_for_mir(&p.ty, checked))
                             .collect()
                     });
                 let ret_ty = info
@@ -383,7 +473,7 @@ pub fn lower_program_with_packages_checked(
                     .unwrap_or_else(|| {
                         f.ret_ty
                             .as_ref()
-                            .map(resolve_ast_ty_for_mir)
+                            .map(|t| resolve_ast_ty_for_mir(t, checked))
                             .unwrap_or(Ty::Unit)
                     });
                 ctx.user_fns.insert(
@@ -395,6 +485,7 @@ pub fn lower_program_with_packages_checked(
                         ret_ty,
                         extern_symbol: None,
                         from_pkg: false,
+                        pkg_name: None,
                         is_static: false,
                     },
                 );
@@ -406,7 +497,7 @@ pub fn lower_program_with_packages_checked(
                     .unwrap_or_else(|| {
                         ef.params
                             .iter()
-                            .map(|p| resolve_ast_ty_for_mir(&p.ty))
+                            .map(|p| resolve_ast_ty_for_mir(&p.ty, checked))
                             .collect()
                     });
                 let ret_ty = info
@@ -414,7 +505,7 @@ pub fn lower_program_with_packages_checked(
                     .unwrap_or_else(|| {
                         ef.ret_ty
                             .as_ref()
-                            .map(resolve_ast_ty_for_mir)
+                            .map(|t| resolve_ast_ty_for_mir(t, checked))
                             .unwrap_or(Ty::Unit)
                     });
                 ctx.user_fns.insert(
@@ -426,14 +517,26 @@ pub fn lower_program_with_packages_checked(
                         ret_ty,
                         extern_symbol: Some(ef.symbol.clone()),
                         from_pkg: false,
+                        pkg_name: None,
                         is_static: false,
                     },
                 );
             }
             ItemKind::Const(c) => {
-                let cty = resolve_ast_ty_for_mir(&c.ty);
+                let cty = resolve_ast_ty_for_mir(&c.ty, checked);
                 ctx.user_consts
                     .insert(c.name.clone(), (c.value.clone(), cty));
+            }
+            ItemKind::Struct(s) => {
+                let mut defs = IndexMap::new();
+                for f in &s.fields {
+                    if let Some(def) = &f.default {
+                        defs.insert(f.name.clone(), (def.clone(), None));
+                    }
+                }
+                if !defs.is_empty() {
+                    ctx.struct_defaults.insert(s.name.clone(), defs);
+                }
             }
             ItemKind::Impl(imp) => {
                 if let TypeKind::Path { name: tname, .. } = &imp.target_ty.kind {
@@ -459,11 +562,11 @@ pub fn lower_program_with_packages_checked(
                                 (
                                     params_no_self
                                         .iter()
-                                        .map(|p| resolve_ast_ty_for_mir(&p.ty))
+                                        .map(|p| resolve_ast_ty_for_mir(&p.ty, checked))
                                         .collect(),
                                     m.ret_ty
                                         .as_ref()
-                                        .map(resolve_ast_ty_for_mir)
+                                        .map(|t| resolve_ast_ty_for_mir(t, checked))
                                         .unwrap_or(Ty::Unit),
                                 )
                             });
@@ -476,6 +579,7 @@ pub fn lower_program_with_packages_checked(
                                 ret_ty,
                                 extern_symbol: None,
                                 from_pkg: false,
+                                pkg_name: None,
                                 is_static: !has_self,
                             },
                         );
@@ -513,7 +617,11 @@ pub fn lower_program_with_packages_checked(
                 }
                 ItemKind::Impl(imp) => {
                     if let TypeKind::Path { name: tname, .. } = &imp.target_ty.kind {
-                        let self_ty = Ty::Handle(tname.clone());
+                        let self_ty = if checked.structs.contains_key(tname) {
+                            Ty::Struct(tname.clone())
+                        } else {
+                            Ty::Handle(tname.clone())
+                        };
                         for m in &imp.methods {
                             if let Some(s) =
                                 ctx.method_fns.get(&(tname.clone(), m.name.clone())).cloned()
@@ -628,18 +736,26 @@ pub fn lower_program_with_packages_checked(
     )
 }
 
-fn resolve_ast_ty_for_mir(ty: &TypeExpr) -> Ty {
+fn resolve_ast_ty_for_mir(ty: &TypeExpr, checked: &CheckedProgram) -> Ty {
     match &ty.kind {
-        TypeKind::Unit { inner, .. } => resolve_ast_ty_for_mir(inner),
+        TypeKind::Unit { inner, .. } => resolve_ast_ty_for_mir(inner, checked),
         TypeKind::Tuple(elems) if elems.is_empty() => Ty::Unit,
-        TypeKind::Tuple(elems) => Ty::Tuple(elems.iter().map(resolve_ast_ty_for_mir).collect()),
+        TypeKind::Tuple(elems) => Ty::Tuple(
+            elems
+                .iter()
+                .map(|e| resolve_ast_ty_for_mir(e, checked))
+                .collect(),
+        ),
         TypeKind::Fn { params, ret } => {
-            let ps: Vec<Ty> = params.iter().map(resolve_ast_ty_for_mir).collect();
+            let ps: Vec<Ty> = params
+                .iter()
+                .map(|p| resolve_ast_ty_for_mir(p, checked))
+                .collect();
             let pm = vec![false; ps.len()];
             Ty::Fn {
                 params: ps,
                 param_muts: pm,
-                ret: Box::new(resolve_ast_ty_for_mir(ret)),
+                ret: Box::new(resolve_ast_ty_for_mir(ret, checked)),
             }
         }
         TypeKind::Path { name, args } => match name.as_str() {
@@ -653,7 +769,7 @@ fn resolve_ast_ty_for_mir(ty: &TypeExpr) -> Ty {
                 let elem = args
                     .first()
                     .and_then(|a| match a {
-                        TypeArg::Type(t) => Some(resolve_ast_ty_for_mir(t)),
+                        TypeArg::Type(t) => Some(resolve_ast_ty_for_mir(t, checked)),
                         _ => None,
                     })
                     .unwrap_or_else(Ty::float_dimless);
@@ -663,7 +779,7 @@ fn resolve_ast_ty_for_mir(ty: &TypeExpr) -> Ty {
                 let elem = args
                     .first()
                     .and_then(|a| match a {
-                        TypeArg::Type(t) => Some(resolve_ast_ty_for_mir(t)),
+                        TypeArg::Type(t) => Some(resolve_ast_ty_for_mir(t, checked)),
                         _ => None,
                     })
                     .unwrap_or_else(Ty::float_dimless);
@@ -673,7 +789,14 @@ fn resolve_ast_ty_for_mir(ty: &TypeExpr) -> Ty {
                     sciscript_ty::ShapeDim::Dynamic,
                 )
             }
-            other => Ty::Handle(other.rsplit('.').next().unwrap_or(other).to_string()),
+            other => {
+                let canonical = other.rsplit('.').next().unwrap_or(other);
+                if checked.structs.contains_key(canonical) {
+                    Ty::Struct(canonical.to_string())
+                } else {
+                    Ty::Handle(canonical.to_string())
+                }
+            }
         },
     }
 }
@@ -687,11 +810,15 @@ struct LowerCtx<'a> {
     user_fns: IndexMap<String, LoweredFnSig>,
     pkg_fns: IndexMap<(String, String), LoweredFnSig>,
     pkg_private_fns: IndexMap<String, IndexMap<String, LoweredFnSig>>,
+    pkg_imported_fns: IndexMap<String, IndexMap<String, LoweredFnSig>>,
+    pkg_imported_consts: IndexMap<String, IndexMap<String, (Expr, Ty, String)>>,
+    pkg_module_aliases: IndexMap<String, IndexMap<String, String>>,
     method_fns: IndexMap<(String, String), LoweredFnSig>,
     module_consts: IndexMap<(String, String), (Expr, Ty)>,
     imported_fns: IndexMap<String, LoweredFnSig>,
-    imported_consts: IndexMap<String, (Expr, Ty)>,
+    imported_consts: IndexMap<String, (Expr, Ty, String)>,
     user_consts: IndexMap<String, (Expr, Ty)>,
+    struct_defaults: IndexMap<String, IndexMap<String, (Expr, Option<String>)>>,
     cur_pkg: Option<String>,
     in_pkg_expr: bool,
     units: UnitRegistry,
@@ -770,7 +897,7 @@ impl<'a> LowerCtx<'a> {
             .unwrap_or_else(|| {
                 f.params
                     .iter()
-                    .map(|p| resolve_ast_ty_for_mir(&p.ty))
+                    .map(|p| resolve_ast_ty_for_mir(&p.ty, self.checked))
                     .collect()
             });
         let ret_ty = info.map(|i| i.ret.clone()).unwrap_or(Ty::Unit);
@@ -981,20 +1108,54 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         res
     }
 
+    fn lookup_expr_ty(&self, span: Span) -> Option<Ty> {
+        if self.ctx.in_pkg_expr {
+            self.ctx
+                .cur_pkg
+                .as_ref()
+                .and_then(|p| self.ctx.checked.pkg_expr_types.get(p))
+                .and_then(|m| m.get(&(span.start, span.end)))
+                .cloned()
+        } else {
+            self.ctx
+                .checked
+                .expr_types
+                .get(&(span.start, span.end))
+                .cloned()
+        }
+    }
+
+    fn resolve_mod_canonical(&self, name: &str) -> Option<String> {
+        if self.ctx.in_pkg_expr {
+            if let Some(canonical) = self
+                .ctx
+                .cur_pkg
+                .as_ref()
+                .and_then(|p| self.ctx.pkg_module_aliases.get(p))
+                .and_then(|m| m.get(name))
+                .cloned()
+            {
+                return Some(canonical);
+            }
+        }
+        self.ctx
+            .checked
+            .resolve_module(name)
+            .map(|mi| mi.name.clone())
+    }
+
     fn lower_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
             StmtKind::Let { pat, ty, value } => {
                 if let Some((mut val, mut val_ty)) = self.lower_expr(value) {
                     let expected_ty = match pat {
-                        Pattern::Ident(_, span) if !self.ctx.in_pkg_expr => self
-                            .ctx
-                            .checked
-                            .expr_types
-                            .get(&(span.start, span.end))
-                            .cloned(),
+                        Pattern::Ident(_, span) => self.lookup_expr_ty(*span),
                         _ => None,
                     }
-                    .or_else(|| ty.as_ref().map(resolve_ast_ty_for_mir));
+                    .or_else(|| {
+                        ty.as_ref()
+                            .map(|t| resolve_ast_ty_for_mir(t, self.ctx.checked))
+                    });
                     if let Some(exp) = expected_ty {
                         if matches!(exp, Ty::Float(_) | Ty::DimFloat(_)) {
                             val = self.ensure_f64(val, &val_ty);
@@ -1011,16 +1172,12 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 value,
             } => {
                 if let Some((mut val, mut val_ty)) = self.lower_expr(value) {
-                    let expected_ty = if !self.ctx.in_pkg_expr {
-                        self.ctx
-                            .checked
-                            .expr_types
-                            .get(&(name_span.start, name_span.end))
-                            .cloned()
-                    } else {
-                        None
-                    }
-                    .or_else(|| ty.as_ref().map(resolve_ast_ty_for_mir));
+                    let expected_ty = self
+                        .lookup_expr_ty(*name_span)
+                        .or_else(|| {
+                        ty.as_ref()
+                            .map(|t| resolve_ast_ty_for_mir(t, self.ctx.checked))
+                    });
                     if let Some(exp) = expected_ty {
                         if matches!(exp, Ty::Float(_) | Ty::DimFloat(_)) {
                             val = self.ensure_f64(val, &val_ty);
@@ -1095,8 +1252,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     inclusive,
                 } = &iter.kind
                 {
-                    let (s_val, _) = self.lower_expr(start).unwrap();
-                    let (e_val, _) = self.lower_expr(end).unwrap();
+                    let (Some((s_val, _)), Some((e_val, _))) =
+                        (self.lower_expr(start), self.lower_expr(end))
+                    else {
+                        return;
+                    };
                     let idx_local = self.new_local(MirTy::I64);
                     self.emit(MirInst::Copy {
                         dst: idx_local,
@@ -1175,11 +1335,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
 
     fn lower_expr(&mut self, expr: &Expr) -> Option<(LocalId, Ty)> {
         let inferred_ty = self
-            .ctx
-            .checked
-            .expr_types
-            .get(&(expr.span.start, expr.span.end))
-            .cloned()
+            .lookup_expr_ty(expr.span)
             .unwrap_or_else(Ty::float_dimless);
 
         match &expr.kind {
@@ -1292,15 +1448,36 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         Some((dst, Ty::float_dimless()))
                     }
                     _ => {
-                        // Package-local constant referenced inside a package function
+                        // Package-local or package-imported constant referenced inside a package function
                         if let Some(pkg) = self.ctx.cur_pkg.clone() {
                             if let Some((expr, cty)) = self
                                 .ctx
                                 .module_consts
-                                .get(&(pkg, name.clone()))
+                                .get(&(pkg.clone(), name.clone()))
                                 .cloned()
                             {
                                 let (val, vty) = self.lower_expr(&expr)?;
+                                let val = if matches!(cty, Ty::Float(_) | Ty::DimFloat(_)) {
+                                    self.ensure_f64(val, &vty)
+                                } else {
+                                    val
+                                };
+                                return Some((val, cty));
+                            }
+                            if let Some((expr, cty, target_pkg)) = self
+                                .ctx
+                                .pkg_imported_consts
+                                .get(&pkg)
+                                .and_then(|m| m.get(name))
+                                .cloned()
+                            {
+                                let prev_in = self.ctx.in_pkg_expr;
+                                let prev_pkg = self.ctx.cur_pkg.replace(target_pkg);
+                                self.ctx.in_pkg_expr = true;
+                                let res = self.lower_expr(&expr);
+                                self.ctx.cur_pkg = prev_pkg;
+                                self.ctx.in_pkg_expr = prev_in;
+                                let (val, vty) = res?;
                                 let val = if matches!(cty, Ty::Float(_) | Ty::DimFloat(_)) {
                                     self.ensure_f64(val, &vty)
                                 } else {
@@ -1320,11 +1497,15 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                             return Some((val, cty));
                         }
                         // Directly imported package constant (`use pkg.CONST` or `use pkg.{CONST}`)
-                        if let Some((expr, cty)) = self.ctx.imported_consts.get(name).cloned() {
-                            let prev = self.ctx.in_pkg_expr;
+                        if let Some((expr, cty, target_pkg)) =
+                            self.ctx.imported_consts.get(name).cloned()
+                        {
+                            let prev_in = self.ctx.in_pkg_expr;
+                            let prev_pkg = self.ctx.cur_pkg.replace(target_pkg);
                             self.ctx.in_pkg_expr = true;
                             let res = self.lower_expr(&expr);
-                            self.ctx.in_pkg_expr = prev;
+                            self.ctx.cur_pkg = prev_pkg;
+                            self.ctx.in_pkg_expr = prev_in;
                             let (val, vty) = res?;
                             let val = if matches!(cty, Ty::Float(_) | Ty::DimFloat(_)) {
                                 self.ensure_f64(val, &vty)
@@ -1467,7 +1648,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 // Store struct fields in declaration order inside a typed `SciTuple` container
                 // so scalars, vectors, matrices, strings, nested structs, and handles are all
                 // reference-counted and support shallow `copy` / recursive `deepcopy`.
-                let sname = path.join(".");
+                let sname = if path.len() == 2 && self.ctx.checked.structs.contains_key(&path[1]) {
+                    path[1].clone()
+                } else {
+                    path.join(".")
+                };
                 let ordered_fields: Vec<(String, Ty)> = self
                     .ctx
                     .checked
@@ -1498,36 +1683,65 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     ret_ty: MirTy::Ptr,
                 });
                 for (idx, (fname, declared_ty)) in ordered_fields.iter().enumerate() {
-                    if let Some((_, fexpr)) = fields.iter().find(|(k, _)| k == fname) {
-                        if let Some((fval, fty)) = self.lower_expr(fexpr) {
-                            let target_mty = self.ctx.mir_ty_of(declared_ty);
-                            let val_to_store = if target_mty == MirTy::F64 {
-                                self.ensure_f64(fval, &fty)
-                            } else {
-                                fval
-                            };
-                            let set_sym = match target_mty {
-                                MirTy::F64 => "sci_tuple_set_f64",
-                                MirTy::I64 => "sci_tuple_set_i64",
-                                MirTy::Bool => "sci_tuple_set_bool",
-                                MirTy::RawPtr => "sci_tuple_set_raw_ptr",
-                                _ => "sci_tuple_set_ptr",
-                            };
-                            let iloc = self.new_local(MirTy::I64);
-                            self.emit(MirInst::ConstInt {
-                                dst: iloc,
-                                val: idx as i64,
-                            });
-                            self.emit(MirInst::RuntimeCall {
-                                dst: None,
-                                symbol: set_sym.into(),
-                                args: vec![struct_ptr, iloc, val_to_store],
-                                ret_ty: MirTy::Void,
-                            });
+                    let lowered = if let Some((_, fexpr)) = fields.iter().find(|(k, _)| k == fname)
+                    {
+                        self.lower_expr(fexpr)
+                    } else if let Some((def_expr, def_pkg)) = self
+                        .ctx
+                        .struct_defaults
+                        .get(&sname)
+                        .and_then(|m| m.get(fname))
+                        .cloned()
+                    {
+                        let prev_in = self.ctx.in_pkg_expr;
+                        let prev_pkg = self.ctx.cur_pkg.clone();
+                        if let Some(dp) = def_pkg {
+                            self.ctx.in_pkg_expr = true;
+                            self.ctx.cur_pkg = Some(dp);
+                        } else {
+                            self.ctx.in_pkg_expr = false;
+                            self.ctx.cur_pkg = None;
                         }
+                        let r = self.lower_expr(&def_expr);
+                        self.ctx.in_pkg_expr = prev_in;
+                        self.ctx.cur_pkg = prev_pkg;
+                        r
+                    } else {
+                        None
+                    };
+                    if let Some((fval, fty)) = lowered {
+                        let target_mty = self.ctx.mir_ty_of(declared_ty);
+                        let val_to_store = if target_mty == MirTy::F64 {
+                            self.ensure_f64(fval, &fty)
+                        } else {
+                            fval
+                        };
+                        let set_sym = match target_mty {
+                            MirTy::F64 => "sci_tuple_set_f64",
+                            MirTy::I64 => "sci_tuple_set_i64",
+                            MirTy::Bool => "sci_tuple_set_bool",
+                            MirTy::RawPtr => "sci_tuple_set_raw_ptr",
+                            _ => "sci_tuple_set_ptr",
+                        };
+                        let iloc = self.new_local(MirTy::I64);
+                        self.emit(MirInst::ConstInt {
+                            dst: iloc,
+                            val: idx as i64,
+                        });
+                        self.emit(MirInst::RuntimeCall {
+                            dst: None,
+                            symbol: set_sym.into(),
+                            args: vec![struct_ptr, iloc, val_to_store],
+                            ret_ty: MirTy::Void,
+                        });
                     }
                 }
-                Some((struct_ptr, inferred_ty))
+                let out_ty = if self.ctx.checked.structs.contains_key(&sname) {
+                    Ty::Struct(sname)
+                } else {
+                    inferred_ty
+                };
+                Some((struct_ptr, out_ty))
             }
             ExprKind::Call {
                 callee,
@@ -1774,9 +1988,12 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     fn resolve_unit_scale(&self, span_start: u32, span_end: u32, unit: &UnitExpr) -> UnitScale {
         if self.ctx.in_pkg_expr {
             self.ctx
-                .units
-                .resolve(unit)
-                .map(|u| u.scale)
+                .cur_pkg
+                .as_ref()
+                .and_then(|p| self.ctx.checked.pkg_unit_scales.get(p))
+                .and_then(|m| m.get(&(span_start, span_end)))
+                .copied()
+                .or_else(|| self.ctx.units.resolve(unit).ok().map(|u| u.scale))
                 .unwrap_or(UnitScale::IDENTITY)
         } else {
             self.ctx
@@ -3312,22 +3529,19 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     ) -> Option<(LocalId, Ty)> {
         // Package-defined module constants (`consts.G`, `c.G_0`, `mypkg.PI_2`, ...)
         if let ExprKind::Ident(m) = &target.kind {
-            if let Some(canonical) = self
-                .ctx
-                .checked
-                .resolve_module(m)
-                .map(|mi| mi.name.clone())
-            {
+            if let Some(canonical) = self.resolve_mod_canonical(m) {
                 if let Some((expr, cty)) = self
                     .ctx
                     .module_consts
-                    .get(&(canonical, name.to_string()))
+                    .get(&(canonical.clone(), name.to_string()))
                     .cloned()
                 {
-                    let prev = self.ctx.in_pkg_expr;
+                    let prev_in = self.ctx.in_pkg_expr;
+                    let prev_pkg = self.ctx.cur_pkg.replace(canonical);
                     self.ctx.in_pkg_expr = true;
                     let res = self.lower_expr(&expr);
-                    self.ctx.in_pkg_expr = prev;
+                    self.ctx.cur_pkg = prev_pkg;
+                    self.ctx.in_pkg_expr = prev_in;
                     let (val, vty) = res?;
                     let val = if matches!(cty, Ty::Float(_) | Ty::DimFloat(_)) {
                         self.ensure_f64(val, &vty)
@@ -3679,15 +3893,33 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     return Some((v, vt));
                 }
                 _ => {
-                    // Package-private / extern / imported / user function call
+                    // Package-private / package-imported / extern / imported / user function call
                     let sig = self
                         .ctx
                         .cur_pkg
                         .as_ref()
-                        .and_then(|p| self.ctx.pkg_private_fns.get(p))
-                        .and_then(|m| m.get(name))
-                        .or_else(|| self.ctx.user_fns.get(name))
-                        .or_else(|| self.ctx.imported_fns.get(name))
+                        .and_then(|p| {
+                            self.ctx
+                                .pkg_private_fns
+                                .get(p)
+                                .and_then(|m| m.get(name))
+                                .or_else(|| {
+                                    self.ctx
+                                        .pkg_imported_fns
+                                        .get(p)
+                                        .and_then(|m| m.get(name))
+                                })
+                        })
+                        .or_else(|| {
+                            if !self.ctx.in_pkg_expr {
+                                self.ctx
+                                    .user_fns
+                                    .get(name)
+                                    .or_else(|| self.ctx.imported_fns.get(name))
+                            } else {
+                                None
+                            }
+                        })
                         .cloned();
                     if let Some(s) = sig {
                         return self.emit_sig_call(&s, None, args, Some(inferred_ty));
@@ -3756,12 +3988,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     return None;
                 }
                 // Generic package module function call (loaded from `.sci` package files)
-                if let Some(canonical) = self
-                    .ctx
-                    .checked
-                    .resolve_module(m)
-                    .map(|mi| mi.name.clone())
-                {
+                if let Some(canonical) = self.resolve_mod_canonical(m) {
                     if let Some(sig) = self
                         .ctx
                         .pkg_fns
@@ -3792,7 +4019,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             } = &target.kind
             {
                 if let ExprKind::Ident(m) = &inner_target.kind {
-                    if self.ctx.checked.resolve_module(m).is_some() {
+                    if self.resolve_mod_canonical(m).is_some() {
                         if let Some(sig) = self
                             .ctx
                             .method_fns
@@ -3973,11 +4200,16 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             };
             if let Some(e) = expr_opt {
                 let prev = self.ctx.in_pkg_expr;
+                let prev_pkg = self.ctx.cur_pkg.clone();
                 if is_pkg_default {
                     self.ctx.in_pkg_expr = true;
+                    if let Some(pn) = &sig.pkg_name {
+                        self.ctx.cur_pkg = Some(pn.clone());
+                    }
                 }
                 let lowered = self.lower_expr(e);
                 self.ctx.in_pkg_expr = prev;
+                self.ctx.cur_pkg = prev_pkg;
                 if let Some((mut loc, ty)) = lowered {
                     if let Some(expected_ty) = sig.param_tys.get(idx) {
                         if matches!(expected_ty, Ty::Float(_) | Ty::DimFloat(_)) {
