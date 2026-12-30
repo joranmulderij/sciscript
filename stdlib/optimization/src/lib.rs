@@ -1264,75 +1264,65 @@ fn make_some_ptr(p: *mut u8) -> *mut SciTuple {
     opt
 }
 
-/// Assembles a populated `Eval` (with primal `fun`/`ineq`/`eq` from `pairs[0].0` and
-/// analytical `grad`/`ineq_jac`/`eq_jac` from `pairs[0..n].1`) from `n` `(primal, d_eval)`
-/// JVP pair outputs produced by `eval__jvp_pair(x, e_i)`.
+/// Assembles a populated `Eval` (with primal `fun`/`ineq`/`eq` from `primal` and
+/// analytical `grad`/`ineq_jac`/`eq_jac` from `d_eval_lanes[0..k]`) produced by a
+/// single vectorized `eval__vjvp_pair(x, basis, k)` call!
 #[unsafe(no_mangle)]
-pub extern "C" fn sci_opt_build_eval_with_grad(pairs: *mut SciObjVec) -> *mut SciTuple {
-    let n = if pairs.is_null() {
-        0
-    } else {
-        unsafe { (*pairs).as_slice().len() }
-    };
-
+pub extern "C" fn sci_opt_build_eval_from_vjvp(
+    primal: *mut SciTuple,
+    d_eval_lanes: *mut SciObjVec,
+    k: i64,
+) -> *mut SciTuple {
+    let n = k.max(0) as usize;
     let mut fun = 0.0;
     let mut ineq_vals = Vec::new();
     let mut eq_vals = Vec::new();
-    let mut grad = vec![0.0; n];
 
-    if n > 0 {
-        let pair0 = unsafe { (*pairs).as_slice()[0] } as *mut SciTuple;
-        if !pair0.is_null() {
-            let primal = sci_tuple_get_ptr(pair0, 0) as *mut SciTuple;
-            if !primal.is_null() {
-                fun = sci_tuple_get_f64(primal, 0);
-                let ineq_p = sci_tuple_get_ptr(primal, 2) as *mut SciVec;
-                if !ineq_p.is_null() {
-                    ineq_vals = unsafe { (*ineq_p).as_slice().to_vec() };
-                    sci_release(ineq_p as *mut u8);
-                }
-                let eq_p = sci_tuple_get_ptr(primal, 4) as *mut SciVec;
-                if !eq_p.is_null() {
-                    eq_vals = unsafe { (*eq_p).as_slice().to_vec() };
-                    sci_release(eq_p as *mut u8);
-                }
-                sci_release(primal as *mut u8);
-            }
+    if !primal.is_null() {
+        fun = sci_tuple_get_f64(primal, 0);
+        let ineq_p = sci_tuple_get_ptr(primal, 2) as *mut SciVec;
+        if !ineq_p.is_null() {
+            ineq_vals = unsafe { (*ineq_p).as_slice().to_vec() };
+            sci_release(ineq_p as *mut u8);
+        }
+        let eq_p = sci_tuple_get_ptr(primal, 4) as *mut SciVec;
+        if !eq_p.is_null() {
+            eq_vals = unsafe { (*eq_p).as_slice().to_vec() };
+            sci_release(eq_p as *mut u8);
         }
     }
 
     let m_ineq = ineq_vals.len();
     let m_eq = eq_vals.len();
+    let mut grad = vec![0.0; n];
     let mut ineq_rows = vec![vec![0.0; n]; m_ineq];
     let mut eq_rows = vec![vec![0.0; n]; m_eq];
 
-    for i in 0..n {
-        let pair_i = unsafe { (*pairs).as_slice()[i] } as *mut SciTuple;
-        if pair_i.is_null() {
-            continue;
-        }
-        let col = sci_tuple_get_ptr(pair_i, 1) as *mut SciTuple;
-        if col.is_null() {
-            continue;
-        }
-        grad[i] = sci_tuple_get_f64(col, 0);
-        let ineq_p = sci_tuple_get_ptr(col, 2) as *mut SciVec;
-        if !ineq_p.is_null() {
-            let sl = unsafe { (*ineq_p).as_slice() };
-            for k in 0..m_ineq.min(sl.len()) {
-                ineq_rows[k][i] = sl[k];
+    if !d_eval_lanes.is_null() {
+        let lanes = unsafe { (*d_eval_lanes).as_slice() };
+        for i in 0..n.min(lanes.len()) {
+            let col = lanes[i] as *mut SciTuple;
+            if col.is_null() {
+                continue;
             }
-            sci_release(ineq_p as *mut u8);
-        }
-        let eq_p = sci_tuple_get_ptr(col, 4) as *mut SciVec;
-        if !eq_p.is_null() {
-            let sl = unsafe { (*eq_p).as_slice() };
-            for k in 0..m_eq.min(sl.len()) {
-                eq_rows[k][i] = sl[k];
+            grad[i] = sci_tuple_get_f64(col, 0);
+            let ineq_p = sci_tuple_get_ptr(col, 2) as *mut SciVec;
+            if !ineq_p.is_null() {
+                let sl = unsafe { (*ineq_p).as_slice() };
+                for m in 0..m_ineq.min(sl.len()) {
+                    ineq_rows[m][i] = sl[m];
+                }
+                sci_release(ineq_p as *mut u8);
             }
-            sci_release(eq_p as *mut u8);
+            let eq_p = sci_tuple_get_ptr(col, 4) as *mut SciVec;
+            if !eq_p.is_null() {
+                let sl = unsafe { (*eq_p).as_slice() };
+                for m in 0..m_eq.min(sl.len()) {
+                    eq_rows[m][i] = sl[m];
+                }
+                sci_release(eq_p as *mut u8);
+            }
         }
-        sci_release(col as *mut u8);
     }
 
     let grad_vec = SciVec::from_vec(grad);
@@ -1341,9 +1331,9 @@ pub extern "C" fn sci_opt_build_eval_with_grad(pairs: *mut SciObjVec) -> *mut Sc
 
     let ineq_vec = SciVec::from_vec(ineq_vals);
     let ineq_jac_vec = sci_obj_vec_new(m_ineq as i64, 1);
-    for (k, row) in ineq_rows.into_iter().enumerate() {
+    for (m, row) in ineq_rows.into_iter().enumerate() {
         let rv = SciVec::from_vec(row);
-        sci_obj_vec_set(ineq_jac_vec, k as i64, rv as *mut u8);
+        sci_obj_vec_set(ineq_jac_vec, m as i64, rv as *mut u8);
         sci_release(rv as *mut u8);
     }
     let ineq_jac_some = make_some_ptr(ineq_jac_vec as *mut u8);
@@ -1351,9 +1341,9 @@ pub extern "C" fn sci_opt_build_eval_with_grad(pairs: *mut SciObjVec) -> *mut Sc
 
     let eq_vec = SciVec::from_vec(eq_vals);
     let eq_jac_vec = sci_obj_vec_new(m_eq as i64, 1);
-    for (k, row) in eq_rows.into_iter().enumerate() {
+    for (m, row) in eq_rows.into_iter().enumerate() {
         let rv = SciVec::from_vec(row);
-        sci_obj_vec_set(eq_jac_vec, k as i64, rv as *mut u8);
+        sci_obj_vec_set(eq_jac_vec, m as i64, rv as *mut u8);
         sci_release(rv as *mut u8);
     }
     let eq_jac_some = make_some_ptr(eq_jac_vec as *mut u8);
@@ -1514,8 +1504,8 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_opt_slsqp", sci_opt_slsqp as *const u8),
         ("sci_opt_slsqp_problem", sci_opt_slsqp_problem as *const u8),
         (
-            "sci_opt_build_eval_with_grad",
-            sci_opt_build_eval_with_grad as *const u8,
+            "sci_opt_build_eval_from_vjvp",
+            sci_opt_build_eval_from_vjvp as *const u8,
         ),
         ("sci_opt_result_free", sci_opt_result_free as *const u8),
         ("sci_opt_res_x", sci_opt_res_x as *const u8),

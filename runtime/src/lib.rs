@@ -29,7 +29,9 @@ thread_local! {
 }
 
 mod ad;
+mod vad;
 pub use ad::*;
+pub use vad::*;
 
 pub const RC_KIND_EXTERN: u8 = 0;
 pub const RC_KIND_VEC: u8 = 1;
@@ -4116,5 +4118,6 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_str_from_obj_vec", sci_str_from_obj_vec as *const u8),
     ];
     syms.extend(ad::ad_jit_symbols());
+    syms.extend(vad::vad_jit_symbols());
     syms
 }

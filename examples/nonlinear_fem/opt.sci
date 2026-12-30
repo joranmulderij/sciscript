@@ -56,48 +56,22 @@ fn solve(m: Model) -> SolverOutput {
     return result
 }
 
-fn mass_at(x: Vec<float, ?>) -> float {
-    build_model(x[0] * 1.0e-3, x[1] * 1.0e-3).mass()
-}
-
-fn tip_con_at(x: Vec<float, ?>, p_star: Vec<float, ?>, J_star: Mat<float, ?, ?>) -> float {
-    let model = build_model(x[0] * 1.0e-3, x[1] * 1.0e-3)
-    let step = Solver.new(model).linearize_at(p_star, J_star)
-    let tip_y = step.get_node_by_label("tip").y
-    (-tip_y) / 0.1 - 1.0
-}
-
-fn stress_con_at(x: Vec<float, ?>, p_star: Vec<float, ?>, J_star: Mat<float, ?, ?>) -> float {
-    let model = build_model(x[0] * 1.0e-3, x[1] * 1.0e-3)
-    let step = Solver.new(model).linearize_at(p_star, J_star)
-    let root_stress = step.elements[0].get_stress_at(0.0)
-    root_stress / 250.0e6 - 1.0
-}
-
 // Design variables `x = [width_mm, height_mm]` (in mm for clean O(1) scaling).
-// Runs the nonlinear FEM solver ONCE per `x`, then computes exact analytical gradients
-// via implicit linearization at the converged `(p, J)` and returns them in `Eval`.
+// Vectorized forward-mode AD executes `evaluate` ONCE per `x` (1 `build_model`, 1 `Solver.new`,
+// 1 nonlinear `solve`), propagating all design-variable tangents simultaneously.
 fn evaluate(x: Vec<float, ?>) -> Eval {
-    print(x)
     let model = build_model(x[0] * 1.0e-3, x[1] * 1.0e-3)
     let mass = model.mass()
     let output = solve(model)
     let final_step = output.last_step()
     let tip_y = final_step.get_node_by_label("tip").y
     let root_stress = final_step.elements[0].get_stress_at(0.0)
-
-    let mass_grad = ad.grad(mass_at, x)
-    let tip_grad = ad.grad(tip_con_at, x, final_step.p, final_step.J)
-    let stress_grad = ad.grad(stress_con_at, x, final_step.p, final_step.J)
-
     Eval {
         fun: mass,
-        grad: Some(mass_grad),
         ineq: [
             (-tip_y) / 0.1 - 1.0,
             root_stress / 250.0e6 - 1.0,
         ],
-        ineq_jac: Some([tip_grad, stress_grad]),
     }
 }
 
@@ -106,7 +80,7 @@ fn main() {
     let init_mass = build_model(x0[0] * 1.0e-3, x0[1] * 1.0e-3).mass()
 
     let res = opt.slsqp_problem(
-        Problem.new(evaluate),
+        Problem.new(ad.value_and_grad(evaluate)),
         x0,
         bounds: [(12.0, 100.0), (12.0, 100.0)],
         options: opt.SlsqpOptions {

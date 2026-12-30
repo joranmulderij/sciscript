@@ -2912,6 +2912,194 @@ fn run_tests() -> float {
 }
 
 #[test]
+fn vectorized_ad_single_execution_proof_all_ops_edge_cases_and_zero_leaks() {
+    let src = r#"
+use std.ad
+use std.linalg.{det, inv, trace}
+use std.optimization
+use std.optimization.{Eval, Problem, SlsqpOptions}
+
+enum Shape {
+    Rect(w: float, h: float),
+    Circle(r: float),
+}
+
+struct Part {
+    pub shape: Shape
+    pub weight: float
+}
+
+impl Part {
+    fn area(self) -> float {
+        match self.shape {
+            Shape.Rect(w, h) => w * h
+            Shape.Circle(r) => 3.141592653589793 * r * r
+        }
+    }
+}
+
+// Proves vectorized forward-mode AD executes the function body ONCE for ALL k = 6 design variables!
+fn counted_multi_op(x: Vec<float, ?>, mut counter: Vec<float, ?>) -> float {
+    counter[0] = counter[0] + 1.0
+
+    // Struct + enum + method dispatch
+    let p1 = Part { shape: Shape.Rect(w: x[0], h: x[1]), weight: x[2] }
+    let p2 = Part { shape: Shape.Circle(r: x[3]), weight: 1.0 }
+    var acc = p1.area() * p1.weight + p2.area()
+
+    // Scalar math & aliased self-updates (`acc = acc + ...`)
+    acc = acc + sin(x[0]) * cos(x[1]) + exp(x[2] * 0.1) + ln(x[3] + 2.0) + sqrt(x[4]^2 + 1.0)
+    acc = acc + hypot(x[0], x[1]) + atan2(x[1], x[0]) + cbrt(x[5] + 3.0)
+    acc = acc + sinh(x[4] * 0.2) + cosh(x[5] * 0.2) + tanh(x[0] * 0.3)
+    acc = acc + atan(x[1] * 0.5) + asin(x[2] * 0.1) + acos(x[3] * 0.1)
+    acc = acc + log10(x[4] + 2.0) + log2(x[5] + 2.0) + abs(x[0] - 5.0)
+    acc = acc + min(x[0], x[1]) + max(x[2], x[3]) + clamp(x[4], -10.0, 10.0)
+
+    // Linear algebra: multi-RHS LU solve `A \ b`, `det`, `inv`, `trace`, `block_diag`, `concat`, `copy`
+    let A = [x[0] + 4.0, x[1] * 0.5; x[2] * 0.25, x[3] + 5.0]
+    let b = [x[4] + 1.0, x[5] + 2.0]
+    let u = A \ b
+    let u_copy = copy(u)
+    let combo = concat([u_copy, [x[0] * x[5]]])
+    let m1: Mat<float, ?, ?> = zeros(1, 1) .+ (x[4] + 2.0)
+    let bd = block_diag([A, m1])
+
+    acc + dot(u, b) + norm(combo) + det(A) + trace(inv(A)) + sum(bd)
+}
+
+// Implicit differentiation via `ad.stop_grad` Newton solve (proves Newton loop runs ONCE for k = 4!)
+fn implicit_newton_primal(a: float, b: float, c: float, d: float, mut iters: Vec<float, ?>) -> float {
+    // Solves u^3 + a*u - (b + c*d) = 0
+    var u = 1.0
+    for _ in 0..20 {
+        iters[0] = iters[0] + 1.0
+        let r = u^3 + a * u - (b + c * d)
+        if abs(r) < 1e-13 {
+            return u
+        }
+        u = u - r / (3.0 * u^2 + a)
+    }
+    u
+}
+
+fn implicit_root_obj(x: Vec<float, ?>, mut iters: Vec<float, ?>) -> float {
+    let u_star = implicit_newton_primal(
+        ad.stop_grad(x[0]),
+        ad.stop_grad(x[1]),
+        ad.stop_grad(x[2]),
+        ad.stop_grad(x[3]),
+        iters,
+    )
+    let r = u_star^3 + x[0] * u_star - (x[1] + x[2] * x[3])
+    let dr_du = ad.stop_grad(3.0 * u_star^2 + x[0])
+    let u_diff = u_star - r / dr_du
+    u_diff^2 + 0.5 * u_diff
+}
+
+// Constant function (null tangent -> must normalize cleanly to zero vector)
+fn const_fn(x: Vec<float, ?>) -> float = 42.0
+
+// Empty input vector (k = 0 edge case)
+fn sum_sq_any(x: Vec<float, ?>) -> float {
+    var s = 0.0
+    for i in 0..x.len() {
+        s = s + x[i]^2
+    }
+    s
+}
+
+// Coupled Eval problem with 4 design variables (single vectorized pass per SLSQP evaluation!)
+fn coupled_4d(x: Vec<float, ?>) -> Eval {
+    let r2 = x[0]^2 + x[1]^2 + x[2]^2 + x[3]^2
+    Eval {
+        fun: (x[0] - 2.0)^2 + (x[1] - 1.0)^2 + (x[2] + 1.0)^2 + (x[3] - 0.5)^2,
+        ineq: [r2 - 4.0, x[0] + x[1] - 2.0],
+        eq: [x[2] + x[3]],
+    }
+}
+
+fn run_tests() -> float {
+    let x = [1.2, 2.3, 0.7, 1.5, 0.9, 1.1]
+    var c1 = [0.0]
+    let (v, g) = ad.value_and_grad(counted_multi_op, x, c1)
+    assert c1[0] == 1.0, "vectorized ad.value_and_grad must execute body EXACTLY once for k=6"
+
+    var c2 = [0.0]
+    let g2 = ad.grad(counted_multi_op, x, c2)
+    assert c2[0] == 1.0, "vectorized ad.grad must execute body EXACTLY once for k=6"
+    assert abs(v - counted_multi_op(x, c2)) < 1e-12, "primal value mismatch"
+
+    // Verify all 6 analytical gradient components against central finite differences
+    let h = 1e-6
+    var dummy = [0.0]
+    for i in 0..6 {
+        var xp = copy(x)
+        var xm = copy(x)
+        xp[i] = xp[i] + h
+        xm[i] = xm[i] - h
+        let fd = (counted_multi_op(xp, dummy) - counted_multi_op(xm, dummy)) / (2.0 * h)
+        assert abs(g[i] - fd) < 1e-6, "vectorized AD value_and_grad component mismatch"
+        assert abs(g2[i] - g[i]) < 1e-12, "ad.grad vs ad.value_and_grad mismatch"
+    }
+
+    // Verify implicit differentiation via ad.stop_grad runs Newton loop ONLY ONCE for k = 4
+    let xr = [2.0, 3.0, 1.5, 4.0]
+    var primal_iters = [0.0]
+    let _ = implicit_root_obj(xr, primal_iters)
+    var ad_iters = [0.0]
+    let gr = ad.grad(implicit_root_obj, xr, ad_iters)
+    assert ad_iters[0] == primal_iters[0], "stop_grad Newton loop must run once (not k times)"
+    for i in 0..4 {
+        var xp = copy(xr)
+        var xm = copy(xr)
+        xp[i] = xp[i] + h
+        xm[i] = xm[i] - h
+        let fd = (implicit_root_obj(xp, dummy) - implicit_root_obj(xm, dummy)) / (2.0 * h)
+        assert abs(gr[i] - fd) < 1e-6, "implicit stop_grad vectorized AD mismatch"
+    }
+
+    // Constant function (null tangent -> exact zeros)
+    let gc = ad.grad(const_fn, [1.0, 2.0, 3.0])
+    assert gc.len() == 3 && gc[0] == 0.0 && gc[1] == 0.0 && gc[2] == 0.0, "const_fn grad must be zeros"
+    let (vc, gvc) = ad.value_and_grad(const_fn, [1.0, 2.0])
+    assert vc == 42.0 && gvc.len() == 2 && gvc[0] == 0.0 && gvc[1] == 0.0, "const_fn vag mismatch"
+
+    // Empty vector edge case (k = 0)
+    let empty_x: Vec<float, ?> = []
+    let ge = ad.grad(sum_sq_any, empty_x)
+    assert ge.len() == 0, "k=0 ad.grad must return empty vec"
+    let (ve, gve) = ad.value_and_grad(sum_sq_any, empty_x)
+    assert ve == 0.0 && gve.len() == 0, "k=0 ad.value_and_grad mismatch"
+
+    // Coupled 4D SLSQP problem using single-pass vectorized `ad.value_and_grad(coupled_4d)`
+    let opt_res = optimization.slsqp_problem(
+        Problem.new(ad.value_and_grad(coupled_4d), eq_tol: 1e-7),
+        [0.5, 0.5, -0.2, 0.2],
+        bounds: [(-3.0, 3.0), (-3.0, 3.0), (-3.0, 3.0), (-3.0, 3.0)],
+        options: SlsqpOptions { ftol: 1e-9, xtol: 1e-9, max_iter: 200 },
+    )
+    assert opt_res.success, "4D coupled vectorized AD SLSQP failed"
+    assert abs(opt_res.x[2] + opt_res.x[3]) < 1e-5, "4D equality constraint violated"
+    assert opt_res.x[0]^2 + opt_res.x[1]^2 + opt_res.x[2]^2 + opt_res.x[3]^2 <= 4.0 + 1e-5, "4D sphere violated"
+    assert opt_res.x[0] + opt_res.x[1] <= 2.0 + 1e-5, "4D linear ineq violated"
+
+    0.0
+}
+"#;
+
+    let jit = compile_to_jit("vectorized_ad_comprehensive.sci", src)
+        .expect("vectorized AD comprehensive test should compile");
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    let res = jit.call_f64("run_tests").unwrap();
+    assert_eq!(res, 0.0);
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "vectorized AD comprehensive execution must have zero RC leaks"
+    );
+}
+
+#[test]
 fn jit_and_aot_comprehensive_brace_comprehensions() {
     let src = r#"
 struct Item {

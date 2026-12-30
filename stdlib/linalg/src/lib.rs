@@ -154,7 +154,9 @@ pub fn inv(n: usize, col_major: &[f64]) -> Result<Vec<f64>, String> {
 // C ABI Exports & JIT Symbol Table (`stdlib/linalg/linalg.sci`)
 // ============================================================================
 
-use sciscript_rt::{sci_runtime_error, SciMat, SciVec};
+use sciscript_rt::{
+    sci_obj_vec_new, sci_obj_vec_set, sci_release, sci_runtime_error, SciMat, SciObjVec, SciVec,
+};
 
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn sci_vec_dot(a: *mut SciVec, b: *mut SciVec) -> f64 {
@@ -525,6 +527,253 @@ pub extern "C-unwind" fn sci_ad_mat_inv(a_inv: *mut SciMat, da: *mut SciMat) -> 
     SciMat::from_col_major(n, n, out)
 }
 
+// ============================================================================
+// Vectorized Forward-Mode AD Primitives (`sci_vad_*`)
+// ============================================================================
+
+#[inline]
+unsafe fn vad_lane_ptr<T>(lanes: *mut SciObjVec, j: usize) -> *mut T {
+    if lanes.is_null() {
+        std::ptr::null_mut()
+    } else {
+        let sl = unsafe { (*lanes).as_slice() };
+        sl.get(j).copied().unwrap_or(std::ptr::null_mut()) as *mut T
+    }
+}
+
+#[inline]
+fn vad_map_lanes_ptr<T, F: FnMut(usize) -> *mut T>(k: i64, mut f: F) -> *mut SciObjVec {
+    let ku = k.max(0) as usize;
+    if ku == 0 {
+        return std::ptr::null_mut();
+    }
+    let mut ptrs: Vec<*mut u8> = Vec::with_capacity(ku);
+    let mut any_non_null = false;
+    for j in 0..ku {
+        let p = f(j) as *mut u8;
+        if !p.is_null() {
+            any_non_null = true;
+        }
+        ptrs.push(p);
+    }
+    if !any_non_null {
+        return std::ptr::null_mut();
+    }
+    let out = sci_obj_vec_new(k, 1);
+    for (j, p) in ptrs.into_iter().enumerate() {
+        if !p.is_null() {
+            sci_obj_vec_set(out, j as i64, p);
+            sci_release(p);
+        }
+    }
+    out
+}
+
+#[inline]
+fn vad_map_lanes_f64<F: FnMut(usize) -> f64>(k: i64, mut f: F) -> *mut SciVec {
+    let ku = k.max(0) as usize;
+    if ku == 0 {
+        return std::ptr::null_mut();
+    }
+    let mut out = Vec::with_capacity(ku);
+    let mut any_nonzero = false;
+    for j in 0..ku {
+        let v = f(j);
+        if v != 0.0 {
+            any_nonzero = true;
+        }
+        out.push(v);
+    }
+    if !any_nonzero {
+        return std::ptr::null_mut();
+    }
+    SciVec::from_vec(out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vad_vec_dot(
+    a: *mut SciVec,
+    da: *mut SciObjVec,
+    b: *mut SciVec,
+    db: *mut SciObjVec,
+    k: i64,
+) -> *mut SciVec {
+    if da.is_null() && db.is_null() {
+        return std::ptr::null_mut();
+    }
+    vad_map_lanes_f64(k, |j| unsafe {
+        sci_ad_vec_dot(a, vad_lane_ptr(da, j), b, vad_lane_ptr(db, j))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_vad_vec_norm(a: *mut SciVec, da: *mut SciObjVec, k: i64) -> *mut SciVec {
+    if a.is_null() || da.is_null() {
+        return std::ptr::null_mut();
+    }
+    vad_map_lanes_f64(k, |j| sci_ad_vec_norm(a, unsafe { vad_lane_ptr(da, j) }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_vad_mat_transpose(dm: *mut SciObjVec, k: i64) -> *mut SciObjVec {
+    if dm.is_null() {
+        return std::ptr::null_mut();
+    }
+    vad_map_lanes_ptr(k, |j| sci_ad_mat_transpose(unsafe { vad_lane_ptr(dm, j) }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vad_mat_mul_vec(
+    a: *mut SciMat,
+    da: *mut SciObjVec,
+    v: *mut SciVec,
+    dv: *mut SciObjVec,
+    k: i64,
+) -> *mut SciObjVec {
+    if da.is_null() && dv.is_null() {
+        return std::ptr::null_mut();
+    }
+    vad_map_lanes_ptr(k, |j| unsafe {
+        sci_ad_mat_mul_vec(a, vad_lane_ptr(da, j), v, vad_lane_ptr(dv, j))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vad_mat_mul_mat(
+    a: *mut SciMat,
+    da: *mut SciObjVec,
+    b: *mut SciMat,
+    db: *mut SciObjVec,
+    k: i64,
+) -> *mut SciObjVec {
+    if da.is_null() && db.is_null() {
+        return std::ptr::null_mut();
+    }
+    vad_map_lanes_ptr(k, |j| unsafe {
+        sci_ad_mat_mul_mat(a, vad_lane_ptr(da, j), b, vad_lane_ptr(db, j))
+    })
+}
+
+/// Vectorized forward-mode derivative of `x = A \ b`:
+/// factorizes `A` **once** with LU and solves `A * dx_j = db_j - dA_j * x` across all `k`
+/// directions simultaneously via a single blocked multi-RHS triangular solve!
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vad_mat_solve(
+    a: *mut SciMat,
+    da: *mut SciObjVec,
+    b: *mut SciVec,
+    db: *mut SciObjVec,
+    x: *mut SciVec,
+    k: i64,
+) -> *mut SciObjVec {
+    let ku = k.max(0) as usize;
+    if ku == 0 || a.is_null() || b.is_null() || x.is_null() || (da.is_null() && db.is_null()) {
+        return std::ptr::null_mut();
+    }
+    let ma = unsafe { &*a };
+    let n = ma.rows;
+    if n == 0 {
+        return vad_map_lanes_ptr(k, |_| SciVec::from_vec(Vec::new()));
+    }
+    if ma.rows != ma.cols {
+        sci_runtime_error("linear solve tangent requires a square matrix");
+        return std::ptr::null_mut();
+    }
+
+    let a_ref = MatRef::from_column_major_slice(ma.as_slice(), n, n);
+    let lu = a_ref.partial_piv_lu();
+    let u = lu.U();
+    for i in 0..n {
+        if u[(i, i)].abs() <= 1e-15 {
+            sci_runtime_error("linear solve tangent failed: matrix is singular in linear solve");
+            return std::ptr::null_mut();
+        }
+    }
+
+    let sx = unsafe { (*x).as_slice() };
+    // Build an (n x k) column-major RHS matrix: col j = db_j - dA_j * x
+    let mut rhs_all = vec![0.0; n * ku];
+    for j in 0..ku {
+        let col = &mut rhs_all[j * n..(j + 1) * n];
+        let db_j: *mut SciVec = unsafe { vad_lane_ptr(db, j) };
+        if !db_j.is_null() {
+            let sdb = unsafe { (*db_j).as_slice() };
+            for i in 0..n.min(sdb.len()) {
+                col[i] = sdb[i];
+            }
+        }
+        let da_j: *mut SciMat = unsafe { vad_lane_ptr(da, j) };
+        if !da_j.is_null() {
+            let mda = unsafe { &*da_j };
+            let da_x = mat_mul_vec(mda.rows, mda.cols, mda.as_slice(), sx);
+            for i in 0..n.min(da_x.len()) {
+                col[i] -= da_x[i];
+            }
+        }
+    }
+
+    let rhs_mat = MatMut::from_column_major_slice_mut(&mut rhs_all, n, ku);
+    lu.solve_in_place(rhs_mat);
+
+    let out = sci_obj_vec_new(k, 1);
+    for j in 0..ku {
+        let dx_j = SciVec::from_vec(rhs_all[j * n..(j + 1) * n].to_vec());
+        sci_obj_vec_set(out, j as i64, dx_j as *mut u8);
+        sci_release(dx_j as *mut u8);
+    }
+    out
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vad_mat_trace(da: *mut SciObjVec, k: i64) -> *mut SciVec {
+    if da.is_null() {
+        return std::ptr::null_mut();
+    }
+    vad_map_lanes_f64(k, |j| sci_ad_mat_trace(unsafe { vad_lane_ptr(da, j) }))
+}
+
+/// Vectorized forward-mode derivative of `det(A)`:
+/// computes `det(A)` and `A^{-1}` **once** and evaluates `det(A) * tr(A^{-1} dA_j)` for all `k` lanes.
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vad_mat_det(a: *mut SciMat, da: *mut SciObjVec, k: i64) -> *mut SciVec {
+    let ku = k.max(0) as usize;
+    if ku == 0 || a.is_null() || da.is_null() {
+        return std::ptr::null_mut();
+    }
+    let ma = unsafe { &*a };
+    let n = ma.rows;
+    if n == 0 || ma.rows != ma.cols {
+        return std::ptr::null_mut();
+    }
+    let Ok(d) = det(n, ma.as_slice()) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(a_inv) = inv(n, ma.as_slice()) else {
+        return std::ptr::null_mut();
+    };
+    vad_map_lanes_f64(k, |j| {
+        let da_j: *mut SciMat = unsafe { vad_lane_ptr(da, j) };
+        if da_j.is_null() {
+            return 0.0;
+        }
+        let mda = unsafe { &*da_j };
+        let prod = mat_mul_mat(n, n, &a_inv, n, n, mda.as_slice());
+        d * trace(n, n, &prod).unwrap_or(0.0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_vad_mat_inv(
+    a_inv: *mut SciMat,
+    da: *mut SciObjVec,
+    k: i64,
+) -> *mut SciObjVec {
+    if a_inv.is_null() || da.is_null() {
+        return std::ptr::null_mut();
+    }
+    vad_map_lanes_ptr(k, |j| sci_ad_mat_inv(a_inv, unsafe { vad_lane_ptr(da, j) }))
+}
+
 pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
     vec![
         ("sci_vec_dot", sci_vec_dot as *const u8),
@@ -545,5 +794,14 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_ad_mat_trace", sci_ad_mat_trace as *const u8),
         ("sci_ad_mat_det", sci_ad_mat_det as *const u8),
         ("sci_ad_mat_inv", sci_ad_mat_inv as *const u8),
+        ("sci_vad_vec_dot", sci_vad_vec_dot as *const u8),
+        ("sci_vad_vec_norm", sci_vad_vec_norm as *const u8),
+        ("sci_vad_mat_transpose", sci_vad_mat_transpose as *const u8),
+        ("sci_vad_mat_mul_vec", sci_vad_mat_mul_vec as *const u8),
+        ("sci_vad_mat_mul_mat", sci_vad_mat_mul_mat as *const u8),
+        ("sci_vad_mat_solve", sci_vad_mat_solve as *const u8),
+        ("sci_vad_mat_trace", sci_vad_mat_trace as *const u8),
+        ("sci_vad_mat_det", sci_vad_mat_det as *const u8),
+        ("sci_vad_mat_inv", sci_vad_mat_inv as *const u8),
     ]
 }

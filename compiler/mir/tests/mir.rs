@@ -387,7 +387,7 @@ fn main() {
         !mir_diags.has_errors(),
         "expected `ad.grad` to lower cleanly, got diagnostics: {mir_diags:?}"
     );
-    assert!(mir.functions.iter().any(|f| f.name == "g__jvp"));
+    assert!(mir.functions.iter().any(|f| f.name == "g__vjvp"));
     assert!(mir.functions.iter().any(|f| f.name == "g__grad"));
 
     // 2. `synthesize_forward_ad_checked` rejects wrong arity / non-F64 signature
@@ -850,5 +850,95 @@ fn fused_reduce_and_cmp(a: Vec<float, ?>, b: Vec<float, ?>, m: Mat<float, ?, ?>)
             .iter()
             .any(|i| matches!(i, MirInst::Binary { op: MirBinOp::FPow, .. })),
         "`.^ 2` inside fused reduction must expand without MirBinOp::FPow"
+    );
+}
+
+#[test]
+fn vectorized_ad_synthesizes_single_pass_loop_free_wrappers_and_vjvp_helpers() {
+    let mir = lower_src(
+        r#"
+use std.ad
+
+struct Eval {
+    pub fun: float
+    pub grad: Option<Vec<float, ?>> = None
+    pub ineq: Vec<float, ?> = []
+    pub ineq_jac: Option<Vec<Vec<float, ?>, ?>> = None
+    pub eq: Vec<float, ?> = []
+    pub eq_jac: Option<Vec<Vec<float, ?>, ?>> = None
+}
+
+fn helper(a: float, b: float) -> float {
+    sin(a) * b + a * b
+}
+
+fn scalar_fn(x: Vec<float, ?>) -> float {
+    helper(x[0], x[1]) + x[2]^2
+}
+
+fn coupled_eval(x: Vec<float, ?>) -> Eval {
+    let v = helper(x[0], x[1])
+    Eval { fun: v, ineq: [x[0] - 1.0] }
+}
+
+fn main() -> float {
+    let g = ad.grad(scalar_fn, [1.0, 2.0, 3.0])
+    let (_, vg) = ad.value_and_grad(scalar_fn, [1.0, 2.0, 3.0])
+    let _eval_fn = ad.value_and_grad(coupled_eval)
+    g[0] + vg[1]
+}
+"#,
+    );
+
+    // 1. `scalar_fn__grad` is a single-block, loop-free wrapper calling `sci_vad_basis_vec` + `scalar_fn__vjvp` once
+    let grad_fn = mir.functions.iter().find(|f| f.name == "scalar_fn__grad").unwrap();
+    assert_eq!(grad_fn.blocks.len(), 1, "vectorized grad wrapper must be loop-free (1 block)");
+    assert!(grad_fn.blocks[0].insts.iter().any(|i| matches!(
+        i,
+        MirInst::RuntimeCall { symbol, .. } if symbol == "sci_vad_basis_vec"
+    )));
+    assert!(grad_fn.blocks[0].insts.iter().any(|i| matches!(
+        i,
+        MirInst::Call { callee, .. } if callee == "scalar_fn__vjvp"
+    )));
+
+    // 2. `scalar_fn__value_and_grad` is a single-block wrapper calling `scalar_fn__vjvp_pair` once
+    let vag_fn = mir
+        .functions
+        .iter()
+        .find(|f| f.name == "scalar_fn__value_and_grad")
+        .unwrap();
+    assert_eq!(vag_fn.blocks.len(), 1, "vectorized value_and_grad wrapper must be loop-free");
+    assert!(vag_fn.blocks[0].insts.iter().any(|i| matches!(
+        i,
+        MirInst::Call { callee, .. } if callee == "scalar_fn__vjvp_pair"
+    )));
+
+    // 3. `coupled_eval__problem_vag` is a single-block wrapper calling `coupled_eval__vjvp_pair` + `sci_opt_build_eval_from_vjvp`
+    let pvag_fn = mir
+        .functions
+        .iter()
+        .find(|f| f.name == "coupled_eval__problem_vag")
+        .unwrap();
+    assert_eq!(pvag_fn.blocks.len(), 1, "vectorized problem vag wrapper must be loop-free");
+    assert!(pvag_fn.blocks[0].insts.iter().any(|i| matches!(
+        i,
+        MirInst::Call { callee, .. } if callee == "coupled_eval__vjvp_pair"
+    )));
+    assert!(pvag_fn.blocks[0].insts.iter().any(|i| matches!(
+        i,
+        MirInst::RuntimeCall { symbol, .. } if symbol == "sci_opt_build_eval_from_vjvp"
+    )));
+
+    // 4. Interprocedural helper was synthesized as `helper__vjvp_pair` with trailing `k: I64`
+    let helper_vjvp = mir
+        .functions
+        .iter()
+        .find(|f| f.name == "helper__vjvp_pair")
+        .expect("interprocedural helper must be synthesized in vectorized mode");
+    assert_eq!(helper_vjvp.params.last().unwrap().1, MirTy::I64);
+    assert!(
+        !mir.functions.iter().any(|f| f.name == "helper__jvp_pair"),
+        "scalar helper__jvp_pair should not be emitted when only vectorized AD is requested"
     );
 }

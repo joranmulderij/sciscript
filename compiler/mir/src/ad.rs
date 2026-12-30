@@ -44,6 +44,8 @@ struct JvpJob {
     /// If true, only param 0 starts active (top-level `ad.deriv` / `ad.grad` entry points).
     /// If false, all `F64` and `Ptr` params start active (interprocedural helpers).
     only_param0_active: bool,
+    /// If true, propagate `k` tangent directions simultaneously in one pass (`*mut SciVec` / `*mut SciObjVec`).
+    vectorized: bool,
     call_span: Span,
 }
 
@@ -98,6 +100,7 @@ pub fn run_ad_pass(
                         out_name,
                         mode: JvpReturnMode::ScalarTangentOnly,
                         only_param0_active: true,
+                        vectorized: false,
                         call_span,
                     });
                 }
@@ -119,6 +122,7 @@ pub fn run_ad_pass(
                         out_name,
                         mode: JvpReturnMode::Pair,
                         only_param0_active: true,
+                        vectorized: false,
                         call_span,
                     });
                 }
@@ -137,13 +141,14 @@ pub fn run_ad_pass(
                     );
                     continue;
                 }
-                let inner_jvp = format!("{target_fn}__jvp");
-                if scheduled.insert(inner_jvp.clone()) {
+                let inner_vjvp = format!("{target_fn}__vjvp");
+                if scheduled.insert(inner_vjvp.clone()) {
                     worklist.push_back(JvpJob {
                         fn_name: target_fn.clone(),
-                        out_name: inner_jvp.clone(),
+                        out_name: inner_vjvp.clone(),
                         mode: JvpReturnMode::ScalarTangentOnly,
                         only_param0_active: true,
+                        vectorized: true,
                         call_span,
                     });
                 }
@@ -151,7 +156,7 @@ pub fn run_ad_pass(
                     orig.params.iter().skip(1).map(|&(_, ty)| ty).collect();
                 if scheduled.insert(out_name.clone()) {
                     extra_wrappers.push(build_grad_wrapper(
-                        &inner_jvp,
+                        &inner_vjvp,
                         &out_name,
                         &extra_param_tys,
                     ));
@@ -171,13 +176,14 @@ pub fn run_ad_pass(
                     );
                     continue;
                 }
-                let inner_jvp_pair = format!("{target_fn}__jvp_pair");
-                if scheduled.insert(inner_jvp_pair.clone()) {
+                let inner_vjvp_pair = format!("{target_fn}__vjvp_pair");
+                if scheduled.insert(inner_vjvp_pair.clone()) {
                     worklist.push_back(JvpJob {
                         fn_name: target_fn.clone(),
-                        out_name: inner_jvp_pair.clone(),
+                        out_name: inner_vjvp_pair.clone(),
                         mode: JvpReturnMode::Pair,
                         only_param0_active: true,
+                        vectorized: true,
                         call_span,
                     });
                 }
@@ -185,8 +191,7 @@ pub fn run_ad_pass(
                     orig.params.iter().skip(1).map(|&(_, ty)| ty).collect();
                 if scheduled.insert(out_name.clone()) {
                     extra_wrappers.push(build_value_and_grad_wrapper(
-                        &target_fn,
-                        &inner_jvp_pair,
+                        &inner_vjvp_pair,
                         &out_name,
                         &extra_param_tys,
                     ));
@@ -206,18 +211,19 @@ pub fn run_ad_pass(
                     );
                     continue;
                 }
-                let inner_jvp_pair = format!("{target_fn}__jvp_pair");
-                if scheduled.insert(inner_jvp_pair.clone()) {
+                let inner_vjvp_pair = format!("{target_fn}__vjvp_pair");
+                if scheduled.insert(inner_vjvp_pair.clone()) {
                     worklist.push_back(JvpJob {
                         fn_name: target_fn.clone(),
-                        out_name: inner_jvp_pair.clone(),
+                        out_name: inner_vjvp_pair.clone(),
                         mode: JvpReturnMode::Pair,
                         only_param0_active: true,
+                        vectorized: true,
                         call_span,
                     });
                 }
                 if scheduled.insert(out_name.clone()) {
-                    extra_wrappers.push(build_problem_vag_wrapper(&inner_jvp_pair, &out_name));
+                    extra_wrappers.push(build_problem_vag_wrapper(&inner_vjvp_pair, &out_name));
                 }
             }
         }
@@ -243,6 +249,7 @@ pub fn run_ad_pass(
             &job.out_name,
             job.mode,
             job.only_param0_active,
+            job.vectorized,
             &orig_map,
             &mutated_params,
             &mut helper_deps,
@@ -250,13 +257,18 @@ pub fn run_ad_pass(
             Ok(jvp_fn) => {
                 synthesized.push(jvp_fn);
                 for dep in helper_deps {
-                    let dep_jvp = format!("{dep}__jvp_pair");
+                    let dep_jvp = if job.vectorized {
+                        format!("{dep}__vjvp_pair")
+                    } else {
+                        format!("{dep}__jvp_pair")
+                    };
                     if scheduled.insert(dep_jvp.clone()) {
                         worklist.push_back(JvpJob {
                             fn_name: dep,
                             out_name: dep_jvp,
                             mode: JvpReturnMode::Pair,
                             only_param0_active: false,
+                            vectorized: job.vectorized,
                             call_span: job.call_span,
                         });
                     }
@@ -308,6 +320,7 @@ pub fn synthesize_forward_ad_checked(
         jvp_name,
         JvpReturnMode::ScalarTangentOnly,
         true,
+        false,
         &orig_map,
         &mutated_params,
         &mut helper_deps,
@@ -727,11 +740,119 @@ fn jvp_pair_ret_ty(orig_ret_ty: MirTy) -> MirTy {
     }
 }
 
+fn tangent_mir_ty(primal_ty: MirTy, vectorized: bool) -> MirTy {
+    match primal_ty {
+        MirTy::F64 => {
+            if vectorized {
+                MirTy::Ptr
+            } else {
+                MirTy::F64
+            }
+        }
+        MirTy::Ptr => MirTy::Ptr,
+        other => other,
+    }
+}
+
+fn rewrite_ad_calls_to_vad(insts: &mut [MirInst], k: LocalId) {
+    for inst in insts {
+        if let MirInst::RuntimeCall {
+            symbol,
+            args,
+            ret_ty,
+            ..
+        } = inst
+        {
+            if let Some(rest) = symbol.strip_prefix("sci_ad_") {
+                *symbol = format!("sci_vad_{rest}");
+                args.push(k);
+                if *ret_ty == MirTy::F64 {
+                    *ret_ty = MirTy::Ptr;
+                }
+            }
+        }
+    }
+}
+
+fn emit_zero_f64_tangent(dst: LocalId, vec_k: Option<LocalId>, insts: &mut Vec<MirInst>) {
+    if vec_k.is_some() {
+        insts.push(MirInst::ConstNull { dst });
+    } else {
+        insts.push(MirInst::ConstFloat { dst, val: 0.0 });
+    }
+}
+
+fn emit_scale_df(
+    dst: LocalId,
+    factor: LocalId,
+    du: LocalId,
+    vec_k: Option<LocalId>,
+    insts: &mut Vec<MirInst>,
+) {
+    if let Some(k) = vec_k {
+        insts.push(MirInst::RuntimeCall {
+            dst: Some(dst),
+            symbol: "sci_vad_scale_f64".into(),
+            args: vec![du, factor, k],
+            ret_ty: MirTy::Ptr,
+        });
+    } else {
+        insts.push(MirInst::Binary {
+            dst,
+            op: MirBinOp::FMul,
+            lhs: factor,
+            rhs: du,
+        });
+    }
+}
+
+fn emit_div_df(
+    dst: LocalId,
+    du: LocalId,
+    denom: LocalId,
+    vec_k: Option<LocalId>,
+    insts: &mut Vec<MirInst>,
+) {
+    if let Some(k) = vec_k {
+        insts.push(MirInst::RuntimeCall {
+            dst: Some(dst),
+            symbol: "sci_vad_div_f64".into(),
+            args: vec![du, denom, k],
+            ret_ty: MirTy::Ptr,
+        });
+    } else {
+        insts.push(MirInst::Binary {
+            dst,
+            op: MirBinOp::FDiv,
+            lhs: du,
+            rhs: denom,
+        });
+    }
+}
+
+fn emit_neg_df(dst: LocalId, du: LocalId, vec_k: Option<LocalId>, insts: &mut Vec<MirInst>) {
+    if let Some(k) = vec_k {
+        insts.push(MirInst::RuntimeCall {
+            dst: Some(dst),
+            symbol: "sci_vad_neg".into(),
+            args: vec![du, k],
+            ret_ty: MirTy::Ptr,
+        });
+    } else {
+        insts.push(MirInst::Unary {
+            dst,
+            op: MirUnaryOp::FNeg,
+            src: du,
+        });
+    }
+}
+
 fn synthesize_jvp_function(
     orig: &MirFunction,
     out_name: &str,
     mode: JvpReturnMode,
     only_param0_active: bool,
+    vectorized: bool,
     orig_map: &IndexMap<String, MirFunction>,
     mutated_params: &IndexMap<String, HashSet<usize>>,
     helper_deps: &mut Vec<String>,
@@ -739,19 +860,32 @@ fn synthesize_jvp_function(
     let (active, mutated_ptrs) = analyze_activity(orig, only_param0_active, mutated_params);
 
     let mut locals = orig.locals.clone();
-    // Map each F64 or Ptr primal LocalId -> its shadow tangent LocalId (same MirTy!)
+    // Map each F64 or Ptr primal LocalId -> its shadow tangent LocalId
+    // (In scalar mode: F64 -> F64, Ptr -> Ptr. In vectorized mode: F64 -> Ptr (*mut SciVec), Ptr -> Ptr (*mut SciObjVec).)
     let mut tangent_of: IndexMap<LocalId, LocalId> = IndexMap::new();
     for (idx, &ty) in orig.locals.iter().enumerate() {
         if matches!(ty, MirTy::F64 | MirTy::Ptr) {
             let d_id = LocalId(locals.len() as u32);
-            locals.push(ty);
+            locals.push(tangent_mir_ty(ty, vectorized));
             tangent_of.insert(LocalId(idx as u32), d_id);
         }
     }
 
+    let alloc = |locals: &mut Vec<MirTy>, ty: MirTy| -> LocalId {
+        let id = LocalId(locals.len() as u32);
+        locals.push(ty);
+        id
+    };
+
+    let vec_k: Option<LocalId> = if vectorized {
+        Some(alloc(&mut locals, MirTy::I64))
+    } else {
+        None
+    };
+
     // Build JVP parameter list:
-    // - ScalarTangentOnly with 1 param: `(p0, dp0)`
-    // - Pair (or multi-param): interleave `(p_i, dp_i)` for every `F64` / `Ptr` param, `p_i` for others.
+    // - ScalarTangentOnly with 1 param: `(p0, dp0[, k])`
+    // - Pair (or multi-param): interleave `(p_i, dp_i)` for active `F64` / `Ptr` params, `p_i` for others, plus trailing `k` when vectorized.
     let mut params = Vec::new();
     for (i, &(pid, pty)) in orig.params.iter().enumerate() {
         params.push((pid, pty));
@@ -762,19 +896,22 @@ fn synthesize_jvp_function(
         };
         if wants_tangent_param {
             let dp = tangent_of[&pid];
-            params.push((dp, pty));
+            params.push((dp, tangent_mir_ty(pty, vectorized)));
         }
+    }
+    if let Some(k) = vec_k {
+        params.push((k, MirTy::I64));
     }
 
     let ret_ty = match mode {
-        JvpReturnMode::ScalarTangentOnly => MirTy::F64,
+        JvpReturnMode::ScalarTangentOnly => {
+            if vectorized {
+                MirTy::Ptr
+            } else {
+                MirTy::F64
+            }
+        }
         JvpReturnMode::Pair => jvp_pair_ret_ty(orig.ret_ty),
-    };
-
-    let alloc = |locals: &mut Vec<MirTy>, ty: MirTy| -> LocalId {
-        let id = LocalId(locals.len() as u32);
-        locals.push(ty);
-        id
     };
 
     // Track locals directly loaded from numeric containers (`VecGet`/`MatGet`), because
@@ -802,16 +939,25 @@ fn synthesize_jvp_function(
                 if let Some(&dp) = tangent_of.get(&pid) {
                     match pty {
                         MirTy::F64 => {
-                            insts.push(MirInst::ConstFloat { dst: dp, val: 0.0 });
+                            emit_zero_f64_tangent(dp, vec_k, &mut insts);
                         }
                         MirTy::Ptr => {
                             if mutated_ptrs.contains(&pid) {
-                                insts.push(MirInst::RuntimeCall {
-                                    dst: Some(dp),
-                                    symbol: "sci_ad_zero_like".into(),
-                                    args: vec![pid],
-                                    ret_ty: MirTy::Ptr,
-                                });
+                                if let Some(k) = vec_k {
+                                    insts.push(MirInst::RuntimeCall {
+                                        dst: Some(dp),
+                                        symbol: "sci_vad_zero_like".into(),
+                                        args: vec![pid, k],
+                                        ret_ty: MirTy::Ptr,
+                                    });
+                                } else {
+                                    insts.push(MirInst::RuntimeCall {
+                                        dst: Some(dp),
+                                        symbol: "sci_ad_zero_like".into(),
+                                        args: vec![pid],
+                                        ret_ty: MirTy::Ptr,
+                                    });
+                                }
                             } else {
                                 insts.push(MirInst::ConstNull { dst: dp });
                             }
@@ -823,21 +969,22 @@ fn synthesize_jvp_function(
         }
 
         for inst in &blk.insts {
-            // Helper to get an F64 tangent (or allocate 0.0 if non-F64)
+            let inst_start = insts.len();
+            // Helper to get an F64 tangent (F64 in scalar mode, Ptr (*mut SciVec) in vectorized mode)
             let get_df = |loc: LocalId, locals: &mut Vec<MirTy>, insts: &mut Vec<MirInst>| -> LocalId {
                 if let Some(&d) = tangent_of.get(&loc) {
-                    if locals[d.0 as usize] == MirTy::F64 {
+                    if orig.locals[loc.0 as usize] == MirTy::F64 {
                         return d;
                     }
                 }
-                let z = alloc(locals, MirTy::F64);
-                insts.push(MirInst::ConstFloat { dst: z, val: 0.0 });
+                let z = alloc(locals, tangent_mir_ty(MirTy::F64, vectorized));
+                emit_zero_f64_tangent(z, vec_k, insts);
                 z
             };
             // Helper to get a Ptr tangent (or allocate null if not tracked)
             let get_dp = |loc: LocalId, locals: &mut Vec<MirTy>, insts: &mut Vec<MirInst>| -> LocalId {
                 if let Some(&d) = tangent_of.get(&loc) {
-                    if locals[d.0 as usize] == MirTy::Ptr {
+                    if orig.locals[loc.0 as usize] == MirTy::Ptr {
                         return d;
                     }
                 }
@@ -854,16 +1001,16 @@ fn synthesize_jvp_function(
                 tangent_of.contains_key(&d) && inst_reads_local(inst, d)
             });
 
-            // Special handling for `Call` (we replace the primal call with `callee__jvp_pair` when active)
+            // Special handling for `Call` (replace primal call with `callee__jvp_pair` / `callee__vjvp_pair` when active)
             if let MirInst::Call { dst, callee, args } = inst {
                 let any_arg_active = args.iter().any(|a| active.contains(a));
                 if !any_arg_active {
                     insts.push(inst.clone());
                     if let Some(d) = dst {
                         if let Some(&dd) = tangent_of.get(d) {
-                            match locals[dd.0 as usize] {
+                            match orig.locals[d.0 as usize] {
                                 MirTy::F64 => {
-                                    insts.push(MirInst::ConstFloat { dst: dd, val: 0.0 });
+                                    emit_zero_f64_tangent(dd, vec_k, &mut insts);
                                 }
                                 MirTy::Ptr => {
                                     if mutated_ptrs.contains(d) {
@@ -881,6 +1028,9 @@ fn synthesize_jvp_function(
                             }
                         }
                     }
+                    if let Some(k) = vec_k {
+                        rewrite_ad_calls_to_vad(&mut insts[inst_start..], k);
+                    }
                     continue;
                 }
 
@@ -891,7 +1041,11 @@ fn synthesize_jvp_function(
                 };
 
                 helper_deps.push(callee.clone());
-                let callee_jvp = format!("{callee}__jvp_pair");
+                let callee_jvp = if vectorized {
+                    format!("{callee}__vjvp_pair")
+                } else {
+                    format!("{callee}__jvp_pair")
+                };
 
                 let mut jvp_args = Vec::new();
                 for (arg_idx, &a) in args.iter().enumerate() {
@@ -913,6 +1067,9 @@ fn synthesize_jvp_function(
                         _ => {}
                     }
                 }
+                if let Some(k) = vec_k {
+                    jvp_args.push(k);
+                }
 
                 match callee_orig.ret_ty {
                     MirTy::F64 => {
@@ -930,12 +1087,20 @@ fn synthesize_jvp_function(
                                 ty: MirTy::F64,
                             });
                             if let Some(&dd) = tangent_of.get(d) {
-                                insts.push(MirInst::TupleGetScalar {
-                                    dst: dd,
-                                    tup: pair_tmp,
-                                    idx: 1,
-                                    ty: MirTy::F64,
-                                });
+                                if vectorized {
+                                    insts.push(MirInst::TupleGetPtr {
+                                        dst: dd,
+                                        tup: pair_tmp,
+                                        idx: 1,
+                                    });
+                                } else {
+                                    insts.push(MirInst::TupleGetScalar {
+                                        dst: dd,
+                                        tup: pair_tmp,
+                                        idx: 1,
+                                        ty: MirTy::F64,
+                                    });
+                                }
                             }
                         }
                     }
@@ -982,6 +1147,9 @@ fn synthesize_jvp_function(
                         });
                     }
                 }
+                if let Some(k) = vec_k {
+                    rewrite_ad_calls_to_vad(&mut insts[inst_start..], k);
+                }
                 continue;
             }
 
@@ -999,13 +1167,18 @@ fn synthesize_jvp_function(
                         symbol,
                         args,
                         *dst,
+                        &orig.locals,
                         &tangent_of,
                         &mut locals,
                         &mut insts,
                         inst,
                         &active,
                         &mutated_ptrs,
+                        vec_k,
                     )?;
+                    if let Some(k) = vec_k {
+                        rewrite_ad_calls_to_vad(&mut insts[inst_start..], k);
+                    }
                     continue;
                 }
             }
@@ -1014,7 +1187,7 @@ fn synthesize_jvp_function(
             let (eff_dst, eff_ddst) = if let Some(d) = aliased_dst {
                 let ty = orig.locals[d.0 as usize];
                 let p_tmp = alloc(&mut locals, ty);
-                let d_tmp = alloc(&mut locals, ty);
+                let d_tmp = alloc(&mut locals, tangent_mir_ty(ty, vectorized));
                 insts.push(replace_inst_dst(inst, p_tmp));
                 (Some(p_tmp), Some(d_tmp))
             } else {
@@ -1027,10 +1200,7 @@ fn synthesize_jvp_function(
             match inst {
                 MirInst::ConstFloat { .. } => {
                     if let Some(ddst) = eff_ddst {
-                        insts.push(MirInst::ConstFloat {
-                            dst: ddst,
-                            val: 0.0,
-                        });
+                        emit_zero_f64_tangent(ddst, vec_k, &mut insts);
                     }
                 }
                 MirInst::ConstNull { .. } => {
@@ -1047,16 +1217,13 @@ fn synthesize_jvp_function(
                     }
                 }
                 MirInst::StopGrad { .. } => {
-                    if let Some(ddst) = eff_ddst {
-                        match locals[ddst.0 as usize] {
+                    if let (Some(od), Some(ddst)) = (orig_dst, eff_ddst) {
+                        match orig.locals[od.0 as usize] {
                             MirTy::F64 => {
-                                insts.push(MirInst::ConstFloat {
-                                    dst: ddst,
-                                    val: 0.0,
-                                });
+                                emit_zero_f64_tangent(ddst, vec_k, &mut insts);
                             }
                             MirTy::Ptr => {
-                                if orig_dst.is_some_and(|d| mutated_ptrs.contains(&d)) {
+                                if mutated_ptrs.contains(&od) {
                                     insts.push(MirInst::RuntimeCall {
                                         dst: Some(ddst),
                                         symbol: "sci_ad_zero_like".into(),
@@ -1077,14 +1244,14 @@ fn synthesize_jvp_function(
                     else_val,
                     ..
                 } => {
-                    if let Some(ddst) = eff_ddst {
-                        let dty = locals[ddst.0 as usize];
-                        let dt = match dty {
+                    if let (Some(od), Some(ddst)) = (orig_dst, eff_ddst) {
+                        let pty = orig.locals[od.0 as usize];
+                        let dt = match pty {
                             MirTy::F64 => get_df(*then_val, &mut locals, &mut insts),
                             MirTy::Ptr => get_dp(*then_val, &mut locals, &mut insts),
                             _ => unreachable!(),
                         };
-                        let de = match dty {
+                        let de = match pty {
                             MirTy::F64 => get_df(*else_val, &mut locals, &mut insts),
                             MirTy::Ptr => get_dp(*else_val, &mut locals, &mut insts),
                             _ => unreachable!(),
@@ -1117,14 +1284,12 @@ fn synthesize_jvp_function(
                                 primal_out,
                                 ddst,
                                 active.contains(src),
+                                vec_k,
                                 &mut locals,
                                 &mut insts,
                             )?;
                         } else {
-                            insts.push(MirInst::ConstFloat {
-                                dst: ddst,
-                                val: 0.0,
-                            });
+                            emit_zero_f64_tangent(ddst, vec_k, &mut insts);
                         }
                     }
                 }
@@ -1139,14 +1304,12 @@ fn synthesize_jvp_function(
                                 dr,
                                 ddst,
                                 active.contains(lhs) || active.contains(rhs),
+                                vec_k,
                                 &mut locals,
                                 &mut insts,
                             )?;
                         } else {
-                            insts.push(MirInst::ConstFloat {
-                                dst: ddst,
-                                val: 0.0,
-                            });
+                            emit_zero_f64_tangent(ddst, vec_k, &mut insts);
                         }
                     }
                 }
@@ -1161,10 +1324,7 @@ fn synthesize_jvp_function(
                                 ret_ty: MirTy::F64,
                             });
                         } else {
-                            insts.push(MirInst::ConstFloat {
-                                dst: ddst,
-                                val: 0.0,
-                            });
+                            emit_zero_f64_tangent(ddst, vec_k, &mut insts);
                         }
                     }
                 }
@@ -1191,10 +1351,7 @@ fn synthesize_jvp_function(
                                 ret_ty: MirTy::F64,
                             });
                         } else {
-                            insts.push(MirInst::ConstFloat {
-                                dst: ddst,
-                                val: 0.0,
-                            });
+                            emit_zero_f64_tangent(ddst, vec_k, &mut insts);
                         }
                     }
                 }
@@ -1242,10 +1399,7 @@ fn synthesize_jvp_function(
                                     ret_ty: MirTy::F64,
                                 });
                             } else {
-                                insts.push(MirInst::ConstFloat {
-                                    dst: ddst,
-                                    val: 0.0,
-                                });
+                                emit_zero_f64_tangent(ddst, vec_k, &mut insts);
                             }
                         }
                     }
@@ -1301,7 +1455,9 @@ fn synthesize_jvp_function(
                         eff_ddst,
                         orig_dst.is_some_and(|d| mutated_ptrs.contains(&d)),
                         &active,
+                        &orig.locals,
                         &tangent_of,
+                        vec_k,
                         &mut locals,
                         &mut insts,
                     )?;
@@ -1311,10 +1467,10 @@ fn synthesize_jvp_function(
                     prefix_args,
                     ..
                 } => {
-                    if let Some(ddst) = eff_ddst {
+                    if let (Some(od), Some(ddst)) = (orig_dst, eff_ddst) {
                         if is_inactive_result_runtime_sym(symbol) {
-                            match locals[ddst.0 as usize] {
-                                MirTy::F64 => insts.push(MirInst::ConstFloat { dst: ddst, val: 0.0 }),
+                            match orig.locals[od.0 as usize] {
+                                MirTy::F64 => emit_zero_f64_tangent(ddst, vec_k, &mut insts),
                                 MirTy::Ptr => insts.push(MirInst::ConstNull { dst: ddst }),
                                 _ => {}
                             }
@@ -1323,8 +1479,8 @@ fn synthesize_jvp_function(
                                 "runtime function `{symbol}` has no analytical derivative"
                             ));
                         } else {
-                            match locals[ddst.0 as usize] {
-                                MirTy::F64 => insts.push(MirInst::ConstFloat { dst: ddst, val: 0.0 }),
+                            match orig.locals[od.0 as usize] {
+                                MirTy::F64 => emit_zero_f64_tangent(ddst, vec_k, &mut insts),
                                 MirTy::Ptr => insts.push(MirInst::ConstNull { dst: ddst }),
                                 _ => {}
                             }
@@ -1357,7 +1513,7 @@ fn synthesize_jvp_function(
                 )
             );
             if let (Some(od), Some(ed), Some(edd)) = (orig_dst, eff_dst, eff_ddst) {
-                if locals[edd.0 as usize] == MirTy::Ptr
+                if orig.locals[od.0 as usize] == MirTy::Ptr
                     && mutated_ptrs.contains(&od)
                     && !already_ensured
                 {
@@ -1385,14 +1541,18 @@ fn synthesize_jvp_function(
                     });
                 }
             }
+
+            if let Some(k) = vec_k {
+                rewrite_ad_calls_to_vad(&mut insts[inst_start..], k);
+            }
         }
 
         // Transform block terminator according to `mode`
         let term = match (&blk.term, mode) {
             (MirTerm::Return(Some(rv)), JvpReturnMode::ScalarTangentOnly) => {
                 let drv = tangent_of.get(rv).copied().unwrap_or_else(|| {
-                    let z = alloc(&mut locals, MirTy::F64);
-                    insts.push(MirInst::ConstFloat { dst: z, val: 0.0 });
+                    let z = alloc(&mut locals, tangent_mir_ty(MirTy::F64, vectorized));
+                    emit_zero_f64_tangent(z, vec_k, &mut insts);
                     z
                 });
                 MirTerm::Return(Some(drv))
@@ -1400,8 +1560,8 @@ fn synthesize_jvp_function(
             (MirTerm::Return(Some(rv)), JvpReturnMode::Pair) => match orig.ret_ty {
                 MirTy::F64 => {
                     let drv = tangent_of.get(rv).copied().unwrap_or_else(|| {
-                        let z = alloc(&mut locals, MirTy::F64);
-                        insts.push(MirInst::ConstFloat { dst: z, val: 0.0 });
+                        let z = alloc(&mut locals, tangent_mir_ty(MirTy::F64, vectorized));
+                        emit_zero_f64_tangent(z, vec_k, &mut insts);
                         z
                     });
                     let two = alloc(&mut locals, MirTy::I64);
@@ -1419,12 +1579,23 @@ fn synthesize_jvp_function(
                         val: *rv,
                         ty: MirTy::F64,
                     });
-                    insts.push(MirInst::TupleSetScalar {
-                        tup,
-                        idx: 1,
-                        val: drv,
-                        ty: MirTy::F64,
-                    });
+                    if vectorized {
+                        let i1 = alloc(&mut locals, MirTy::I64);
+                        insts.push(MirInst::ConstInt { dst: i1, val: 1 });
+                        insts.push(MirInst::RuntimeCall {
+                            dst: None,
+                            symbol: "sci_tuple_set_ptr".into(),
+                            args: vec![tup, i1, drv],
+                            ret_ty: MirTy::Void,
+                        });
+                    } else {
+                        insts.push(MirInst::TupleSetScalar {
+                            tup,
+                            idx: 1,
+                            val: drv,
+                            ty: MirTy::F64,
+                        });
+                    }
                     MirTerm::Return(Some(tup))
                 }
                 MirTy::Ptr => {
@@ -1495,6 +1666,7 @@ fn emit_unary_jvp(
     primal_out: LocalId,
     ddst: LocalId,
     src_active: bool,
+    vec_k: Option<LocalId>,
     locals: &mut Vec<MirTy>,
     insts: &mut Vec<MirInst>,
 ) -> Result<(), String> {
@@ -1505,11 +1677,7 @@ fn emit_unary_jvp(
     };
     match op {
         MirUnaryOp::FNeg => {
-            insts.push(MirInst::Unary {
-                dst: ddst,
-                op: MirUnaryOp::FNeg,
-                src: dsrc,
-            });
+            emit_neg_df(ddst, dsrc, vec_k, insts);
         }
         MirUnaryOp::Sin => {
             let c = alloc(MirTy::F64);
@@ -1518,12 +1686,7 @@ fn emit_unary_jvp(
                 op: MirUnaryOp::Cos,
                 src,
             });
-            insts.push(MirInst::Binary {
-                dst: ddst,
-                op: MirBinOp::FMul,
-                lhs: c,
-                rhs: dsrc,
-            });
+            emit_scale_df(ddst, c, dsrc, vec_k, insts);
         }
         MirUnaryOp::Cos => {
             let s = alloc(MirTy::F64);
@@ -1538,28 +1701,13 @@ fn emit_unary_jvp(
                 op: MirUnaryOp::FNeg,
                 src: s,
             });
-            insts.push(MirInst::Binary {
-                dst: ddst,
-                op: MirBinOp::FMul,
-                lhs: ns,
-                rhs: dsrc,
-            });
+            emit_scale_df(ddst, ns, dsrc, vec_k, insts);
         }
         MirUnaryOp::Exp => {
-            insts.push(MirInst::Binary {
-                dst: ddst,
-                op: MirBinOp::FMul,
-                lhs: primal_out,
-                rhs: dsrc,
-            });
+            emit_scale_df(ddst, primal_out, dsrc, vec_k, insts);
         }
         MirUnaryOp::Ln => {
-            insts.push(MirInst::Binary {
-                dst: ddst,
-                op: MirBinOp::FDiv,
-                lhs: dsrc,
-                rhs: src,
-            });
+            emit_div_df(ddst, dsrc, src, vec_k, insts);
         }
         MirUnaryOp::Sqrt => {
             let two = alloc(MirTy::F64);
@@ -1571,12 +1719,7 @@ fn emit_unary_jvp(
                 lhs: two,
                 rhs: primal_out,
             });
-            insts.push(MirInst::Binary {
-                dst: ddst,
-                op: MirBinOp::FDiv,
-                lhs: dsrc,
-                rhs: denom,
-            });
+            emit_div_df(ddst, dsrc, denom, vec_k, insts);
         }
         MirUnaryOp::Tan => {
             let c = alloc(MirTy::F64);
@@ -1592,52 +1735,56 @@ fn emit_unary_jvp(
                 lhs: c,
                 rhs: c,
             });
-            insts.push(MirInst::Binary {
-                dst: ddst,
-                op: MirBinOp::FDiv,
-                lhs: dsrc,
-                rhs: c2,
-            });
+            emit_div_df(ddst, dsrc, c2, vec_k, insts);
         }
         MirUnaryOp::Abs => {
-            let zero = alloc(MirTy::F64);
-            insts.push(MirInst::ConstFloat {
-                dst: zero,
-                val: 0.0,
-            });
-            let neg_du = alloc(MirTy::F64);
-            insts.push(MirInst::Unary {
-                dst: neg_du,
-                op: MirUnaryOp::FNeg,
-                src: dsrc,
-            });
-            let is_lt = alloc(MirTy::Bool);
-            insts.push(MirInst::Binary {
-                dst: is_lt,
-                op: MirBinOp::FLt,
-                lhs: src,
-                rhs: zero,
-            });
-            let s1 = alloc(MirTy::F64);
-            insts.push(MirInst::Select {
-                dst: s1,
-                cond: is_lt,
-                then_val: neg_du,
-                else_val: zero,
-            });
-            let is_gt = alloc(MirTy::Bool);
-            insts.push(MirInst::Binary {
-                dst: is_gt,
-                op: MirBinOp::FGt,
-                lhs: src,
-                rhs: zero,
-            });
-            insts.push(MirInst::Select {
-                dst: ddst,
-                cond: is_gt,
-                then_val: dsrc,
-                else_val: s1,
-            });
+            if let Some(k) = vec_k {
+                insts.push(MirInst::RuntimeCall {
+                    dst: Some(ddst),
+                    symbol: "sci_vad_abs_deriv".into(),
+                    args: vec![src, dsrc, k],
+                    ret_ty: MirTy::Ptr,
+                });
+            } else {
+                let zero = alloc(MirTy::F64);
+                insts.push(MirInst::ConstFloat {
+                    dst: zero,
+                    val: 0.0,
+                });
+                let neg_du = alloc(MirTy::F64);
+                insts.push(MirInst::Unary {
+                    dst: neg_du,
+                    op: MirUnaryOp::FNeg,
+                    src: dsrc,
+                });
+                let is_lt = alloc(MirTy::Bool);
+                insts.push(MirInst::Binary {
+                    dst: is_lt,
+                    op: MirBinOp::FLt,
+                    lhs: src,
+                    rhs: zero,
+                });
+                let s1 = alloc(MirTy::F64);
+                insts.push(MirInst::Select {
+                    dst: s1,
+                    cond: is_lt,
+                    then_val: neg_du,
+                    else_val: zero,
+                });
+                let is_gt = alloc(MirTy::Bool);
+                insts.push(MirInst::Binary {
+                    dst: is_gt,
+                    op: MirBinOp::FGt,
+                    lhs: src,
+                    rhs: zero,
+                });
+                insts.push(MirInst::Select {
+                    dst: ddst,
+                    cond: is_gt,
+                    then_val: dsrc,
+                    else_val: s1,
+                });
+            }
         }
         _ => {
             if src_active {
@@ -1645,10 +1792,7 @@ fn emit_unary_jvp(
                     "unary operation `{op:?}` has no analytical derivative"
                 ));
             }
-            insts.push(MirInst::ConstFloat {
-                dst: ddst,
-                val: 0.0,
-            });
+            emit_zero_f64_tangent(ddst, vec_k, insts);
         }
     }
     Ok(())
@@ -1663,6 +1807,7 @@ fn emit_binary_jvp(
     dr: LocalId,
     ddst: LocalId,
     is_active: bool,
+    vec_k: Option<LocalId>,
     locals: &mut Vec<MirTy>,
     insts: &mut Vec<MirInst>,
 ) -> Result<(), String> {
@@ -1673,78 +1818,114 @@ fn emit_binary_jvp(
     };
     match op {
         MirBinOp::FAdd => {
-            insts.push(MirInst::Binary {
-                dst: ddst,
-                op: MirBinOp::FAdd,
-                lhs: dl,
-                rhs: dr,
-            });
+            if let Some(k) = vec_k {
+                insts.push(MirInst::RuntimeCall {
+                    dst: Some(ddst),
+                    symbol: "sci_vad_add".into(),
+                    args: vec![dl, dr, k],
+                    ret_ty: MirTy::Ptr,
+                });
+            } else {
+                insts.push(MirInst::Binary {
+                    dst: ddst,
+                    op: MirBinOp::FAdd,
+                    lhs: dl,
+                    rhs: dr,
+                });
+            }
         }
         MirBinOp::FSub => {
-            insts.push(MirInst::Binary {
-                dst: ddst,
-                op: MirBinOp::FSub,
-                lhs: dl,
-                rhs: dr,
-            });
+            if let Some(k) = vec_k {
+                insts.push(MirInst::RuntimeCall {
+                    dst: Some(ddst),
+                    symbol: "sci_vad_sub".into(),
+                    args: vec![dl, dr, k],
+                    ret_ty: MirTy::Ptr,
+                });
+            } else {
+                insts.push(MirInst::Binary {
+                    dst: ddst,
+                    op: MirBinOp::FSub,
+                    lhs: dl,
+                    rhs: dr,
+                });
+            }
         }
         MirBinOp::FMul => {
-            let t1 = alloc(MirTy::F64);
-            let t2 = alloc(MirTy::F64);
-            insts.push(MirInst::Binary {
-                dst: t1,
-                op: MirBinOp::FMul,
-                lhs,
-                rhs: dr,
-            });
-            insts.push(MirInst::Binary {
-                dst: t2,
-                op: MirBinOp::FMul,
-                lhs: dl,
-                rhs,
-            });
-            insts.push(MirInst::Binary {
-                dst: ddst,
-                op: MirBinOp::FAdd,
-                lhs: t1,
-                rhs: t2,
-            });
+            if let Some(k) = vec_k {
+                insts.push(MirInst::RuntimeCall {
+                    dst: Some(ddst),
+                    symbol: "sci_vad_lincomb2".into(),
+                    args: vec![rhs, dl, lhs, dr, k],
+                    ret_ty: MirTy::Ptr,
+                });
+            } else {
+                let t1 = alloc(MirTy::F64);
+                let t2 = alloc(MirTy::F64);
+                insts.push(MirInst::Binary {
+                    dst: t1,
+                    op: MirBinOp::FMul,
+                    lhs,
+                    rhs: dr,
+                });
+                insts.push(MirInst::Binary {
+                    dst: t2,
+                    op: MirBinOp::FMul,
+                    lhs: dl,
+                    rhs,
+                });
+                insts.push(MirInst::Binary {
+                    dst: ddst,
+                    op: MirBinOp::FAdd,
+                    lhs: t1,
+                    rhs: t2,
+                });
+            }
         }
         MirBinOp::FDiv => {
-            let t1 = alloc(MirTy::F64);
-            let t2 = alloc(MirTy::F64);
-            let num = alloc(MirTy::F64);
-            let den = alloc(MirTy::F64);
-            insts.push(MirInst::Binary {
-                dst: t1,
-                op: MirBinOp::FMul,
-                lhs: dl,
-                rhs,
-            });
-            insts.push(MirInst::Binary {
-                dst: t2,
-                op: MirBinOp::FMul,
-                lhs,
-                rhs: dr,
-            });
-            insts.push(MirInst::Binary {
-                dst: num,
-                op: MirBinOp::FSub,
-                lhs: t1,
-                rhs: t2,
-            });
-            insts.push(MirInst::Binary {
-                dst: den,
-                op: MirBinOp::FMul,
-                lhs: rhs,
-                rhs,
-            });
-            insts.push(MirInst::Binary {
-                dst: ddst,
-                op: MirBinOp::FDiv,
-                lhs: num,
-                rhs: den,
-            });
+            if let Some(k) = vec_k {
+                insts.push(MirInst::RuntimeCall {
+                    dst: Some(ddst),
+                    symbol: "sci_vad_div".into(),
+                    args: vec![lhs, dl, rhs, dr, k],
+                    ret_ty: MirTy::Ptr,
+                });
+            } else {
+                let t1 = alloc(MirTy::F64);
+                let t2 = alloc(MirTy::F64);
+                let num = alloc(MirTy::F64);
+                let den = alloc(MirTy::F64);
+                insts.push(MirInst::Binary {
+                    dst: t1,
+                    op: MirBinOp::FMul,
+                    lhs: dl,
+                    rhs,
+                });
+                insts.push(MirInst::Binary {
+                    dst: t2,
+                    op: MirBinOp::FMul,
+                    lhs,
+                    rhs: dr,
+                });
+                insts.push(MirInst::Binary {
+                    dst: num,
+                    op: MirBinOp::FSub,
+                    lhs: t1,
+                    rhs: t2,
+                });
+                insts.push(MirInst::Binary {
+                    dst: den,
+                    op: MirBinOp::FMul,
+                    lhs: rhs,
+                    rhs,
+                });
+                insts.push(MirInst::Binary {
+                    dst: ddst,
+                    op: MirBinOp::FDiv,
+                    lhs: num,
+                    rhs: den,
+                });
+            }
         }
         MirBinOp::FPow => {
             insts.push(MirInst::RuntimeCall {
@@ -1790,10 +1971,7 @@ fn emit_binary_jvp(
                     "binary operation `{op:?}` has no analytical derivative"
                 ));
             }
-            insts.push(MirInst::ConstFloat {
-                dst: ddst,
-                val: 0.0,
-            });
+            emit_zero_f64_tangent(ddst, vec_k, insts);
         }
     }
     Ok(())
@@ -1808,20 +1986,23 @@ fn emit_mutating_runtime_call_jvp(
     symbol: &str,
     args: &[LocalId],
     dst: Option<LocalId>,
+    orig_locals: &[MirTy],
     tangent_of: &IndexMap<LocalId, LocalId>,
     locals: &mut Vec<MirTy>,
     insts: &mut Vec<MirInst>,
     primal_inst: &MirInst,
     active: &HashSet<LocalId>,
     mutated_ptrs: &HashSet<LocalId>,
+    vec_k: Option<LocalId>,
 ) -> Result<(), String> {
+    let vectorized = vec_k.is_some();
     let any_active = args.iter().any(|a| active.contains(a));
     if !any_active {
         insts.push(primal_inst.clone());
         if let Some(d) = dst {
             if let Some(&dd) = tangent_of.get(&d) {
-                match locals[dd.0 as usize] {
-                    MirTy::F64 => insts.push(MirInst::ConstFloat { dst: dd, val: 0.0 }),
+                match orig_locals[d.0 as usize] {
+                    MirTy::F64 => emit_zero_f64_tangent(dd, vec_k, insts),
                     MirTy::Ptr => insts.push(MirInst::ConstNull { dst: dd }),
                     _ => {}
                 }
@@ -1832,18 +2013,18 @@ fn emit_mutating_runtime_call_jvp(
 
     let get_df = |loc: LocalId, locals: &mut Vec<MirTy>, insts: &mut Vec<MirInst>| -> LocalId {
         if let Some(&d) = tangent_of.get(&loc) {
-            if locals[d.0 as usize] == MirTy::F64 {
+            if orig_locals[loc.0 as usize] == MirTy::F64 {
                 return d;
             }
         }
         let z = LocalId(locals.len() as u32);
-        locals.push(MirTy::F64);
-        insts.push(MirInst::ConstFloat { dst: z, val: 0.0 });
+        locals.push(tangent_mir_ty(MirTy::F64, vectorized));
+        emit_zero_f64_tangent(z, vec_k, insts);
         z
     };
     let get_dp = |loc: LocalId, locals: &mut Vec<MirTy>, insts: &mut Vec<MirInst>| -> LocalId {
         if let Some(&d) = tangent_of.get(&loc) {
-            if locals[d.0 as usize] == MirTy::Ptr {
+            if orig_locals[loc.0 as usize] == MirTy::Ptr {
                 return d;
             }
         }
@@ -2303,7 +2484,7 @@ fn emit_mutating_runtime_call_jvp(
 
     // If `dst` is a mutated ptr (e.g. `sci_obj_vec_remove`), ensure shadow if needed
     if let (Some(d), Some(ddst)) = (dst, dd) {
-        if locals[ddst.0 as usize] == MirTy::Ptr && mutated_ptrs.contains(&d) {
+        if orig_locals[d.0 as usize] == MirTy::Ptr && mutated_ptrs.contains(&d) {
             let ensured = LocalId(locals.len() as u32);
             locals.push(MirTy::Ptr);
             insts.push(MirInst::RuntimeCall {
@@ -2331,10 +2512,13 @@ fn emit_runtime_call_jvp(
     ddst: Option<LocalId>,
     needs_mutable_shadow: bool,
     active: &HashSet<LocalId>,
+    orig_locals: &[MirTy],
     tangent_of: &IndexMap<LocalId, LocalId>,
+    vec_k: Option<LocalId>,
     locals: &mut Vec<MirTy>,
     insts: &mut Vec<MirInst>,
 ) -> Result<(), String> {
+    let vectorized = vec_k.is_some();
     let alloc = |locals: &mut Vec<MirTy>, ty: MirTy| -> LocalId {
         let id = LocalId(locals.len() as u32);
         locals.push(ty);
@@ -2342,17 +2526,17 @@ fn emit_runtime_call_jvp(
     };
     let get_df = |loc: LocalId, locals: &mut Vec<MirTy>, insts: &mut Vec<MirInst>| -> LocalId {
         if let Some(&d) = tangent_of.get(&loc) {
-            if locals[d.0 as usize] == MirTy::F64 {
+            if orig_locals[loc.0 as usize] == MirTy::F64 {
                 return d;
             }
         }
-        let z = alloc(locals, MirTy::F64);
-        insts.push(MirInst::ConstFloat { dst: z, val: 0.0 });
+        let z = alloc(locals, tangent_mir_ty(MirTy::F64, vectorized));
+        emit_zero_f64_tangent(z, vec_k, insts);
         z
     };
     let get_dp = |loc: LocalId, locals: &mut Vec<MirTy>, insts: &mut Vec<MirInst>| -> LocalId {
         if let Some(&d) = tangent_of.get(&loc) {
-            if locals[d.0 as usize] == MirTy::Ptr {
+            if orig_locals[loc.0 as usize] == MirTy::Ptr {
                 return d;
             }
         }
@@ -2366,12 +2550,21 @@ fn emit_runtime_call_jvp(
         "sci_vec_new" | "sci_vec_ones" => {
             if let Some(dd) = ddst {
                 if needs_mutable_shadow {
-                    insts.push(MirInst::RuntimeCall {
-                        dst: Some(dd),
-                        symbol: "sci_vec_new".into(),
-                        args: vec![args[0]],
-                        ret_ty: MirTy::Ptr,
-                    });
+                    if let Some(k) = vec_k {
+                        insts.push(MirInst::RuntimeCall {
+                            dst: Some(dd),
+                            symbol: "sci_vad_zero_like".into(),
+                            args: vec![primal_out.unwrap(), k],
+                            ret_ty: MirTy::Ptr,
+                        });
+                    } else {
+                        insts.push(MirInst::RuntimeCall {
+                            dst: Some(dd),
+                            symbol: "sci_vec_new".into(),
+                            args: vec![args[0]],
+                            ret_ty: MirTy::Ptr,
+                        });
+                    }
                 } else {
                     insts.push(MirInst::ConstNull { dst: dd });
                 }
@@ -2381,12 +2574,21 @@ fn emit_runtime_call_jvp(
         "sci_mat_new" | "sci_mat_ones" => {
             if let Some(dd) = ddst {
                 if needs_mutable_shadow {
-                    insts.push(MirInst::RuntimeCall {
-                        dst: Some(dd),
-                        symbol: "sci_mat_new".into(),
-                        args: vec![args[0], args[1]],
-                        ret_ty: MirTy::Ptr,
-                    });
+                    if let Some(k) = vec_k {
+                        insts.push(MirInst::RuntimeCall {
+                            dst: Some(dd),
+                            symbol: "sci_vad_zero_like".into(),
+                            args: vec![primal_out.unwrap(), k],
+                            ret_ty: MirTy::Ptr,
+                        });
+                    } else {
+                        insts.push(MirInst::RuntimeCall {
+                            dst: Some(dd),
+                            symbol: "sci_mat_new".into(),
+                            args: vec![args[0], args[1]],
+                            ret_ty: MirTy::Ptr,
+                        });
+                    }
                 } else {
                     insts.push(MirInst::ConstNull { dst: dd });
                 }
@@ -2396,12 +2598,21 @@ fn emit_runtime_call_jvp(
         "sci_mat_eye" => {
             if let Some(dd) = ddst {
                 if needs_mutable_shadow {
-                    insts.push(MirInst::RuntimeCall {
-                        dst: Some(dd),
-                        symbol: "sci_mat_new".into(),
-                        args: vec![args[0], args[0]],
-                        ret_ty: MirTy::Ptr,
-                    });
+                    if let Some(k) = vec_k {
+                        insts.push(MirInst::RuntimeCall {
+                            dst: Some(dd),
+                            symbol: "sci_vad_zero_like".into(),
+                            args: vec![primal_out.unwrap(), k],
+                            ret_ty: MirTy::Ptr,
+                        });
+                    } else {
+                        insts.push(MirInst::RuntimeCall {
+                            dst: Some(dd),
+                            symbol: "sci_mat_new".into(),
+                            args: vec![args[0], args[0]],
+                            ret_ty: MirTy::Ptr,
+                        });
+                    }
                 } else {
                     insts.push(MirInst::ConstNull { dst: dd });
                 }
@@ -2411,12 +2622,21 @@ fn emit_runtime_call_jvp(
         "sci_tuple_new" => {
             if let Some(dd) = ddst {
                 if needs_mutable_shadow {
-                    insts.push(MirInst::RuntimeCall {
-                        dst: Some(dd),
-                        symbol: "sci_tuple_new".into(),
-                        args: vec![args[0]],
-                        ret_ty: MirTy::Ptr,
-                    });
+                    if let Some(k) = vec_k {
+                        insts.push(MirInst::RuntimeCall {
+                            dst: Some(dd),
+                            symbol: "sci_vad_zero_like".into(),
+                            args: vec![primal_out.unwrap(), k],
+                            ret_ty: MirTy::Ptr,
+                        });
+                    } else {
+                        insts.push(MirInst::RuntimeCall {
+                            dst: Some(dd),
+                            symbol: "sci_tuple_new".into(),
+                            args: vec![args[0]],
+                            ret_ty: MirTy::Ptr,
+                        });
+                    }
                 } else {
                     insts.push(MirInst::ConstNull { dst: dd });
                 }
@@ -2426,17 +2646,26 @@ fn emit_runtime_call_jvp(
         "sci_obj_vec_new" => {
             if let Some(dd) = ddst {
                 if needs_mutable_shadow {
-                    let one_rc = alloc(locals, MirTy::Bool);
-                    insts.push(MirInst::ConstBool {
-                        dst: one_rc,
-                        val: true,
-                    });
-                    insts.push(MirInst::RuntimeCall {
-                        dst: Some(dd),
-                        symbol: "sci_obj_vec_new".into(),
-                        args: vec![args[0], one_rc],
-                        ret_ty: MirTy::Ptr,
-                    });
+                    if let Some(k) = vec_k {
+                        insts.push(MirInst::RuntimeCall {
+                            dst: Some(dd),
+                            symbol: "sci_vad_zero_like".into(),
+                            args: vec![primal_out.unwrap(), k],
+                            ret_ty: MirTy::Ptr,
+                        });
+                    } else {
+                        let one_rc = alloc(locals, MirTy::Bool);
+                        insts.push(MirInst::ConstBool {
+                            dst: one_rc,
+                            val: true,
+                        });
+                        insts.push(MirInst::RuntimeCall {
+                            dst: Some(dd),
+                            symbol: "sci_obj_vec_new".into(),
+                            args: vec![args[0], one_rc],
+                            ret_ty: MirTy::Ptr,
+                        });
+                    }
                 } else {
                     insts.push(MirInst::ConstNull { dst: dd });
                 }
@@ -2451,6 +2680,13 @@ fn emit_runtime_call_jvp(
                         dst: Some(dd),
                         symbol: "sci_ad_copy_or_zero".into(),
                         args: vec![args[0], dp],
+                        ret_ty: MirTy::Ptr,
+                    });
+                } else if let Some(k) = vec_k {
+                    insts.push(MirInst::RuntimeCall {
+                        dst: Some(dd),
+                        symbol: "sci_vad_copy".into(),
+                        args: vec![dp, k],
                         ret_ty: MirTy::Ptr,
                     });
                 } else {
@@ -2532,8 +2768,8 @@ fn emit_runtime_call_jvp(
 
     if is_inactive_result_runtime_sym(symbol) {
         if let Some(dd) = ddst {
-            match locals[dd.0 as usize] {
-                MirTy::F64 => insts.push(MirInst::ConstFloat { dst: dd, val: 0.0 }),
+            match ret_ty {
+                MirTy::F64 => emit_zero_f64_tangent(dd, vec_k, insts),
                 MirTy::Ptr => insts.push(MirInst::ConstNull { dst: dd }),
                 _ => {}
             }
@@ -2544,8 +2780,8 @@ fn emit_runtime_call_jvp(
     let any_active = args.iter().any(|a| active.contains(a));
     if !any_active {
         if let Some(dd) = ddst {
-            match locals[dd.0 as usize] {
-                MirTy::F64 => insts.push(MirInst::ConstFloat { dst: dd, val: 0.0 }),
+            match ret_ty {
+                MirTy::F64 => emit_zero_f64_tangent(dd, vec_k, insts),
                 MirTy::Ptr => insts.push(MirInst::ConstNull { dst: dd }),
                 _ => {}
             }
@@ -2573,12 +2809,7 @@ fn emit_runtime_call_jvp(
                 args: vec![u],
                 ret_ty: MirTy::F64,
             });
-            insts.push(MirInst::Binary {
-                dst: dd,
-                op: MirBinOp::FMul,
-                lhs: c,
-                rhs: du,
-            });
+            emit_scale_df(dd, c, du, vec_k, insts);
         }
         "sci_cosh" => {
             let u = args[0];
@@ -2590,12 +2821,7 @@ fn emit_runtime_call_jvp(
                 args: vec![u],
                 ret_ty: MirTy::F64,
             });
-            insts.push(MirInst::Binary {
-                dst: dd,
-                op: MirBinOp::FMul,
-                lhs: s,
-                rhs: du,
-            });
+            emit_scale_df(dd, s, du, vec_k, insts);
         }
         "sci_tanh" => {
             let u = args[0];
@@ -2617,12 +2843,7 @@ fn emit_runtime_call_jvp(
                 lhs: one,
                 rhs: t2,
             });
-            insts.push(MirInst::Binary {
-                dst: dd,
-                op: MirBinOp::FMul,
-                lhs: sech2,
-                rhs: du,
-            });
+            emit_scale_df(dd, sech2, du, vec_k, insts);
         }
         "sci_atan" => {
             let u = args[0];
@@ -2643,12 +2864,7 @@ fn emit_runtime_call_jvp(
                 lhs: one,
                 rhs: u2,
             });
-            insts.push(MirInst::Binary {
-                dst: dd,
-                op: MirBinOp::FDiv,
-                lhs: du,
-                rhs: denom,
-            });
+            emit_div_df(dd, du, denom, vec_k, insts);
         }
         "sci_asin" | "sci_acos" => {
             let u = args[0];
@@ -2675,19 +2891,10 @@ fn emit_runtime_call_jvp(
                 op: MirUnaryOp::Sqrt,
                 src: diff,
             });
-            let q = alloc(locals, MirTy::F64);
-            insts.push(MirInst::Binary {
-                dst: q,
-                op: MirBinOp::FDiv,
-                lhs: du,
-                rhs: denom,
-            });
+            let q = alloc(locals, tangent_mir_ty(MirTy::F64, vectorized));
+            emit_div_df(q, du, denom, vec_k, insts);
             if symbol == "sci_acos" {
-                insts.push(MirInst::Unary {
-                    dst: dd,
-                    op: MirUnaryOp::FNeg,
-                    src: q,
-                });
+                emit_neg_df(dd, q, vec_k, insts);
             } else {
                 insts.push(MirInst::Copy { dst: dd, src: q });
             }
@@ -2711,12 +2918,7 @@ fn emit_runtime_call_jvp(
                 lhs: u,
                 rhs: ln_b,
             });
-            insts.push(MirInst::Binary {
-                dst: dd,
-                op: MirBinOp::FDiv,
-                lhs: du,
-                rhs: denom,
-            });
+            emit_div_df(dd, du, denom, vec_k, insts);
         }
         "sci_hypot" => {
             let dx = get_df(args[0], locals, insts);
@@ -2761,12 +2963,12 @@ fn emit_runtime_call_jvp(
         "sci_min_f64" => {
             let da = get_df(args[0], locals, insts);
             let db = get_df(args[1], locals, insts);
-            emit_binary_jvp(MirBinOp::FMin, args[0], da, args[1], db, dd, true, locals, insts)?;
+            emit_binary_jvp(MirBinOp::FMin, args[0], da, args[1], db, dd, true, vec_k, locals, insts)?;
         }
         "sci_max_f64" => {
             let da = get_df(args[0], locals, insts);
             let db = get_df(args[1], locals, insts);
-            emit_binary_jvp(MirBinOp::FMax, args[0], da, args[1], db, dd, true, locals, insts)?;
+            emit_binary_jvp(MirBinOp::FMax, args[0], da, args[1], db, dd, true, vec_k, locals, insts)?;
         }
         "sci_pow" => {
             let du = get_df(args[0], locals, insts);
@@ -2789,7 +2991,7 @@ fn emit_runtime_call_jvp(
                 _ => MirUnaryOp::Abs,
             };
             let du = get_df(args[0], locals, insts);
-            emit_unary_jvp(op, args[0], du, primal_out.unwrap(), dd, true, locals, insts)?;
+            emit_unary_jvp(op, args[0], du, primal_out.unwrap(), dd, true, vec_k, locals, insts)?;
         }
 
         // ---- Vector arithmetic, reductions, slicing, gather ----
@@ -3390,9 +3592,10 @@ fn emit_runtime_call_jvp(
 // ============================================================================
 
 /// Synthesizes `f__grad(x: Ptr, extra...) -> Ptr`:
-/// evaluates `f__jvp(x, e_i, extra...)` for each basis vector `e_i` (`i = 0..len(x)`).
+/// seeds the `k = len(x)` standard basis tangents and executes `f__vjvp(x, basis, extra..., k)`
+/// **once**, propagating all `k` directional derivatives in a single primal pass.
 fn build_grad_wrapper(
-    jvp_name: &str,
+    vjvp_name: &str,
     grad_name: &str,
     extra_param_tys: &[MirTy],
 ) -> MirFunction {
@@ -3411,97 +3614,39 @@ fn build_grad_wrapper(
         params.push((pid, ty));
         extra_params.push(pid);
     }
-    let n = alloc(MirTy::I64);
+    let k = alloc(MirTy::I64);
+    let basis = alloc(MirTy::Ptr);
+    let df = alloc(MirTy::Ptr);
     let grad = alloc(MirTy::Ptr);
-    let i = alloc(MirTy::I64);
-    let one_i = alloc(MirTy::I64);
-    let one_f = alloc(MirTy::F64);
-    let cond = alloc(MirTy::Bool);
-    let dx = alloc(MirTy::Ptr);
-    let df = alloc(MirTy::F64);
-    let next_i = alloc(MirTy::I64);
 
-    let mut jvp_args = Vec::with_capacity(2 + extra_params.len());
-    jvp_args.push(x);
-    jvp_args.push(dx);
-    jvp_args.extend_from_slice(&extra_params);
+    let mut vjvp_args = Vec::with_capacity(3 + extra_params.len());
+    vjvp_args.push(x);
+    vjvp_args.push(basis);
+    vjvp_args.extend_from_slice(&extra_params);
+    vjvp_args.push(k);
 
     let bb0 = MirBlock {
         id: BlockId(0),
         insts: vec![
-            MirInst::VecLen { dst: n, vec: x },
+            MirInst::VecLen { dst: k, vec: x },
             MirInst::RuntimeCall {
-                dst: Some(grad),
-                symbol: "sci_vec_new".into(),
-                args: vec![n],
+                dst: Some(basis),
+                symbol: "sci_vad_basis_vec".into(),
+                args: vec![x],
                 ret_ty: MirTy::Ptr,
-            },
-            MirInst::ConstInt { dst: i, val: 0 },
-            MirInst::ConstInt { dst: one_i, val: 1 },
-            MirInst::ConstFloat {
-                dst: one_f,
-                val: 1.0,
-            },
-        ],
-        term: MirTerm::Jump(BlockId(1)),
-    };
-
-    let bb1 = MirBlock {
-        id: BlockId(1),
-        insts: vec![MirInst::Binary {
-            dst: cond,
-            op: MirBinOp::ILt,
-            lhs: i,
-            rhs: n,
-        }],
-        term: MirTerm::Branch {
-            cond,
-            then_bb: BlockId(2),
-            else_bb: BlockId(3),
-        },
-    };
-
-    let bb2 = MirBlock {
-        id: BlockId(2),
-        insts: vec![
-            MirInst::RuntimeCall {
-                dst: Some(dx),
-                symbol: "sci_vec_new".into(),
-                args: vec![n],
-                ret_ty: MirTy::Ptr,
-            },
-            MirInst::VecSet {
-                vec: dx,
-                idx: i,
-                val: one_f,
             },
             MirInst::Call {
                 dst: Some(df),
-                callee: jvp_name.to_string(),
-                args: jvp_args,
+                callee: vjvp_name.to_string(),
+                args: vjvp_args,
             },
-            MirInst::VecSet {
-                vec: grad,
-                idx: i,
-                val: df,
-            },
-            MirInst::Binary {
-                dst: next_i,
-                op: MirBinOp::IAdd,
-                lhs: i,
-                rhs: one_i,
-            },
-            MirInst::Copy {
-                dst: i,
-                src: next_i,
+            MirInst::RuntimeCall {
+                dst: Some(grad),
+                symbol: "sci_vad_scalar_to_vec".into(),
+                args: vec![df, k],
+                ret_ty: MirTy::Ptr,
             },
         ],
-        term: MirTerm::Jump(BlockId(1)),
-    };
-
-    let bb3 = MirBlock {
-        id: BlockId(3),
-        insts: vec![],
         term: MirTerm::Return(Some(grad)),
     };
 
@@ -3510,17 +3655,16 @@ fn build_grad_wrapper(
         params,
         ret_ty: MirTy::Ptr,
         locals,
-        blocks: vec![bb0, bb1, bb2, bb3],
+        blocks: vec![bb0],
         is_exported: false,
         is_test: false,
     }
 }
 
 /// Synthesizes `eval__problem_vag(x: Ptr) -> Ptr (Eval)`:
-/// evaluates `eval__jvp_pair(x, e_i)` for each basis vector `e_i`, collects all `n`
-/// `(primal, d_eval)` pairs, and assembles a populated `Eval` with `fun`, `grad: Some(...)`,
-/// `ineq`, `ineq_jac: Some(...)`, `eq`, and `eq_jac: Some(...)`.
-fn build_problem_vag_wrapper(jvp_pair_name: &str, out_name: &str) -> MirFunction {
+/// executes `eval__vjvp_pair(x, basis, k)` **once**, returning a populated `Eval` with
+/// primal `fun`/`ineq`/`eq` and analytical `grad`/`ineq_jac`/`eq_jac` from that single pass.
+fn build_problem_vag_wrapper(vjvp_pair_name: &str, out_name: &str) -> MirFunction {
     let mut locals = Vec::new();
     let mut alloc = |ty: MirTy| -> LocalId {
         let id = LocalId(locals.len() as u32);
@@ -3529,104 +3673,45 @@ fn build_problem_vag_wrapper(jvp_pair_name: &str, out_name: &str) -> MirFunction
     };
 
     let x = alloc(MirTy::Ptr);
-    let n = alloc(MirTy::I64);
-    let one_i = alloc(MirTy::I64);
-    let is_rc = alloc(MirTy::Bool);
-    let pairs = alloc(MirTy::Ptr);
-    let i = alloc(MirTy::I64);
-    let one_f = alloc(MirTy::F64);
-    let cond = alloc(MirTy::Bool);
-    let dx = alloc(MirTy::Ptr);
+    let k = alloc(MirTy::I64);
+    let basis = alloc(MirTy::Ptr);
     let pair = alloc(MirTy::Ptr);
-    let next_i = alloc(MirTy::I64);
+    let primal = alloc(MirTy::Ptr);
+    let d_lanes = alloc(MirTy::Ptr);
     let out = alloc(MirTy::Ptr);
 
     let bb0 = MirBlock {
         id: BlockId(0),
         insts: vec![
-            MirInst::VecLen { dst: n, vec: x },
-            MirInst::ConstInt { dst: one_i, val: 1 },
-            MirInst::ConstBool {
-                dst: is_rc,
-                val: true,
-            },
+            MirInst::VecLen { dst: k, vec: x },
             MirInst::RuntimeCall {
-                dst: Some(pairs),
-                symbol: "sci_obj_vec_new".into(),
-                args: vec![n, is_rc],
+                dst: Some(basis),
+                symbol: "sci_vad_basis_vec".into(),
+                args: vec![x],
                 ret_ty: MirTy::Ptr,
-            },
-            MirInst::ConstInt { dst: i, val: 0 },
-            MirInst::ConstFloat {
-                dst: one_f,
-                val: 1.0,
-            },
-        ],
-        term: MirTerm::Jump(BlockId(1)),
-    };
-
-    let bb1 = MirBlock {
-        id: BlockId(1),
-        insts: vec![MirInst::Binary {
-            dst: cond,
-            op: MirBinOp::ILt,
-            lhs: i,
-            rhs: n,
-        }],
-        term: MirTerm::Branch {
-            cond,
-            then_bb: BlockId(2),
-            else_bb: BlockId(3),
-        },
-    };
-
-    let bb2 = MirBlock {
-        id: BlockId(2),
-        insts: vec![
-            MirInst::RuntimeCall {
-                dst: Some(dx),
-                symbol: "sci_vec_new".into(),
-                args: vec![n],
-                ret_ty: MirTy::Ptr,
-            },
-            MirInst::VecSet {
-                vec: dx,
-                idx: i,
-                val: one_f,
             },
             MirInst::Call {
                 dst: Some(pair),
-                callee: jvp_pair_name.to_string(),
-                args: vec![x, dx],
+                callee: vjvp_pair_name.to_string(),
+                args: vec![x, basis, k],
+            },
+            MirInst::TupleGetPtr {
+                dst: primal,
+                tup: pair,
+                idx: 0,
+            },
+            MirInst::TupleGetPtr {
+                dst: d_lanes,
+                tup: pair,
+                idx: 1,
             },
             MirInst::RuntimeCall {
-                dst: None,
-                symbol: "sci_obj_vec_set".into(),
-                args: vec![pairs, i, pair],
-                ret_ty: MirTy::Void,
-            },
-            MirInst::Binary {
-                dst: next_i,
-                op: MirBinOp::IAdd,
-                lhs: i,
-                rhs: one_i,
-            },
-            MirInst::Copy {
-                dst: i,
-                src: next_i,
+                dst: Some(out),
+                symbol: "sci_opt_build_eval_from_vjvp".into(),
+                args: vec![primal, d_lanes, k],
+                ret_ty: MirTy::Ptr,
             },
         ],
-        term: MirTerm::Jump(BlockId(1)),
-    };
-
-    let bb3 = MirBlock {
-        id: BlockId(3),
-        insts: vec![MirInst::RuntimeCall {
-            dst: Some(out),
-            symbol: "sci_opt_build_eval_with_grad".into(),
-            args: vec![pairs],
-            ret_ty: MirTy::Ptr,
-        }],
         term: MirTerm::Return(Some(out)),
     };
 
@@ -3635,17 +3720,16 @@ fn build_problem_vag_wrapper(jvp_pair_name: &str, out_name: &str) -> MirFunction
         params: vec![(x, MirTy::Ptr)],
         ret_ty: MirTy::Ptr,
         locals,
-        blocks: vec![bb0, bb1, bb2, bb3],
+        blocks: vec![bb0],
         is_exported: false,
         is_test: false,
     }
 }
 
 /// Synthesizes `f__value_and_grad(x: Ptr, extra...) -> Ptr ((float, Vec<float>))`:
-/// evaluates `f__jvp_pair(x, e_i, extra...)` for each basis vector `e_i`, returning `(f(x), grad)`.
+/// executes `f__vjvp_pair(x, basis, extra..., k)` **once**, returning `(f(x), grad)`.
 fn build_value_and_grad_wrapper(
-    orig_fn: &str,
-    jvp_pair_name: &str,
+    vjvp_pair_name: &str,
     out_name: &str,
     extra_param_tys: &[MirTy],
 ) -> MirFunction {
@@ -3664,113 +3748,36 @@ fn build_value_and_grad_wrapper(
         params.push((pid, ty));
         extra_params.push(pid);
     }
-    let n = alloc(MirTy::I64);
-    let grad = alloc(MirTy::Ptr);
+    let k = alloc(MirTy::I64);
+    let basis = alloc(MirTy::Ptr);
+    let pair = alloc(MirTy::Ptr);
     let val = alloc(MirTy::F64);
-    let i = alloc(MirTy::I64);
-    let zero_i = alloc(MirTy::I64);
+    let df = alloc(MirTy::Ptr);
+    let grad = alloc(MirTy::Ptr);
     let one_i = alloc(MirTy::I64);
     let two_i = alloc(MirTy::I64);
-    let one_f = alloc(MirTy::F64);
-    let is_empty = alloc(MirTy::Bool);
-    let cond = alloc(MirTy::Bool);
-    let dx = alloc(MirTy::Ptr);
-    let pair = alloc(MirTy::Ptr);
-    let df = alloc(MirTy::F64);
-    let next_i = alloc(MirTy::I64);
     let out = alloc(MirTy::Ptr);
 
-    let mut orig_args = Vec::with_capacity(1 + extra_params.len());
-    orig_args.push(x);
-    orig_args.extend_from_slice(&extra_params);
-
-    let mut jvp_args = Vec::with_capacity(2 + extra_params.len());
-    jvp_args.push(x);
-    jvp_args.push(dx);
-    jvp_args.extend_from_slice(&extra_params);
+    let mut vjvp_args = Vec::with_capacity(3 + extra_params.len());
+    vjvp_args.push(x);
+    vjvp_args.push(basis);
+    vjvp_args.extend_from_slice(&extra_params);
+    vjvp_args.push(k);
 
     let bb0 = MirBlock {
         id: BlockId(0),
         insts: vec![
-            MirInst::VecLen { dst: n, vec: x },
+            MirInst::VecLen { dst: k, vec: x },
             MirInst::RuntimeCall {
-                dst: Some(grad),
-                symbol: "sci_vec_new".into(),
-                args: vec![n],
+                dst: Some(basis),
+                symbol: "sci_vad_basis_vec".into(),
+                args: vec![x],
                 ret_ty: MirTy::Ptr,
-            },
-            MirInst::ConstInt {
-                dst: zero_i,
-                val: 0,
-            },
-            MirInst::ConstInt { dst: one_i, val: 1 },
-            MirInst::ConstInt { dst: two_i, val: 2 },
-            MirInst::ConstFloat {
-                dst: one_f,
-                val: 1.0,
-            },
-            MirInst::ConstFloat { dst: val, val: 0.0 },
-            MirInst::ConstInt { dst: i, val: 0 },
-            MirInst::Binary {
-                dst: is_empty,
-                op: MirBinOp::IEq,
-                lhs: n,
-                rhs: zero_i,
-            },
-        ],
-        term: MirTerm::Branch {
-            cond: is_empty,
-            then_bb: BlockId(1),
-            else_bb: BlockId(2),
-        },
-    };
-
-    // bb1: n == 0 fallback -> evaluate primal `f(x, extra...)` directly
-    let bb1 = MirBlock {
-        id: BlockId(1),
-        insts: vec![MirInst::Call {
-            dst: Some(val),
-            callee: orig_fn.to_string(),
-            args: orig_args,
-        }],
-        term: MirTerm::Jump(BlockId(4)),
-    };
-
-    // bb2: loop header
-    let bb2 = MirBlock {
-        id: BlockId(2),
-        insts: vec![MirInst::Binary {
-            dst: cond,
-            op: MirBinOp::ILt,
-            lhs: i,
-            rhs: n,
-        }],
-        term: MirTerm::Branch {
-            cond,
-            then_bb: BlockId(3),
-            else_bb: BlockId(4),
-        },
-    };
-
-    // bb3: loop body
-    let bb3 = MirBlock {
-        id: BlockId(3),
-        insts: vec![
-            MirInst::RuntimeCall {
-                dst: Some(dx),
-                symbol: "sci_vec_new".into(),
-                args: vec![n],
-                ret_ty: MirTy::Ptr,
-            },
-            MirInst::VecSet {
-                vec: dx,
-                idx: i,
-                val: one_f,
             },
             MirInst::Call {
                 dst: Some(pair),
-                callee: jvp_pair_name.to_string(),
-                args: jvp_args,
+                callee: vjvp_pair_name.to_string(),
+                args: vjvp_args,
             },
             MirInst::TupleGetScalar {
                 dst: val,
@@ -3778,35 +3785,19 @@ fn build_value_and_grad_wrapper(
                 idx: 0,
                 ty: MirTy::F64,
             },
-            MirInst::TupleGetScalar {
+            MirInst::TupleGetPtr {
                 dst: df,
                 tup: pair,
                 idx: 1,
-                ty: MirTy::F64,
             },
-            MirInst::VecSet {
-                vec: grad,
-                idx: i,
-                val: df,
+            MirInst::RuntimeCall {
+                dst: Some(grad),
+                symbol: "sci_vad_scalar_to_vec".into(),
+                args: vec![df, k],
+                ret_ty: MirTy::Ptr,
             },
-            MirInst::Binary {
-                dst: next_i,
-                op: MirBinOp::IAdd,
-                lhs: i,
-                rhs: one_i,
-            },
-            MirInst::Copy {
-                dst: i,
-                src: next_i,
-            },
-        ],
-        term: MirTerm::Jump(BlockId(2)),
-    };
-
-    // bb4: pack `(val, grad)` into a 2-slot SciTuple
-    let bb4 = MirBlock {
-        id: BlockId(4),
-        insts: vec![
+            MirInst::ConstInt { dst: one_i, val: 1 },
+            MirInst::ConstInt { dst: two_i, val: 2 },
             MirInst::RuntimeCall {
                 dst: Some(out),
                 symbol: "sci_tuple_new".into(),
@@ -3834,7 +3825,7 @@ fn build_value_and_grad_wrapper(
         params,
         ret_ty: MirTy::Ptr,
         locals,
-        blocks: vec![bb0, bb1, bb2, bb3, bb4],
+        blocks: vec![bb0],
         is_exported: false,
         is_test: false,
     }

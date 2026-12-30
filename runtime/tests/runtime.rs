@@ -667,3 +667,155 @@ fn slicing_gather_scatter_mask_and_aliasing_zero_leaks() {
     }
     assert_eq!(sci_live_objects(), 0);
 }
+
+#[test]
+fn vectorized_ad_runtime_primitives_and_zero_leaks() {
+    reset_live_objects();
+
+    // 1. Basis seeding and scalar normalization (including null & k = 0)
+    let x = SciVec::from_vec(vec![2.0, 3.0, 5.0]);
+    let k = 3i64;
+    let basis = sci_vad_basis_vec(x);
+    unsafe {
+        assert_eq!((*basis).as_slice().len(), 3);
+        let e0 = (*basis).as_slice()[0] as *mut SciVec;
+        let e1 = (*basis).as_slice()[1] as *mut SciVec;
+        let e2 = (*basis).as_slice()[2] as *mut SciVec;
+        assert_eq!((*e0).as_slice(), &[1.0, 0.0, 0.0]);
+        assert_eq!((*e1).as_slice(), &[0.0, 1.0, 0.0]);
+        assert_eq!((*e2).as_slice(), &[0.0, 0.0, 1.0]);
+    }
+
+    let z_from_null = sci_vad_scalar_to_vec(std::ptr::null_mut(), k);
+    let z_empty = sci_vad_scalar_to_vec(std::ptr::null_mut(), 0);
+    unsafe {
+        assert_eq!((*z_from_null).as_slice(), &[0.0, 0.0, 0.0]);
+        assert_eq!((*z_empty).as_slice(), &[] as &[f64]);
+    }
+
+    // 2. Scalar vectorized arithmetic + null collapsing
+    let dx0 = sci_vad_vec_get(basis, 0, k);
+    let dx1 = sci_vad_vec_get(basis, 1, k);
+    let dx2 = sci_vad_vec_get(basis, 2, k);
+    let sum01 = sci_vad_add(dx0, dx1, k);
+    let diff = sci_vad_sub(sum01, dx2, k);
+    let neg = sci_vad_neg(diff, k);
+    let scaled = sci_vad_scale_f64(dx0, 4.0, k);
+    let scaled_zero = sci_vad_scale_f64(dx0, 0.0, k);
+    assert!(scaled_zero.is_null(), "scaling by 0.0 must collapse to null");
+    let div_s = sci_vad_div_f64(scaled, 2.0, k);
+    let lincomb = sci_vad_lincomb2(3.0, dx0, 2.0, dx1, k);
+    let quot = sci_vad_div(2.0, dx0, 4.0, dx1, k); // (4*dx0 - 2*dx1)/16 = [0.25, -0.125, 0]
+    let powd = sci_vad_pow_deriv(2.0, dx0, 3.0, dx1, k); // [3*4, 8*ln(2), 0]
+    let absd = sci_vad_abs_deriv(-2.0, dx0, k);
+    let hypd = sci_vad_hypot(3.0, dx0, 4.0, dx1, k); // [3/5, 4/5, 0]
+    let atan2d = sci_vad_atan2(4.0, dx1, 3.0, dx0, k); // [-4/25, 3/25, 0]
+    let cbrtd = sci_vad_cbrt(8.0, dx2, k); // [0, 0, 1/12]
+    let clampd = sci_vad_clamp_f64(5.0, dx0, 0.0, dx1, 4.0, dx2, k); // x > hi -> dhi = dx2
+
+    unsafe {
+        assert_eq!((*diff).as_slice(), &[1.0, 1.0, -1.0]);
+        assert_eq!((*neg).as_slice(), &[-1.0, -1.0, 1.0]);
+        assert_eq!((*div_s).as_slice(), &[2.0, 0.0, 0.0]);
+        assert_eq!((*lincomb).as_slice(), &[3.0, 2.0, 0.0]);
+        assert_eq!((*quot).as_slice(), &[0.25, -0.125, 0.0]);
+        assert!(((*powd).as_slice()[0] - 12.0).abs() < 1e-12);
+        assert!(((*powd).as_slice()[1] - 8.0 * 2.0_f64.ln()).abs() < 1e-12);
+        assert_eq!((*absd).as_slice(), &[-1.0, 0.0, 0.0]);
+        assert!(((*hypd).as_slice()[0] - 0.6).abs() < 1e-12);
+        assert!(((*hypd).as_slice()[1] - 0.8).abs() < 1e-12);
+        assert!(((*atan2d).as_slice()[0] + 0.16).abs() < 1e-12);
+        assert!(((*atan2d).as_slice()[1] - 0.12).abs() < 1e-12);
+        assert!(((*cbrtd).as_slice()[2] - 1.0 / 12.0).abs() < 1e-12);
+        assert_eq!((*clampd).as_slice(), &[0.0, 0.0, 1.0]);
+    }
+
+    // 3. Container shadow lifecycle: zero_like, ensure_shadow (partial null lanes), copy, mutate
+    let v_primal = SciVec::from_vec(vec![10.0, 20.0, 30.0]);
+    let dv = sci_vad_zero_like(v_primal as *mut u8, k);
+    sci_vad_vec_set(dv, 1, lincomb, k);
+    let dv_copy = sci_vad_copy(dv, k);
+    sci_vad_vec_set(dv_copy, 0, dx2, k);
+    let got_orig_0 = sci_vad_vec_get(dv, 0, k);
+    let got_orig_1 = sci_vad_vec_get(dv, 1, k);
+    let got_copy_0 = sci_vad_vec_get(dv_copy, 0, k);
+    assert!(got_orig_0.is_null(), "copy must not mutate original lanes");
+    unsafe {
+        assert_eq!((*got_orig_1).as_slice(), &[3.0, 2.0, 0.0]);
+        assert_eq!((*got_copy_0).as_slice(), &[0.0, 0.0, 1.0]);
+    }
+
+    // Partial-null ensure_shadow fills missing lanes in-place
+    let partial = sci_obj_vec_new(k, 1);
+    let ensured = sci_vad_ensure_shadow(v_primal as *mut u8, partial, k);
+    assert_eq!(ensured, partial);
+    sci_vad_vec_set(ensured, 2, dx0, k);
+    let got_ensured_2 = sci_vad_vec_get(ensured, 2, k);
+    unsafe {
+        assert_eq!((*got_ensured_2).as_slice(), &[1.0, 0.0, 0.0]);
+    }
+
+    // 4. Tuple and Mat vectorized ops
+    let tup = sci_tuple_new(2);
+    let dtup = sci_vad_zero_like(tup as *mut u8, k);
+    sci_vad_tuple_set_f64(dtup, 0, lincomb, k);
+    sci_vad_tuple_set_ptr(dtup, 1, dv, k);
+    let tf0 = sci_vad_tuple_get_f64(dtup, 0, k);
+    let tp1 = sci_vad_tuple_get_ptr(dtup, 1, k);
+    let tp1_elem1 = sci_vad_vec_get(tp1, 1, k);
+    unsafe {
+        assert_eq!((*tf0).as_slice(), &[3.0, 2.0, 0.0]);
+        assert_eq!((*tp1_elem1).as_slice(), &[3.0, 2.0, 0.0]);
+    }
+
+    let m_primal = sci_mat_new(2, 2);
+    let dm = sci_vad_zero_like(m_primal as *mut u8, k);
+    sci_vad_mat_set(dm, 1, 0, dx1, k);
+    sci_vad_mat_set(dm, 0, 1, dx2, k);
+    let msum = sci_vad_mat_sum(dm, k);
+    unsafe {
+        assert_eq!((*msum).as_slice(), &[0.0, 1.0, 1.0]);
+    }
+
+    for p in [
+        x as *mut u8,
+        basis as *mut u8,
+        z_from_null as *mut u8,
+        z_empty as *mut u8,
+        dx0 as *mut u8,
+        dx1 as *mut u8,
+        dx2 as *mut u8,
+        sum01 as *mut u8,
+        diff as *mut u8,
+        neg as *mut u8,
+        scaled as *mut u8,
+        div_s as *mut u8,
+        lincomb as *mut u8,
+        quot as *mut u8,
+        powd as *mut u8,
+        absd as *mut u8,
+        hypd as *mut u8,
+        atan2d as *mut u8,
+        cbrtd as *mut u8,
+        clampd as *mut u8,
+        v_primal as *mut u8,
+        dv as *mut u8,
+        dv_copy as *mut u8,
+        got_orig_1 as *mut u8,
+        got_copy_0 as *mut u8,
+        partial as *mut u8,
+        ensured as *mut u8,
+        got_ensured_2 as *mut u8,
+        tup as *mut u8,
+        dtup as *mut u8,
+        tf0 as *mut u8,
+        tp1 as *mut u8,
+        tp1_elem1 as *mut u8,
+        m_primal as *mut u8,
+        dm as *mut u8,
+        msum as *mut u8,
+    ] {
+        sci_release(p);
+    }
+    assert_eq!(sci_live_objects(), 0, "vectorized AD runtime ops must have zero RC leaks");
+}

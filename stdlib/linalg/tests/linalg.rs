@@ -137,3 +137,144 @@ fn trace_det_inv_accuracy_and_edge_cases() {
         }
     }
 }
+
+#[test]
+fn vectorized_ad_linalg_multi_rhs_solve_det_inv_and_zero_leaks() {
+    use sciscript_linalg::{
+        sci_mat_inv, sci_mat_solve, sci_vad_mat_det, sci_vad_mat_inv, sci_vad_mat_mul_mat,
+        sci_vad_mat_mul_vec, sci_vad_mat_solve, sci_vad_mat_trace, sci_vad_mat_transpose,
+        sci_vad_vec_dot, sci_vad_vec_norm,
+    };
+    use sciscript_rt::{
+        reset_live_objects, sci_live_objects, sci_obj_vec_new, sci_obj_vec_set, sci_release,
+        SciVec,
+    };
+
+    reset_live_objects();
+
+    // 2x2 matrix A = [[3, 1], [2, 4]] (col-major: [3, 2, 1, 4]), b = [5, 6]
+    // det(A) = 10, A^{-1} = [[0.4, -0.1], [-0.2, 0.3]], x = A\b = [1.4, 0.8]
+    let a = SciMat::from_col_major(2, 2, vec![3.0, 2.0, 1.0, 4.0]);
+    let b = SciVec::from_vec(vec![5.0, 6.0]);
+    let x = sci_mat_solve(a, b);
+    let a_inv = sci_mat_inv(a);
+
+    // 4 simultaneous tangent directions:
+    // lane 0: dA = [[1, 0], [0, 0]], db = [0, 0]
+    // lane 1: dA = [[0, 0], [0, 1]], db = [0, 0]
+    // lane 2: dA = null,              db = [1, 0]
+    // lane 3: dA = [[0, 1], [1, 0]], db = [0, 2]
+    let k = 4i64;
+    let da = sci_obj_vec_new(k, 1);
+    let db = sci_obj_vec_new(k, 1);
+
+    let da0 = SciMat::from_col_major(2, 2, vec![1.0, 0.0, 0.0, 0.0]);
+    let da1 = SciMat::from_col_major(2, 2, vec![0.0, 0.0, 0.0, 1.0]);
+    let da3 = SciMat::from_col_major(2, 2, vec![0.0, 1.0, 1.0, 0.0]);
+    sci_obj_vec_set(da, 0, da0 as *mut u8);
+    sci_obj_vec_set(da, 1, da1 as *mut u8);
+    sci_obj_vec_set(da, 3, da3 as *mut u8);
+    sci_release(da0 as *mut u8);
+    sci_release(da1 as *mut u8);
+    sci_release(da3 as *mut u8);
+
+    let db2 = SciVec::from_vec(vec![1.0, 0.0]);
+    let db3 = SciVec::from_vec(vec![0.0, 2.0]);
+    sci_obj_vec_set(db, 2, db2 as *mut u8);
+    sci_obj_vec_set(db, 3, db3 as *mut u8);
+    sci_release(db2 as *mut u8);
+    sci_release(db3 as *mut u8);
+
+    // Multi-RHS vectorized solve: A * dx_j = db_j - dA_j * x
+    let dx = sci_vad_mat_solve(a, da, b, db, x, k);
+    unsafe {
+        let sx = (*x).as_slice();
+        assert!((sx[0] - 1.4).abs() < 1e-12 && (sx[1] - 0.8).abs() < 1e-12);
+        let lanes = (*dx).as_slice();
+        assert_eq!(lanes.len(), 4);
+        // Lane 0: rhs = -[1.4, 0] -> A^{-1} rhs = [-0.56, 0.28]
+        let l0 = (*(lanes[0] as *const SciVec)).as_slice();
+        assert!((l0[0] + 0.56).abs() < 1e-12 && (l0[1] - 0.28).abs() < 1e-12);
+        // Lane 1: rhs = -[0, 0.8] -> A^{-1} rhs = [0.08, -0.24]
+        let l1 = (*(lanes[1] as *const SciVec)).as_slice();
+        assert!((l1[0] - 0.08).abs() < 1e-12 && (l1[1] + 0.24).abs() < 1e-12);
+        // Lane 2: rhs = [1, 0] -> A^{-1} rhs = [0.4, -0.2]
+        let l2 = (*(lanes[2] as *const SciVec)).as_slice();
+        assert!((l2[0] - 0.4).abs() < 1e-12 && (l2[1] + 0.2).abs() < 1e-12);
+        // Lane 3: rhs = [0, 2] - [0.8, 1.4] = [-0.8, 0.6] -> A^{-1} rhs = [-0.38, 0.34]
+        let l3 = (*(lanes[3] as *const SciVec)).as_slice();
+        assert!((l3[0] + 0.38).abs() < 1e-12 && (l3[1] - 0.34).abs() < 1e-12);
+    }
+
+    // Vectorized det: d(det(A)) = [4, 3, 0, -3]
+    let ddet = sci_vad_mat_det(a, da, k);
+    unsafe {
+        let s = (*ddet).as_slice();
+        assert!((s[0] - 4.0).abs() < 1e-11);
+        assert!((s[1] - 3.0).abs() < 1e-11);
+        assert!(s[2].abs() < 1e-12);
+        assert!((s[3] + 3.0).abs() < 1e-11);
+    }
+
+    // Vectorized trace, transpose, inv, mat_mul_vec, mat_mul_mat, dot, norm
+    let dtr = sci_vad_mat_trace(da, k);
+    let dat = sci_vad_mat_transpose(da, k);
+    let dinv = sci_vad_mat_inv(a_inv, da, k);
+    let dmv = sci_vad_mat_mul_vec(a, da, x, dx, k); // d(A*x) must equal db!
+    let dmm = sci_vad_mat_mul_mat(a, da, a_inv, dinv, k); // d(A * A^{-1}) == 0!
+    let ddot = sci_vad_vec_dot(b, db, x, dx, k);
+    let dnorm = sci_vad_vec_norm(b, db, k);
+
+    unsafe {
+        assert_eq!((*dtr).as_slice(), &[1.0, 1.0, 0.0, 0.0]);
+        // d(A * x) == db across all 4 lanes!
+        for j in 0..4 {
+            let mv_j = (*((*dmv).as_slice()[j] as *const SciVec)).as_slice();
+            let exp = match j {
+                2 => [1.0, 0.0],
+                3 => [0.0, 2.0],
+                _ => [0.0, 0.0],
+            };
+            assert!((mv_j[0] - exp[0]).abs() < 1e-11 && (mv_j[1] - exp[1]).abs() < 1e-11);
+        }
+        // d(A * A^{-1}) == 0 across all 4 lanes!
+        if !dmm.is_null() {
+            for &lp in (*dmm).as_slice() {
+                if !lp.is_null() {
+                    for &v in (*(lp as *const SciMat)).as_slice() {
+                        assert!(v.abs() < 1e-11, "d(A * A^-1) entry = {v}");
+                    }
+                }
+            }
+        }
+        let b_norm = (5.0_f64 * 5.0 + 6.0 * 6.0).sqrt();
+        assert!(((*dnorm).as_slice()[2] - 5.0 / b_norm).abs() < 1e-12);
+        assert!(((*dnorm).as_slice()[3] - 12.0 / b_norm).abs() < 1e-12);
+        assert!((*ddot).as_slice()[2].is_finite());
+    }
+
+    // k = 0 edge case returns null cleanly
+    assert!(sci_vad_mat_solve(a, da, b, db, x, 0).is_null());
+    assert!(sci_vad_mat_det(a, da, 0).is_null());
+
+    for p in [
+        a as *mut u8,
+        b as *mut u8,
+        x as *mut u8,
+        a_inv as *mut u8,
+        da as *mut u8,
+        db as *mut u8,
+        dx as *mut u8,
+        ddet as *mut u8,
+        dtr as *mut u8,
+        dat as *mut u8,
+        dinv as *mut u8,
+        dmv as *mut u8,
+        dmm as *mut u8,
+        ddot as *mut u8,
+        dnorm as *mut u8,
+    ] {
+        sci_release(p);
+    }
+    assert_eq!(sci_live_objects(), 0, "vectorized AD linalg ops must have zero RC leaks");
+}

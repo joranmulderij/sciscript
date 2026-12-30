@@ -8798,17 +8798,33 @@ impl TypeChecker {
                 );
                 return false;
             }
-            if self.extern_fns.contains_key(name) {
-                self.emit_ad_error(
-                    call_span,
-                    deriv_span,
-                    format!(
-                        "cannot differentiate `{fn_name}`: call to extern function `{name}` has no analytical derivative"
-                    ),
-                    format!("no analytical derivative rule for `{name}`"),
-                    reported,
-                );
-                return false;
+            if let Some(ext) = self.extern_fns.get(name) {
+                if let Some(sym) = ext.extern_symbol.as_deref() {
+                    let is_diff_stdlib_extern = matches!(
+                        sym,
+                        "sci_mat_det"
+                            | "sci_mat_inv"
+                            | "sci_mat_trace"
+                            | "sci_mat_solve"
+                            | "sci_mat_transpose"
+                            | "sci_mat_mul_vec"
+                            | "sci_mat_mul_mat"
+                            | "sci_vec_dot"
+                            | "sci_vec_norm"
+                    );
+                    if !is_diff_stdlib_extern {
+                        self.emit_ad_error(
+                            call_span,
+                            deriv_span,
+                            format!(
+                                "cannot differentiate `{fn_name}`: call to extern function `{name}` has no analytical derivative"
+                            ),
+                            format!("no analytical derivative rule for `{name}`"),
+                            reported,
+                        );
+                        return false;
+                    }
+                }
             }
             return true;
         }
