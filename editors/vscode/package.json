@@ -5,6 +5,7 @@
   "version": "0.1.0",
   "publisher": "sciscript",
   "license": "MIT",
+  "icon": "icons/icon.png",
   "engines": {
     "vscode": "^1.75.0"
   },
@@ -27,6 +28,10 @@
         "extensions": [
           ".sci"
         ],
+        "icon": {
+          "light": "./icons/sciscript-icon-light.svg",
+          "dark": "./icons/sciscript-file-icon.svg"
+        },
         "configuration": "./language-configuration.json"
       }
     ],
