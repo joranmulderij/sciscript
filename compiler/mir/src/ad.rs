@@ -24,8 +24,8 @@ pub enum AdRequestKind {
     Grad,
     /// `ad.value_and_grad(f, x)` -> `f__value_and_grad(x: Ptr) -> Ptr (f64, SciVec)`
     ValueAndGrad,
-    /// `ad.grad(eval)` for `fn(Vec<float, _>) -> Eval` -> `eval__problem_grad(x: Ptr) -> Ptr (EvalGrad)`
-    ProblemGrad,
+    /// `ad.value_and_grad(eval)` for `fn(Vec<float, _>) -> Eval` -> `eval__problem_vag(x: Ptr) -> Ptr (Eval)`
+    ProblemValueAndGrad,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -124,10 +124,13 @@ pub fn run_ad_pass(
                 }
             }
             AdRequestKind::Grad => {
-                if orig.params.len() != 1 || orig.params[0].1 != MirTy::Ptr || orig.ret_ty != MirTy::F64 {
+                if orig.params.is_empty()
+                    || orig.params[0].1 != MirTy::Ptr
+                    || orig.ret_ty != MirTy::F64
+                {
                     diags.push(
                         Diagnostic::error(format!(
-                            "cannot synthesize analytical gradient for `{target_fn}`: `ad.grad` requires `fn(Vec<float, _>) -> float`"
+                            "cannot synthesize analytical gradient for `{target_fn}`: `ad.grad` requires `fn(Vec<float, _>, ...) -> float`"
                         ))
                         .with_code("E0211")
                         .with_label(call_span, "unsupported signature for `ad.grad`"),
@@ -144,15 +147,59 @@ pub fn run_ad_pass(
                         call_span,
                     });
                 }
+                let extra_param_tys: Vec<MirTy> =
+                    orig.params.iter().skip(1).map(|&(_, ty)| ty).collect();
                 if scheduled.insert(out_name.clone()) {
-                    extra_wrappers.push(build_grad_wrapper(&inner_jvp, &out_name));
+                    extra_wrappers.push(build_grad_wrapper(
+                        &inner_jvp,
+                        &out_name,
+                        &extra_param_tys,
+                    ));
                 }
             }
             AdRequestKind::ValueAndGrad => {
-                if orig.params.len() != 1 || orig.params[0].1 != MirTy::Ptr || orig.ret_ty != MirTy::F64 {
+                if orig.params.is_empty()
+                    || orig.params[0].1 != MirTy::Ptr
+                    || orig.ret_ty != MirTy::F64
+                {
                     diags.push(
                         Diagnostic::error(format!(
-                            "cannot synthesize analytical gradient for `{target_fn}`: `ad.value_and_grad` requires `fn(Vec<float, _>) -> float`"
+                            "cannot synthesize analytical gradient for `{target_fn}`: `ad.value_and_grad` requires `fn(Vec<float, _>, ...) -> float`"
+                        ))
+                        .with_code("E0211")
+                        .with_label(call_span, "unsupported signature for `ad.value_and_grad`"),
+                    );
+                    continue;
+                }
+                let inner_jvp_pair = format!("{target_fn}__jvp_pair");
+                if scheduled.insert(inner_jvp_pair.clone()) {
+                    worklist.push_back(JvpJob {
+                        fn_name: target_fn.clone(),
+                        out_name: inner_jvp_pair.clone(),
+                        mode: JvpReturnMode::Pair,
+                        only_param0_active: true,
+                        call_span,
+                    });
+                }
+                let extra_param_tys: Vec<MirTy> =
+                    orig.params.iter().skip(1).map(|&(_, ty)| ty).collect();
+                if scheduled.insert(out_name.clone()) {
+                    extra_wrappers.push(build_value_and_grad_wrapper(
+                        &target_fn,
+                        &inner_jvp_pair,
+                        &out_name,
+                        &extra_param_tys,
+                    ));
+                }
+            }
+            AdRequestKind::ProblemValueAndGrad => {
+                if orig.params.len() != 1
+                    || orig.params[0].1 != MirTy::Ptr
+                    || orig.ret_ty != MirTy::Ptr
+                {
+                    diags.push(
+                        Diagnostic::error(format!(
+                            "cannot synthesize analytical problem value+Jacobian for `{target_fn}`: requires `fn(Vec<float, _>) -> Eval`"
                         ))
                         .with_code("E0211")
                         .with_label(call_span, "unsupported signature for `ad.value_and_grad`"),
@@ -170,39 +217,7 @@ pub fn run_ad_pass(
                     });
                 }
                 if scheduled.insert(out_name.clone()) {
-                    extra_wrappers.push(build_value_and_grad_wrapper(
-                        &target_fn,
-                        &inner_jvp_pair,
-                        &out_name,
-                    ));
-                }
-            }
-            AdRequestKind::ProblemGrad => {
-                if orig.params.len() != 1
-                    || orig.params[0].1 != MirTy::Ptr
-                    || orig.ret_ty != MirTy::Ptr
-                {
-                    diags.push(
-                        Diagnostic::error(format!(
-                            "cannot synthesize analytical problem Jacobian for `{target_fn}`: requires `fn(Vec<float, _>) -> Eval`"
-                        ))
-                        .with_code("E0211")
-                        .with_label(call_span, "unsupported signature for `ad.grad`"),
-                    );
-                    continue;
-                }
-                let inner_jvp_pair = format!("{target_fn}__jvp_pair");
-                if scheduled.insert(inner_jvp_pair.clone()) {
-                    worklist.push_back(JvpJob {
-                        fn_name: target_fn.clone(),
-                        out_name: inner_jvp_pair.clone(),
-                        mode: JvpReturnMode::Pair,
-                        only_param0_active: true,
-                        call_span,
-                    });
-                }
-                if scheduled.insert(out_name.clone()) {
-                    extra_wrappers.push(build_problem_grad_wrapper(&inner_jvp_pair, &out_name));
+                    extra_wrappers.push(build_problem_vag_wrapper(&inner_jvp_pair, &out_name));
                 }
             }
         }
@@ -781,6 +796,31 @@ fn synthesize_jvp_function(
 
     for blk in &orig.blocks {
         let mut insts = Vec::new();
+        // Initialize zero tangents for any extra inactive parameters (`i > 0` when `only_param0_active`).
+        if blk.id == BlockId(0) && only_param0_active {
+            for &(pid, pty) in orig.params.iter().skip(1) {
+                if let Some(&dp) = tangent_of.get(&pid) {
+                    match pty {
+                        MirTy::F64 => {
+                            insts.push(MirInst::ConstFloat { dst: dp, val: 0.0 });
+                        }
+                        MirTy::Ptr => {
+                            if mutated_ptrs.contains(&pid) {
+                                insts.push(MirInst::RuntimeCall {
+                                    dst: Some(dp),
+                                    symbol: "sci_ad_zero_like".into(),
+                                    args: vec![pid],
+                                    ret_ty: MirTy::Ptr,
+                                });
+                            } else {
+                                insts.push(MirInst::ConstNull { dst: dp });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
 
         for inst in &blk.insts {
             // Helper to get an F64 tangent (or allocate 0.0 if non-F64)
@@ -3349,9 +3389,13 @@ fn emit_runtime_call_jvp(
 // Multi-Parameter Gradient Wrappers (`ad.grad` & `ad.value_and_grad`)
 // ============================================================================
 
-/// Synthesizes `f__grad(x: Ptr) -> Ptr`:
-/// evaluates `f__jvp(x, e_i)` for each basis vector `e_i` (`i = 0..len(x)`).
-fn build_grad_wrapper(jvp_name: &str, grad_name: &str) -> MirFunction {
+/// Synthesizes `f__grad(x: Ptr, extra...) -> Ptr`:
+/// evaluates `f__jvp(x, e_i, extra...)` for each basis vector `e_i` (`i = 0..len(x)`).
+fn build_grad_wrapper(
+    jvp_name: &str,
+    grad_name: &str,
+    extra_param_tys: &[MirTy],
+) -> MirFunction {
     let mut locals = Vec::new();
     let mut alloc = |ty: MirTy| -> LocalId {
         let id = LocalId(locals.len() as u32);
@@ -3360,6 +3404,13 @@ fn build_grad_wrapper(jvp_name: &str, grad_name: &str) -> MirFunction {
     };
 
     let x = alloc(MirTy::Ptr);
+    let mut params = vec![(x, MirTy::Ptr)];
+    let mut extra_params = Vec::with_capacity(extra_param_tys.len());
+    for &ty in extra_param_tys {
+        let pid = alloc(ty);
+        params.push((pid, ty));
+        extra_params.push(pid);
+    }
     let n = alloc(MirTy::I64);
     let grad = alloc(MirTy::Ptr);
     let i = alloc(MirTy::I64);
@@ -3369,6 +3420,11 @@ fn build_grad_wrapper(jvp_name: &str, grad_name: &str) -> MirFunction {
     let dx = alloc(MirTy::Ptr);
     let df = alloc(MirTy::F64);
     let next_i = alloc(MirTy::I64);
+
+    let mut jvp_args = Vec::with_capacity(2 + extra_params.len());
+    jvp_args.push(x);
+    jvp_args.push(dx);
+    jvp_args.extend_from_slice(&extra_params);
 
     let bb0 = MirBlock {
         id: BlockId(0),
@@ -3422,7 +3478,7 @@ fn build_grad_wrapper(jvp_name: &str, grad_name: &str) -> MirFunction {
             MirInst::Call {
                 dst: Some(df),
                 callee: jvp_name.to_string(),
-                args: vec![x, dx],
+                args: jvp_args,
             },
             MirInst::VecSet {
                 vec: grad,
@@ -3451,7 +3507,7 @@ fn build_grad_wrapper(jvp_name: &str, grad_name: &str) -> MirFunction {
 
     MirFunction {
         name: grad_name.to_string(),
-        params: vec![(x, MirTy::Ptr)],
+        params,
         ret_ty: MirTy::Ptr,
         locals,
         blocks: vec![bb0, bb1, bb2, bb3],
@@ -3460,10 +3516,11 @@ fn build_grad_wrapper(jvp_name: &str, grad_name: &str) -> MirFunction {
     }
 }
 
-/// Synthesizes `eval__problem_grad(x: Ptr) -> Ptr (EvalGrad)`:
-/// evaluates `eval__jvp_pair(x, e_i)` for each basis vector `e_i`, collects the `n`
-/// directional `d_eval` tangents, and transposes them into `EvalGrad { grad, ineq_jac, eq_jac }`.
-fn build_problem_grad_wrapper(jvp_pair_name: &str, grad_name: &str) -> MirFunction {
+/// Synthesizes `eval__problem_vag(x: Ptr) -> Ptr (Eval)`:
+/// evaluates `eval__jvp_pair(x, e_i)` for each basis vector `e_i`, collects all `n`
+/// `(primal, d_eval)` pairs, and assembles a populated `Eval` with `fun`, `grad: Some(...)`,
+/// `ineq`, `ineq_jac: Some(...)`, `eq`, and `eq_jac: Some(...)`.
+fn build_problem_vag_wrapper(jvp_pair_name: &str, out_name: &str) -> MirFunction {
     let mut locals = Vec::new();
     let mut alloc = |ty: MirTy| -> LocalId {
         let id = LocalId(locals.len() as u32);
@@ -3475,13 +3532,12 @@ fn build_problem_grad_wrapper(jvp_pair_name: &str, grad_name: &str) -> MirFuncti
     let n = alloc(MirTy::I64);
     let one_i = alloc(MirTy::I64);
     let is_rc = alloc(MirTy::Bool);
-    let cols = alloc(MirTy::Ptr);
+    let pairs = alloc(MirTy::Ptr);
     let i = alloc(MirTy::I64);
     let one_f = alloc(MirTy::F64);
     let cond = alloc(MirTy::Bool);
     let dx = alloc(MirTy::Ptr);
     let pair = alloc(MirTy::Ptr);
-    let d_eval = alloc(MirTy::Ptr);
     let next_i = alloc(MirTy::I64);
     let out = alloc(MirTy::Ptr);
 
@@ -3495,7 +3551,7 @@ fn build_problem_grad_wrapper(jvp_pair_name: &str, grad_name: &str) -> MirFuncti
                 val: true,
             },
             MirInst::RuntimeCall {
-                dst: Some(cols),
+                dst: Some(pairs),
                 symbol: "sci_obj_vec_new".into(),
                 args: vec![n, is_rc],
                 ret_ty: MirTy::Ptr,
@@ -3543,15 +3599,10 @@ fn build_problem_grad_wrapper(jvp_pair_name: &str, grad_name: &str) -> MirFuncti
                 callee: jvp_pair_name.to_string(),
                 args: vec![x, dx],
             },
-            MirInst::TupleGetPtr {
-                dst: d_eval,
-                tup: pair,
-                idx: 1,
-            },
             MirInst::RuntimeCall {
                 dst: None,
                 symbol: "sci_obj_vec_set".into(),
-                args: vec![cols, i, d_eval],
+                args: vec![pairs, i, pair],
                 ret_ty: MirTy::Void,
             },
             MirInst::Binary {
@@ -3572,15 +3623,15 @@ fn build_problem_grad_wrapper(jvp_pair_name: &str, grad_name: &str) -> MirFuncti
         id: BlockId(3),
         insts: vec![MirInst::RuntimeCall {
             dst: Some(out),
-            symbol: "sci_opt_transpose_eval_jvp".into(),
-            args: vec![cols],
+            symbol: "sci_opt_build_eval_with_grad".into(),
+            args: vec![pairs],
             ret_ty: MirTy::Ptr,
         }],
         term: MirTerm::Return(Some(out)),
     };
 
     MirFunction {
-        name: grad_name.to_string(),
+        name: out_name.to_string(),
         params: vec![(x, MirTy::Ptr)],
         ret_ty: MirTy::Ptr,
         locals,
@@ -3590,12 +3641,13 @@ fn build_problem_grad_wrapper(jvp_pair_name: &str, grad_name: &str) -> MirFuncti
     }
 }
 
-/// Synthesizes `f__value_and_grad(x: Ptr) -> Ptr ((float, Vec<float>))`:
-/// evaluates `f__jvp_pair(x, e_i)` for each basis vector `e_i`, returning `(f(x), grad)`.
+/// Synthesizes `f__value_and_grad(x: Ptr, extra...) -> Ptr ((float, Vec<float>))`:
+/// evaluates `f__jvp_pair(x, e_i, extra...)` for each basis vector `e_i`, returning `(f(x), grad)`.
 fn build_value_and_grad_wrapper(
     orig_fn: &str,
     jvp_pair_name: &str,
     out_name: &str,
+    extra_param_tys: &[MirTy],
 ) -> MirFunction {
     let mut locals = Vec::new();
     let mut alloc = |ty: MirTy| -> LocalId {
@@ -3605,6 +3657,13 @@ fn build_value_and_grad_wrapper(
     };
 
     let x = alloc(MirTy::Ptr);
+    let mut params = vec![(x, MirTy::Ptr)];
+    let mut extra_params = Vec::with_capacity(extra_param_tys.len());
+    for &ty in extra_param_tys {
+        let pid = alloc(ty);
+        params.push((pid, ty));
+        extra_params.push(pid);
+    }
     let n = alloc(MirTy::I64);
     let grad = alloc(MirTy::Ptr);
     let val = alloc(MirTy::F64);
@@ -3620,6 +3679,15 @@ fn build_value_and_grad_wrapper(
     let df = alloc(MirTy::F64);
     let next_i = alloc(MirTy::I64);
     let out = alloc(MirTy::Ptr);
+
+    let mut orig_args = Vec::with_capacity(1 + extra_params.len());
+    orig_args.push(x);
+    orig_args.extend_from_slice(&extra_params);
+
+    let mut jvp_args = Vec::with_capacity(2 + extra_params.len());
+    jvp_args.push(x);
+    jvp_args.push(dx);
+    jvp_args.extend_from_slice(&extra_params);
 
     let bb0 = MirBlock {
         id: BlockId(0),
@@ -3657,13 +3725,13 @@ fn build_value_and_grad_wrapper(
         },
     };
 
-    // bb1: n == 0 fallback -> evaluate primal `f(x)` directly
+    // bb1: n == 0 fallback -> evaluate primal `f(x, extra...)` directly
     let bb1 = MirBlock {
         id: BlockId(1),
         insts: vec![MirInst::Call {
             dst: Some(val),
             callee: orig_fn.to_string(),
-            args: vec![x],
+            args: orig_args,
         }],
         term: MirTerm::Jump(BlockId(4)),
     };
@@ -3702,7 +3770,7 @@ fn build_value_and_grad_wrapper(
             MirInst::Call {
                 dst: Some(pair),
                 callee: jvp_pair_name.to_string(),
-                args: vec![x, dx],
+                args: jvp_args,
             },
             MirInst::TupleGetScalar {
                 dst: val,
@@ -3763,7 +3831,7 @@ fn build_value_and_grad_wrapper(
 
     MirFunction {
         name: out_name.to_string(),
-        params: vec![(x, MirTy::Ptr)],
+        params,
         ret_ty: MirTy::Ptr,
         locals,
         blocks: vec![bb0, bb1, bb2, bb3, bb4],

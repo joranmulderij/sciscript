@@ -46,6 +46,10 @@ pub struct StepOutput {
     pub nodes: Vec<NodeOutput, ?>
     pub elements: Vec<ElementOutput, ?>
     pub iterations: int
+    /// Converged mixed state vector `p = [x_f, epsilon_f, sigma_p, sigma_f]` for this step.
+    pub p: Vec<float, ?> = []
+    /// Tangent Jacobian `J(p, mu)` at convergence (used for single-solve implicit sensitivities).
+    pub J: Mat<float, ?, ?> = zeros(0, 0)
 }
 
 impl StepOutput {

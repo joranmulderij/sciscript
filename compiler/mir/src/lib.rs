@@ -1052,7 +1052,7 @@ impl<'a> LowerCtx<'a> {
             AdRequestKind::ValueAndDeriv => format!("{fn_name}__jvp_pair"),
             AdRequestKind::Grad => format!("{fn_name}__grad"),
             AdRequestKind::ValueAndGrad => format!("{fn_name}__value_and_grad"),
-            AdRequestKind::ProblemGrad => format!("{fn_name}__problem_grad"),
+            AdRequestKind::ProblemValueAndGrad => format!("{fn_name}__problem_vag"),
         };
         if !self
             .ad_requests
@@ -6767,21 +6767,15 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                             return None;
                         }
                         // `ad.grad(f, x)` -> invokes synthesized `f__grad(x)`
-                        // `ad.grad(f)`    -> returns synthesized function pointer `f__grad` (or `f__problem_grad` for `Eval`)
+                        // `ad.grad(f)`    -> returns synthesized function pointer `f__grad`
                         "grad" => {
                             if args.len() == 1 {
                                 if let ExprKind::Ident(fn_name) = &args[0].value.kind {
-                                    let is_problem_grad = matches!(
-                                        &inferred_ty,
-                                        Ty::Fn { ret, .. } if matches!(ret.as_ref(), Ty::Struct(s) if s == "EvalGrad")
+                                    let grad_name = self.ctx.request_ad(
+                                        AdRequestKind::Grad,
+                                        fn_name,
+                                        callee.span,
                                     );
-                                    let kind = if is_problem_grad {
-                                        AdRequestKind::ProblemGrad
-                                    } else {
-                                        AdRequestKind::Grad
-                                    };
-                                    let grad_name =
-                                        self.ctx.request_ad(kind, fn_name, callee.span);
                                     let dst = self.new_local(MirTy::RawPtr);
                                     self.emit(MirInst::FnAddr {
                                         dst,
@@ -6790,19 +6784,23 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                                     return Some((dst, inferred_ty));
                                 }
                             }
-                            if args.len() == 2 {
+                            if args.len() >= 2 {
                                 if let ExprKind::Ident(fn_name) = &args[0].value.kind {
                                     let grad_name = self.ctx.request_ad(
                                         AdRequestKind::Grad,
                                         fn_name,
                                         callee.span,
                                     );
-                                    let (x, _) = self.lower_expr(&args[1].value)?;
+                                    let mut call_args = Vec::with_capacity(args.len() - 1);
+                                    for a in args.iter().skip(1) {
+                                        let (v, _) = self.lower_expr(&a.value)?;
+                                        call_args.push(v);
+                                    }
                                     let dst = self.new_local(MirTy::Ptr);
                                     self.emit(MirInst::Call {
                                         dst: Some(dst),
                                         callee: grad_name,
-                                        args: vec![x],
+                                        args: call_args,
                                     });
                                     return Some((dst, inferred_ty));
                                 }
@@ -6817,20 +6815,46 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                             return None;
                         }
                         // `ad.value_and_grad(f, x)` -> invokes synthesized `f__value_and_grad(x)`
+                        // `ad.value_and_grad(f)`    -> returns synthesized fn ptr (`f__value_and_grad` or `f__problem_vag` for `Eval`)
                         "value_and_grad" => {
-                            if args.len() == 2 {
+                            if args.len() == 1 {
+                                if let ExprKind::Ident(fn_name) = &args[0].value.kind {
+                                    let is_eval_ret = matches!(
+                                        &inferred_ty,
+                                        Ty::Fn { ret, .. } if matches!(ret.as_ref(), Ty::Struct(s) if s == "Eval")
+                                    );
+                                    let kind = if is_eval_ret {
+                                        AdRequestKind::ProblemValueAndGrad
+                                    } else {
+                                        AdRequestKind::ValueAndGrad
+                                    };
+                                    let vag_name =
+                                        self.ctx.request_ad(kind, fn_name, callee.span);
+                                    let dst = self.new_local(MirTy::RawPtr);
+                                    self.emit(MirInst::FnAddr {
+                                        dst,
+                                        name: vag_name,
+                                    });
+                                    return Some((dst, inferred_ty));
+                                }
+                            }
+                            if args.len() >= 2 {
                                 if let ExprKind::Ident(fn_name) = &args[0].value.kind {
                                     let vg_name = self.ctx.request_ad(
                                         AdRequestKind::ValueAndGrad,
                                         fn_name,
                                         callee.span,
                                     );
-                                    let (x, _) = self.lower_expr(&args[1].value)?;
+                                    let mut call_args = Vec::with_capacity(args.len() - 1);
+                                    for a in args.iter().skip(1) {
+                                        let (v, _) = self.lower_expr(&a.value)?;
+                                        call_args.push(v);
+                                    }
                                     let dst = self.new_local(MirTy::Ptr);
                                     self.emit(MirInst::Call {
                                         dst: Some(dst),
                                         callee: vg_name,
-                                        args: vec![x],
+                                        args: call_args,
                                     });
                                     return Some((dst, inferred_ty));
                                 }

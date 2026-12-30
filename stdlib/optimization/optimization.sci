@@ -47,36 +47,32 @@ impl Constraint {
     }
 }
 
-/// Bundled primal evaluation of a coupled optimization problem:
+/// Bundled evaluation of a coupled optimization problem:
 /// objective value `fun`, inequality constraint residuals `ineq` (`g(x) <= 0`),
-/// and equality constraint residuals `eq` (`h(x) == 0`).
+/// equality constraint residuals `eq` (`h(x) == 0`), and optional analytical
+/// gradients/Jacobians (`grad`, `ineq_jac`, `eq_jac`).
+/// Any derivative left as `None` falls back to cached bound-respecting finite differences.
 pub struct Eval {
     /// Objective value `f(x)` to minimize.
     pub fun: float
+    /// Optional analytical objective gradient `df/dx` (length `n`).
+    pub grad: Option<Vec<float, ?>> = None
     /// Inequality constraint residuals `g(x) <= 0`.
     pub ineq: Vec<float, ?> = []
+    /// Optional analytical inequality constraint Jacobian (`m_ineq` rows, each of length `n`).
+    pub ineq_jac: Option<Vec<Vec<float, ?>, ?>> = None
     /// Equality constraint residuals `h(x) == 0`.
     pub eq: Vec<float, ?> = []
-}
-
-/// Bundled first-order derivatives for a coupled optimization problem (`Eval`).
-pub struct EvalGrad {
-    /// Objective gradient `df/dx` (length `n`).
-    pub grad: Vec<float, ?>
-    /// Inequality constraint Jacobian (`m_ineq` rows, each of length `n`).
-    pub ineq_jac: Vec<Vec<float, ?>, ?> = []
-    /// Equality constraint Jacobian (`m_eq` rows, each of length `n`).
-    pub eq_jac: Vec<Vec<float, ?>, ?> = []
+    /// Optional analytical equality constraint Jacobian (`m_eq` rows, each of length `n`).
+    pub eq_jac: Option<Vec<Vec<float, ?>, ?>> = None
 }
 
 /// Coupled optimization problem where a single `eval(x) -> Eval` computes the
-/// objective and all constraint residuals together, reusing shared simulation work.
+/// objective, constraint residuals, and (optionally) analytical derivatives together,
+/// reusing shared simulation work across all outputs.
 pub struct Problem {
-    /// Joint primal evaluation function returning `Eval { fun, ineq, eq }`.
+    /// Joint evaluation function returning `Eval`.
     pub eval: fn(Vec<float, ?>) -> Eval
-    /// Optional analytical derivative callback returning `EvalGrad`.
-    /// When `None`, bound-respecting finite differences of `eval` are used (also cached).
-    pub grad: Option<fn(Vec<float, ?>) -> EvalGrad> = None
     /// Feasibility tolerance for inequality constraints (`g(x) <= ineq_tol`).
     pub ineq_tol: float = 1e-8
     /// Feasibility tolerance for equality constraints (`|h(x)| <= eq_tol`).
@@ -84,16 +80,14 @@ pub struct Problem {
 }
 
 impl Problem {
-    /// Constructs a coupled problem with an optional analytical derivative callback.
+    /// Constructs a coupled optimization problem from a joint `eval(x) -> Eval` function.
     pub fn new(
         eval: fn(Vec<float, ?>) -> Eval,
-        grad: Option<fn(Vec<float, ?>) -> EvalGrad> = None,
         ineq_tol: float = 1e-8,
         eq_tol: float = 1e-8,
     ) -> Self {
         Problem {
             eval: eval,
-            grad: grad,
             ineq_tol: ineq_tol,
             eq_tol: eq_tol,
         }
@@ -176,7 +170,6 @@ pub fn slsqp(
 extern "C" fn sci_opt_slsqp_problem(
     eval: fn(Vec<float, ?>) -> Eval,
     x0: Vec<float, ?>,
-    grad: Option<fn(Vec<float, ?>) -> EvalGrad>,
     bounds: Vec<(float, float), ?>,
     ineq_tol: float,
     eq_tol: float,
@@ -188,7 +181,7 @@ extern "C" fn sci_opt_slsqp_problem(
 
 /// Minimizes a coupled `Problem` starting from `x0` using Sequential Least Squares
 /// Programming (SLSQP), evaluating `problem.eval(x)` at most once per unique `x`
-/// and reusing its result across the objective and all inequality/equality constraints.
+/// and reusing its values and gradients across the objective and all constraints.
 pub fn slsqp_problem(
     problem: Problem,
     x0: Vec<float, ?>,
@@ -198,7 +191,6 @@ pub fn slsqp_problem(
     sci_opt_slsqp_problem(
         problem.eval,
         x0,
-        problem.grad,
         bounds,
         problem.ineq_tol,
         problem.eq_tol,

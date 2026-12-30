@@ -53,6 +53,7 @@ impl Solver {
     /// Converts an object-oriented `Model` (expanding `nbeams` subdivisions) into the
     /// numerical arrays and stiffness matrices used by the Newton-Raphson solver.
     pub fn new(model: Model) -> Self {
+        print('Model.new()')
         assert !model.elements.is_empty(), "Model must contain at least one element."
 
         var new_nodes: Vec<Node, ?> = []
@@ -235,6 +236,7 @@ impl Solver {
         self,
         p: Vec<float, ?>,
         iterations: int,
+        J: Mat<float, ?, ?> = zeros(0, 0),
     ) -> StepOutput {
         let (x_f, epsilon_f, sigma_p, sigma_f) = self.unpack_p(p)
         let sigma = self.get_full_sigma(sigma_p, sigma_f)
@@ -276,7 +278,22 @@ impl Solver {
             nodes: node_outputs,
             elements: element_outputs,
             iterations: iterations,
+            p: p,
+            J: J,
         }
+    }
+
+    /// Evaluates the exact first-order implicit linearization around an already-solved
+    /// equilibrium state `(p_star, J_star)` at load factor `mu` (zero Newton iterations).
+    pub fn linearize_at(
+        self,
+        p_star: Vec<float, ?>,
+        J_star: Mat<float, ?, ?>,
+        mu: float = 1.0,
+    ) -> StepOutput {
+        let r_sens = self.compute_residual_vector(p_star, mu)
+        let p_lin = p_star + J_star \ (-r_sens)
+        self.assemble_step_output(p_lin, 0, J_star)
     }
 
     /// Runs incremental load stepping from `mu = 0` to `mu = 1` and returns every step output.
@@ -286,10 +303,11 @@ impl Solver {
         var step_outputs: Vec<StepOutput, ?> = [self.assemble_step_output(p, 0)]
 
         for step in 1..=options.load_steps {
+            print('Step: ', step)
             let mu = step / options.load_steps
-            let (p_next, its) = self.solve_step(p, mu, options)
+            let (p_next, its, J_star) = self.solve_step(p, mu, options)
             p = copy(p_next)
-            step_outputs.push(self.assemble_step_output(p, its))
+            step_outputs.push(self.assemble_step_output(p, its, J_star))
             if !options.silent {
                 print("Finished step ${step}")
             }
@@ -302,7 +320,7 @@ impl Solver {
         p_init: Vec<float, ?>,
         mu: float,
         options: SolverOptions,
-    ) -> (Vec<float, ?>, int) {
+    ) -> (Vec<float, ?>, int, Mat<float, ?, ?>) {
         // Run Newton-Raphson in detached primal mode (zero AD overhead during iterations),
         // then attach the exact implicit analytical tangent:
         //   dp*/dtheta = -J(p*, theta)^(-1) * (dr/dtheta)(p*, theta)
@@ -312,7 +330,7 @@ impl Solver {
             options,
         )
         let r_sens = self.compute_residual_vector(p_star, mu)
-        (p_star + J_star \ (-r_sens), its)
+        (p_star + J_star \ (-r_sens), its, J_star)
     }
 
     fn solve_step_primal(

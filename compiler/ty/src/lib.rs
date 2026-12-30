@@ -6623,22 +6623,39 @@ impl TypeChecker {
                                 if let Some(a0) = args.first() {
                                     arg_tys.push(self.check_expr(&a0.value));
                                 }
-                                if let Some(a1) = args.get(1) {
-                                    let exp1 = match arg_tys.first() {
-                                        Some(Ty::Fn { params, .. }) => params.first().cloned(),
-                                        _ => None,
-                                    };
-                                    arg_tys.push(self.check_expr_expected(&a1.value, exp1.as_ref()));
+                                let fn_param_tys: Vec<Ty> = match arg_tys.first() {
+                                    Some(Ty::Fn { params, .. }) => params.clone(),
+                                    _ => Vec::new(),
+                                };
+                                for (idx, a) in args.iter().skip(1).enumerate() {
+                                    let exp = fn_param_tys.get(idx);
+                                    arg_tys.push(self.check_expr_expected(&a.value, exp));
                                 }
-                                for a in args.iter().skip(2) {
-                                    arg_tys.push(self.check_expr(&a.value));
-                                }
-                                let is_grad_fn = !is_val_and && arg_tys.len() == 1;
-                                if !is_grad_fn && arg_tys.len() != 2 {
-                                    self.arity_error(api_name, 2, arg_tys.len(), span);
-                                    return Ty::Error;
-                                }
+                                let is_fn_form = arg_tys.len() == 1;
                                 if let Ty::Fn { params, ret, .. } = &arg_tys[0] {
+                                    let expected_args = if is_fn_form {
+                                        1
+                                    } else {
+                                        1 + params.len().max(1)
+                                    };
+                                    if arg_tys.len() != expected_args {
+                                        self.arity_error(api_name, expected_args, arg_tys.len(), span);
+                                        return Ty::Error;
+                                    }
+                                    if is_fn_form && params.len() != 1 {
+                                        self.diags.push(
+                                            Diagnostic::error(format!(
+                                                "`{api_name}` function-value form requires a function of 1 parameter, found {} parameters",
+                                                params.len()
+                                            ))
+                                            .with_code("E0211")
+                                            .with_label(
+                                                args[0].value.span,
+                                                "expected `fn(Vec<float, N>) -> float`",
+                                            ),
+                                        );
+                                        return Ty::Error;
+                                    }
                                     let x_ty = arg_tys.get(1);
                                     let mut sig_ok = true;
                                     let mut out_dim = ShapeDim::Dynamic;
@@ -6647,16 +6664,15 @@ impl TypeChecker {
                                         Box::new(Ty::float_dimless()),
                                         ShapeDim::Dynamic,
                                     );
-                                    if params.len() != 1 {
+                                    if params.is_empty() {
                                         self.diags.push(
                                             Diagnostic::error(format!(
-                                                "`{api_name}` requires a function of 1 parameter, found {} parameters",
-                                                params.len()
+                                                "`{api_name}` requires a function with at least 1 parameter, found 0 parameters"
                                             ))
                                             .with_code("E0211")
                                             .with_label(
                                                 args[0].value.span,
-                                                "expected `fn(Vec<float, N>) -> float`",
+                                                "expected `fn(Vec<float, N>, ...) -> float`",
                                             ),
                                         );
                                         sig_ok = false;
@@ -6672,7 +6688,7 @@ impl TypeChecker {
                                             _ => {
                                                 self.diags.push(
                                                     Diagnostic::error(format!(
-                                                        "`{api_name}` requires a `Vec<float, _>` parameter, found `{p0}`"
+                                                        "`{api_name}` requires a `Vec<float, _>` first parameter, found `{p0}`"
                                                     ))
                                                     .with_code("E0211")
                                                     .with_label(
@@ -6691,8 +6707,21 @@ impl TypeChecker {
                                             }
                                             self.expect_compatible(p0, xt, args[1].value.span);
                                         }
+                                        for (pi, (param_ty, arg_ty)) in params
+                                            .iter()
+                                            .skip(1)
+                                            .zip(arg_tys.iter().skip(2))
+                                            .enumerate()
+                                        {
+                                            self.expect_compatible(
+                                                param_ty,
+                                                arg_ty,
+                                                args[pi + 2].value.span,
+                                            );
+                                        }
                                     }
-                                    let is_eval_ret = is_grad_fn
+                                    let is_eval_ret = is_fn_form
+                                        && is_val_and
                                         && matches!(ret.as_ref(), Ty::Struct(s) if s == "Eval");
                                     if **ret != Ty::Error
                                         && !matches!(ret.as_ref(), Ty::Float(_))
@@ -6784,16 +6813,21 @@ impl TypeChecker {
                                         return Ty::Fn {
                                             param_muts: vec![false],
                                             params: vec![p0_ty],
-                                            ret: Box::new(Ty::Struct("EvalGrad".into())),
+                                            ret: Box::new(Ty::Struct("Eval".into())),
                                         };
                                     }
                                     let dy = ret.elem_dim().unwrap_or(Dimension::DIMENSIONLESS);
                                     let grad_ty = Ty::Vec(Box::new(Ty::Float(dy.div(dx))), out_dim);
-                                    if is_grad_fn {
+                                    if is_fn_form {
+                                        let ret_ty = if is_val_and {
+                                            Ty::Tuple(vec![Ty::Float(dy), grad_ty])
+                                        } else {
+                                            grad_ty
+                                        };
                                         return Ty::Fn {
                                             param_muts: vec![false],
                                             params: vec![p0_ty],
-                                            ret: Box::new(grad_ty),
+                                            ret: Box::new(ret_ty),
                                         };
                                     }
                                     if is_val_and {
