@@ -310,3 +310,228 @@ fn demo() {
         );
     }
 }
+
+#[test]
+fn if_expr_uses_expected_dynamic_vec_type() {
+    // 1. Valid cases where `expected` allows differing fixed shapes to coerce to `Vec<T, ?>`
+    let ok_src = r#"
+fn roots(c: float, d: float) -> Vec<float, ?> {
+    return if c == 0.0 { [] } else { [-d / c] }
+}
+
+fn roots_elseif(n: int) -> Vec<float, ?> {
+    if n == 0 {
+        []
+    } else if n == 1 {
+        [1.0]
+    } else if n == 2 {
+        [1.0, 2.0]
+    } else {
+        [1.0, 2.0, 3.0]
+    }
+}
+
+fn take_dyn(v: Vec<float, ?>) -> int {
+    v.len()
+}
+
+fn let_and_arg_expected(flag: bool) -> int {
+    let v: Vec<float, ?> = if flag { [] } else { [1.0, 2.0] }
+    let n = take_dyn(if flag { [1.0] } else { [1.0, 2.0, 3.0] })
+    v.len() + n
+}
+
+fn diverging_branch(flag: bool) -> Vec<float, ?> {
+    if flag {
+        return []
+    } else {
+        [42.0]
+    }
+}
+
+fn match_dyn(n: int) -> Vec<float, ?> {
+    match n {
+        0 => [],
+        1 => [1.0],
+        _ => [1.0, 2.0],
+    }
+}
+
+fn opt_and_res(flag: bool) -> (Option<int>, Result<int, str>) {
+    let o: Option<int> = if flag { Some(1) } else { None }
+    let r: Result<int, str> = if flag { Ok(1) } else { Err("bad") }
+    (o, r)
+}
+"#;
+    let (prog, pdiags) = parse(FileId(0), ok_src);
+    assert!(!pdiags.has_errors(), "{:?}", pdiags);
+    let (_, tdiags) = check(&prog);
+    assert!(
+        !tdiags.has_errors(),
+        "unexpected type errors: {:?}",
+        tdiags.items()
+    );
+
+    // 2. Invalid cases that MUST still fail type/shape/unit checking
+    let bad_cases = [
+        // Fixed expected shape `Vec<float, 2>` must reject branch of length 1
+        (
+            "fn f(flag: bool) -> Vec<float, 2> { if flag { [1.0] } else { [1.0, 2.0] } }",
+            "E0304",
+        ),
+        // Fixed expected shape `Vec<float, 2>` must reject empty branch `[]`
+        (
+            "fn f(flag: bool) -> Vec<float, 2> { if flag { [] } else { [1.0, 2.0] } }",
+            "E0304",
+        ),
+        // Without an expected type, mismatched fixed shapes must still error
+        (
+            "fn f(flag: bool) { let _ = if flag { [1.0] } else { [1.0, 2.0] } }",
+            "E0304",
+        ),
+        // Element type mismatch under expected `Vec<float, ?>`
+        (
+            "fn f(flag: bool) -> Vec<float, ?> { if flag { [] } else { [\"nope\"] } }",
+            "E0204",
+        ),
+        // Physical unit mismatch under expected `float[m]`
+        (
+            "fn f(flag: bool) -> float[m] { if flag { 1.0 [m] } else { 2.0 [s] } }",
+            "E0201",
+        ),
+    ];
+
+    for (src, code) in bad_cases {
+        let (p, pd) = parse(FileId(0), src);
+        assert!(!pd.has_errors(), "unexpected parse error for `{src}`: {:?}", pd);
+        let (_, td) = check(&p);
+        assert!(
+            td.items().iter().any(|d| d.code.as_deref() == Some(code)),
+            "expected error `{code}` for `{src}`, got: {:?}",
+            td.items()
+        );
+    }
+}
+
+#[test]
+fn imported_user_package_type_errors_are_reported() {
+    let cases = [
+        // Type mismatch in function body
+        (
+            "bad_fn",
+            "pub fn broken() -> int { \"not an int\" }",
+            "E0204",
+        ),
+        // Shape mismatch in function body
+        (
+            "bad_shape",
+            "pub fn broken() -> Vec<float, 2> { [1.0, 2.0, 3.0] }",
+            "E0304",
+        ),
+        // Unit mismatch in function body
+        (
+            "bad_unit",
+            "pub fn broken() -> float[m] { 1.0 [m] + 2.0 [s] }",
+            "E0201",
+        ),
+        // Error in `impl` method body
+        (
+            "bad_impl",
+            "pub struct S { x: int }\nimpl S { pub fn get(self) -> int { \"wrong\" } }",
+            "E0204",
+        ),
+        // Error in `const` initializer
+        (
+            "bad_const",
+            "pub const X: int = \"wrong\"",
+            "E0204",
+        ),
+        // Error in struct field default
+        (
+            "bad_default",
+            "pub struct S { x: int = \"wrong\" }",
+            "E0204",
+        ),
+    ];
+
+    for (pkg_name, pkg_src, expected_code) in cases {
+        let (pkg_prog, pkg_pdiags) = parse(FileId(1), pkg_src);
+        assert!(!pkg_pdiags.has_errors(), "{:?}", pkg_pdiags);
+        let pkg = PackageSource {
+            path: vec![pkg_name.into()],
+            name: pkg_name.into(),
+            doc: None,
+            source_path: Some(std::path::PathBuf::from(format!("{pkg_name}.sci"))),
+            program: pkg_prog,
+        };
+        let main_src = format!("use {pkg_name}\nfn main() {{}}\n");
+        let (prog, pdiags) = parse(FileId(0), &main_src);
+        assert!(!pdiags.has_errors(), "{:?}", pdiags);
+        let (_, tdiags) = check_with_packages(&prog, &[pkg]);
+        assert!(
+            tdiags.has_errors(),
+            "expected type error from imported user package `{pkg_name}` to be reported"
+        );
+        assert!(
+            tdiags
+                .items()
+                .iter()
+                .any(|d| d.message.contains(pkg_name) && d.code.as_deref() == Some(expected_code)),
+            "expected `{expected_code}` mentioning `{pkg_name}`, got: {:?}",
+            tdiags.items()
+        );
+    }
+}
+
+#[test]
+fn imported_user_package_with_traits_and_generic_impls_checks_cleanly() {
+    let pkg_src = r#"
+pub trait Scorable {
+    fn score(self) -> float
+}
+
+pub struct Boxed<T: Scorable> {
+    item: T,
+}
+
+impl<T: Scorable> Boxed<T> {
+    pub fn new(item: T) -> Self {
+        Boxed { item: item }
+    }
+
+    pub fn value(self) -> float {
+        self.item.score()
+    }
+}
+"#;
+    let (pkg_prog, pkg_pdiags) = parse(FileId(1), pkg_src);
+    assert!(!pkg_pdiags.has_errors(), "{:?}", pkg_pdiags);
+    let pkg = PackageSource {
+        path: vec!["generic_pkg".into()],
+        name: "generic_pkg".into(),
+        doc: None,
+        source_path: Some(std::path::PathBuf::from("generic_pkg.sci")),
+        program: pkg_prog,
+    };
+    let main_src = r#"
+use generic_pkg.{Scorable, Boxed}
+
+struct Val { v: float }
+impl Scorable for Val {
+    fn score(self) -> float { self.v }
+}
+
+fn main() -> float {
+    let b = Boxed.new(Val { v: 3.5 })
+    b.value()
+}
+"#;
+    let (prog, pdiags) = parse(FileId(0), main_src);
+    assert!(!pdiags.has_errors(), "{:?}", pdiags);
+    let (_, tdiags) = check_with_packages(&prog, &[pkg]);
+    assert!(
+        !tdiags.has_errors(),
+        "valid generic/trait package should typecheck cleanly, got: {:?}",
+        tdiags.items()
+    );
+}

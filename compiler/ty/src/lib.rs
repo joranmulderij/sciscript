@@ -1694,6 +1694,10 @@ impl TypeChecker {
                         self.visible_enums
                             .insert(e.name.clone(), e.name.clone());
                     }
+                    ItemKind::Trait(t) => {
+                        self.visible_traits
+                            .insert(t.name.clone(), t.name.clone());
+                    }
                     _ => {}
                 }
             }
@@ -1902,6 +1906,10 @@ impl TypeChecker {
                     ItemKind::Enum(e) => {
                         self.visible_enums
                             .insert(e.name.clone(), e.name.clone());
+                    }
+                    ItemKind::Trait(t) => {
+                        self.visible_traits
+                            .insert(t.name.clone(), t.name.clone());
                     }
                     _ => {}
                 }
@@ -2122,6 +2130,10 @@ impl TypeChecker {
                         self.visible_enums
                             .insert(e.name.clone(), e.name.clone());
                     }
+                    ItemKind::Trait(t) => {
+                        self.visible_traits
+                            .insert(t.name.clone(), t.name.clone());
+                    }
                     _ => {}
                 }
             }
@@ -2193,19 +2205,9 @@ impl TypeChecker {
                         self.check_fn(f);
                     }
                     ItemKind::Impl(imp) => {
-                        let target_name = match &imp.target_ty.kind {
-                            TypeKind::Path { name, .. } => name.clone(),
-                            _ => continue,
-                        };
-                        let self_ty = if self.structs.contains_key(&target_name) {
-                            Ty::Struct(target_name)
-                        } else if self.enums.contains_key(&target_name) {
-                            Ty::Enum(target_name)
-                        } else {
-                            Ty::Handle(target_name)
-                        };
-                        let prev_self = self.active_self_ty.replace(self_ty);
                         self.push_generics(&imp.generics);
+                        let self_ty = self.resolve_type(&imp.target_ty);
+                        let prev_self = self.active_self_ty.replace(self_ty);
                         for m in &imp.methods {
                             self.check_fn(m);
                         }
@@ -2214,13 +2216,15 @@ impl TypeChecker {
                     }
                     ItemKind::Const(c) => {
                         let expected = self.resolve_type(&c.ty);
-                        let _ = self.check_expr_expected(&c.value, Some(&expected));
+                        let got = self.check_expr_expected(&c.value, Some(&expected));
+                        self.expect_compatible(&expected, &got, c.value.span);
                     }
                     ItemKind::Struct(s) => {
                         for f in &s.fields {
                             if let Some(def) = &f.default {
                                 let expected = self.resolve_type(&f.ty);
-                                let _ = self.check_expr_expected(def, Some(&expected));
+                                let got = self.check_expr_expected(def, Some(&expected));
+                                self.expect_compatible(&expected, &got, def.span);
                             }
                         }
                     }
@@ -2240,7 +2244,27 @@ impl TypeChecker {
             self.extern_fns = prev_extern_fns;
             self.consts = prev_consts;
             self.const_ints = prev_const_ints;
-            self.diags = prev_diags;
+            let pkg_diags = std::mem::replace(&mut self.diags, prev_diags);
+            if pkg_diags.has_errors() && pkg.source_path.is_some() {
+                let pkg_display = pkg.path.join(".");
+                let file_hint = pkg
+                    .source_path
+                    .as_ref()
+                    .map(|p| format!(" ({})", p.display()))
+                    .unwrap_or_default();
+                for d in pkg_diags.items() {
+                    if d.severity == sciscript_diag::Severity::Error {
+                        let mut err = Diagnostic::error(format!(
+                            "in imported package `{pkg_display}`{file_hint}: {}",
+                            d.message
+                        ));
+                        if let Some(code) = d.code {
+                            err = err.with_code(code);
+                        }
+                        self.diags.push(err);
+                    }
+                }
+            }
             self.inlay_hints = prev_inlay;
             self.refs = prev_refs;
             self.seen_refs = prev_seen_refs;
@@ -5574,6 +5598,7 @@ impl TypeChecker {
                             .with_label(cond.span, "expected `bool`"),
                     );
                 }
+                let has_expected = expected.is_some_and(|e| *e != Ty::Error);
                 let then_ty = self.check_block_expected(then_branch, expected);
                 if let Some(eb) = else_branch {
                     let else_expected = expected.or(if then_ty != Ty::Error {
@@ -5582,7 +5607,13 @@ impl TypeChecker {
                         None
                     });
                     let else_ty = self.check_expr_expected(eb, else_expected);
-                    self.join_types(&then_ty, &else_ty, eb.span)
+                    if let Some(exp) = expected.filter(|_| has_expected) {
+                        self.expect_compatible(exp, &then_ty, then_branch.span);
+                        self.expect_compatible(exp, &else_ty, eb.span);
+                        exp.clone()
+                    } else {
+                        self.join_types(&then_ty, &else_ty, eb.span)
+                    }
                 } else {
                     Ty::Unit
                 }

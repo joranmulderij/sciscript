@@ -4745,3 +4745,76 @@ fn run_repro() -> int {
         "nested generic trait containers must have zero RC leaks"
     );
 }
+
+#[test]
+fn imported_package_type_errors_block_jit_and_dynamic_vec_if_runs() {
+    let dir = std::env::temp_dir().join(format!(
+        "sciscript_pkg_typecheck_e2e_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Direct & transitive broken imports must refuse to compile/run
+    std::fs::write(
+        dir.join("leaf_bad.sci"),
+        "pub fn broken() -> int {\n    \"not an int\"\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("mid.sci"),
+        "use leaf_bad\npub fn forward() -> int {\n    leaf_bad.broken()\n}\n",
+    )
+    .unwrap();
+    let bad_main_path = dir.join("bad_main.sci");
+    let bad_main_src = "use mid\nfn run() -> int {\n    mid.forward()\n}\n";
+    std::fs::write(&bad_main_path, bad_main_src).unwrap();
+
+    let bad_res = check_source(bad_main_path.to_str().unwrap(), bad_main_src);
+    assert!(
+        bad_res.diags.has_errors(),
+        "transitive imported package type error must fail check_source"
+    );
+    assert!(
+        bad_res.mir.is_none(),
+        "broken imported package must prevent MIR lowering"
+    );
+    let jit_err = compile_to_jit(bad_main_path.to_str().unwrap(), bad_main_src)
+        .err()
+        .expect("compile_to_jit must reject broken imported package");
+    assert!(
+        jit_err.contains("leaf_bad") && jit_err.contains("E0204"),
+        "expected error mentioning `leaf_bad` and `E0204`, got: {jit_err}"
+    );
+
+    // 2. Valid imported package using `if / else` returning `Vec<float, ?>` compiles and runs
+    std::fs::write(
+        dir.join("good_util.sci"),
+        r#"
+pub fn linear_root(c: float, d: float) -> Vec<float, ?> {
+    return if c == 0.0 { [] } else { [-d / c] }
+}
+"#,
+    )
+    .unwrap();
+    let good_main_path = dir.join("good_main.sci");
+    let good_main_src = r#"
+use good_util
+
+fn run() -> int {
+    let empty = good_util.linear_root(0.0, 5.0)
+    let one = good_util.linear_root(2.0, -6.0)
+    assert empty.len() == 0
+    assert one.len() == 1
+    assert abs(one[0] - 3.0) < 1e-12
+    one.len()
+}
+"#;
+    std::fs::write(&good_main_path, good_main_src).unwrap();
+
+    let jit = compile_to_jit(good_main_path.to_str().unwrap(), good_main_src)
+        .expect("valid imported package with dynamic Vec if/else should compile");
+    assert_eq!(jit.call_i64("run").unwrap(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
