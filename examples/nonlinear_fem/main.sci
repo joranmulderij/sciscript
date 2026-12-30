@@ -27,7 +27,7 @@ fn main() {
             Node.new(1.0, 0.0, fy: -500.0, label: "tip"),
         ],
         [
-            Element.by_label("root", "tip", beam, nbeams: 4),
+            Element.by_labels("root", "tip", beam, nbeams: 4),
         ],
     )
 

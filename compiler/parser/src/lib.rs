@@ -508,6 +508,7 @@ impl Parser {
         let mut fields = Vec::new();
         self.skip_separators();
         while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+            let before = self.pos;
             let doc = self.collect_doc_comments();
             self.skip_newlines();
             if self.at(&TokenKind::RBrace) || self.at(&TokenKind::Eof) {
@@ -543,6 +544,9 @@ impl Parser {
             });
             self.eat(&TokenKind::Comma);
             self.skip_separators();
+            if self.pos == before {
+                self.bump();
+            }
         }
         self.expect(&TokenKind::RBrace, "`}`");
         fields
@@ -1872,6 +1876,7 @@ impl Parser {
         let mut field_spans = Vec::new();
         self.skip_separators();
         while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+            let before = self.pos;
             let (name, name_span) = self.expect_ident();
             self.expect(&TokenKind::Colon, "`:`");
             let val = self.parse_expr();
@@ -1879,6 +1884,9 @@ impl Parser {
             field_spans.push(name_span);
             self.eat(&TokenKind::Comma);
             self.skip_separators();
+            if self.pos == before {
+                self.bump();
+            }
         }
         let end = self.expect(&TokenKind::RBrace, "`}`").span;
         (fields, field_spans, end)

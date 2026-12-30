@@ -441,6 +441,15 @@ pub struct ModuleConstInfo {
     pub doc: Option<String>,
 }
 
+/// Static-dispatch trait declaration (`trait Foo { fn bar(self, ...) -> ... }`).
+#[derive(Clone, Debug)]
+pub struct TraitInfo {
+    pub name: String,
+    pub methods: IndexMap<String, CallableInfo>,
+    pub doc: Option<String>,
+    pub span: Span,
+}
+
 /// Loaded SciScript package/module metadata (populated purely from `.sci` package ASTs).
 #[derive(Clone, Debug)]
 pub struct ModuleDefInfo {
@@ -470,6 +479,8 @@ impl ModuleDefInfo {
 pub struct CheckedProgram {
     pub structs: IndexMap<String, StructInfo>,
     pub enums: IndexMap<String, EnumInfo>,
+    pub traits: IndexMap<String, TraitInfo>,
+    pub trait_impls: HashSet<(String, String)>,
     pub functions: IndexMap<String, FnInfo>,
     pub extern_types: IndexMap<String, ExternTypeInfo>,
     pub extern_fns: IndexMap<String, CallableInfo>,
@@ -561,6 +572,8 @@ pub fn check_with_packages(
     let out = CheckedProgram {
         structs: tc.structs,
         enums: tc.enums,
+        traits: tc.traits,
+        trait_impls: tc.trait_impls,
         functions: tc.functions,
         extern_types: tc.extern_types,
         extern_fns: tc.extern_fns,
@@ -593,6 +606,8 @@ struct TypeChecker {
     units: UnitRegistry,
     structs: IndexMap<String, StructInfo>,
     enums: IndexMap<String, EnumInfo>,
+    traits: IndexMap<String, TraitInfo>,
+    trait_impls: HashSet<(String, String)>,
     type_aliases: IndexMap<String, (Ty, SymbolId)>,
     extern_types: IndexMap<String, ExternTypeInfo>,
     extern_fns: IndexMap<String, CallableInfo>,
@@ -634,6 +649,7 @@ struct TypeChecker {
     active_const_params: Vec<String>,
     active_dim_params: Vec<String>,
     active_type_params: Vec<String>,
+    active_type_bounds: IndexMap<String, String>,
     active_self_ty: Option<Ty>,
     /// Deferred `(fn_name, call_span)` pairs from `ad.deriv(fn_name, x)` calls,
     /// validated for analytical differentiability once all function bodies are type-checked.
@@ -646,6 +662,8 @@ impl TypeChecker {
             units: UnitRegistry::new(),
             structs: IndexMap::new(),
             enums: IndexMap::new(),
+            traits: IndexMap::new(),
+            trait_impls: HashSet::new(),
             type_aliases: IndexMap::new(),
             extern_types: IndexMap::new(),
             extern_fns: IndexMap::new(),
@@ -681,6 +699,7 @@ impl TypeChecker {
             active_const_params: Vec::new(),
             active_dim_params: Vec::new(),
             active_type_params: Vec::new(),
+            active_type_bounds: IndexMap::new(),
             active_self_ty: None,
             ad_deriv_requests: Vec::new(),
         };
@@ -693,7 +712,24 @@ impl TypeChecker {
             match g.kind {
                 GenericParamKind::ConstInt => self.active_const_params.push(g.name.clone()),
                 GenericParamKind::Dim => self.active_dim_params.push(g.name.clone()),
-                GenericParamKind::Type => self.active_type_params.push(g.name.clone()),
+                GenericParamKind::Type => {
+                    self.active_type_params.push(g.name.clone());
+                    if let Some(bound) = &g.bound {
+                        if !self.traits.contains_key(bound) {
+                            self.diags.push(
+                                Diagnostic::error(format!(
+                                    "unknown trait `{bound}` in bound on type parameter `{}`",
+                                    g.name
+                                ))
+                                .with_code("E0216")
+                                .with_label(g.span, "trait not found in scope"),
+                            );
+                        } else {
+                            self.active_type_bounds
+                                .insert(g.name.clone(), bound.clone());
+                        }
+                    }
+                }
             }
         }
     }
@@ -709,7 +745,202 @@ impl TypeChecker {
                 }
                 GenericParamKind::Type => {
                     self.active_type_params.pop();
+                    self.active_type_bounds.shift_remove(&g.name);
                 }
+            }
+        }
+    }
+
+    fn ty_impl_key(ty: &Ty) -> Option<String> {
+        match ty {
+            Ty::Struct(s) | Ty::Enum(s) => Some(s.clone()),
+            Ty::Handle(h) if !h.starts_with("mod:") && !h.starts_with("type:") => Some(h.clone()),
+            Ty::Float(_) => Some("float".into()),
+            Ty::Int => Some("int".into()),
+            Ty::Bool => Some("bool".into()),
+            Ty::Str => Some("str".into()),
+            _ => None,
+        }
+    }
+
+    fn subst_self_in_callable(callable: &CallableInfo, self_ty: &Ty) -> CallableInfo {
+        let const_env = IndexMap::new();
+        let dim_env = IndexMap::new();
+        let mut ty_env = IndexMap::new();
+        ty_env.insert("Self".to_string(), self_ty.clone());
+        let mut out = callable.clone();
+        for p in &mut out.params {
+            p.ty = Self::subst_ty(&p.ty, &const_env, &dim_env, &ty_env);
+        }
+        out.ret = Self::subst_ty(&out.ret, &const_env, &dim_env, &ty_env);
+        out
+    }
+
+    fn register_trait(&mut self, td: &TraitDecl, doc: Option<String>, span: Span) {
+        let prev_self = self
+            .active_self_ty
+            .replace(Ty::TypeParam("Self".to_string()));
+        self.push_generics(&td.generics);
+        let mut methods = IndexMap::new();
+        for sig in &td.methods {
+            let has_self = sig.params.first().is_some_and(|p| p.name == "self");
+            let self_is_mut = has_self && sig.params.first().is_some_and(|p| p.is_mut);
+            let mut params = Vec::new();
+            let mut required_params = 0;
+            for (idx, p) in sig.params.iter().enumerate() {
+                if has_self && idx == 0 {
+                    continue;
+                }
+                let ty = self.resolve_type(&p.ty);
+                let has_default = p.default.is_some();
+                if !has_default {
+                    required_params += 1;
+                }
+                params.push(ParamInfo {
+                    name: p.name.clone(),
+                    name_span: p.name_span,
+                    ty,
+                    is_mut: p.is_mut,
+                    has_default,
+                });
+            }
+            let ret = sig
+                .ret_ty
+                .as_ref()
+                .map(|t| self.resolve_type(t))
+                .unwrap_or(Ty::Unit);
+            methods.insert(
+                sig.name.clone(),
+                CallableInfo {
+                    name: sig.name.clone(),
+                    generics: Vec::new(),
+                    params,
+                    required_params,
+                    ret,
+                    doc: None,
+                    extern_symbol: None,
+                    is_static: !has_self,
+                    self_is_mut,
+                    symbol_id: None,
+                },
+            );
+        }
+        self.pop_generics(&td.generics);
+        self.active_self_ty = prev_self;
+
+        self.traits.insert(
+            td.name.clone(),
+            TraitInfo {
+                name: td.name.clone(),
+                methods,
+                doc,
+                span,
+            },
+        );
+    }
+
+    fn validate_trait_impl(
+        &mut self,
+        trait_name: &str,
+        target_name: &str,
+        self_ty: &Ty,
+        impl_methods: &[(&FnDecl, &CallableInfo)],
+        impl_span: Span,
+    ) {
+        let Some(tinfo) = self.traits.get(trait_name).cloned() else {
+            self.diags.push(
+                Diagnostic::error(format!(
+                    "cannot implement unknown trait `{trait_name}` for `{target_name}`"
+                ))
+                .with_code("E0216")
+                .with_label(impl_span, "trait not found in scope"),
+            );
+            return;
+        };
+
+        let key = (trait_name.to_string(), target_name.to_string());
+        if !self.trait_impls.insert(key) {
+            self.diags.push(
+                Diagnostic::error(format!(
+                    "duplicate implementation of trait `{trait_name}` for `{target_name}`"
+                ))
+                .with_code("E0216")
+                .with_label(impl_span, "duplicate trait impl"),
+            );
+            return;
+        }
+
+        let mut implemented: HashSet<String> = HashSet::new();
+        for &(m_ast, m_call) in impl_methods {
+            implemented.insert(m_ast.name.clone());
+            let Some(req_raw) = tinfo.methods.get(&m_ast.name) else {
+                self.diags.push(
+                    Diagnostic::error(format!(
+                        "method `{}` is not a member of trait `{trait_name}`",
+                        m_ast.name
+                    ))
+                    .with_code("E0216")
+                    .with_label(m_ast.name_span, "not declared in trait"),
+                );
+                continue;
+            };
+            let req = Self::subst_self_in_callable(req_raw, self_ty);
+            if m_call.is_static != req.is_static || m_call.self_is_mut != req.self_is_mut {
+                self.diags.push(
+                    Diagnostic::error(format!(
+                        "method `{target_name}.{}` receiver does not match trait `{trait_name}`",
+                        m_ast.name
+                    ))
+                    .with_code("E0216")
+                    .with_label(m_ast.name_span, "receiver mismatch with trait signature"),
+                );
+            }
+            if m_call.params.len() != req.params.len() {
+                self.diags.push(
+                    Diagnostic::error(format!(
+                        "method `{target_name}.{}` has {} parameter(s), but trait `{trait_name}` requires {}",
+                        m_ast.name,
+                        m_call.params.len(),
+                        req.params.len()
+                    ))
+                    .with_code("E0216")
+                    .with_label(m_ast.name_span, "parameter count mismatch with trait"),
+                );
+            } else {
+                for (mp, rp) in m_call.params.iter().zip(req.params.iter()) {
+                    if mp.ty != rp.ty || mp.is_mut != rp.is_mut {
+                        self.diags.push(
+                            Diagnostic::error(format!(
+                                "method `{target_name}.{}` parameter `{}` has type `{}`, but trait `{trait_name}` requires `{}`",
+                                m_ast.name, mp.name, mp.ty, rp.ty
+                            ))
+                            .with_code("E0216")
+                            .with_label(mp.name_span, "parameter type mismatch with trait"),
+                        );
+                    }
+                }
+            }
+            if m_call.ret != req.ret {
+                self.diags.push(
+                    Diagnostic::error(format!(
+                        "method `{target_name}.{}` returns `{}`, but trait `{trait_name}` requires `{}`",
+                        m_ast.name, m_call.ret, req.ret
+                    ))
+                    .with_code("E0216")
+                    .with_label(m_ast.name_span, "return type mismatch with trait"),
+                );
+            }
+        }
+
+        for req_name in tinfo.methods.keys() {
+            if !implemented.contains(req_name) {
+                self.diags.push(
+                    Diagnostic::error(format!(
+                        "missing trait method `{req_name}` in `impl {trait_name} for {target_name}`"
+                    ))
+                    .with_code("E0216")
+                    .with_label(impl_span, format!("missing `{req_name}`")),
+                );
             }
         }
     }
@@ -1352,6 +1583,9 @@ impl TypeChecker {
                             },
                         );
                     }
+                    ItemKind::Trait(td) => {
+                        self.register_trait(td, item.doc.clone(), item.span);
+                    }
                     ItemKind::Impl(imp) => {
                         let target_name = match &imp.target_ty.kind {
                             TypeKind::Path { name, .. } => name.clone(),
@@ -1362,10 +1596,11 @@ impl TypeChecker {
                         } else if self.enums.contains_key(&target_name) {
                             Ty::Enum(target_name.clone())
                         } else {
-                            Ty::Handle(target_name.clone())
+                            self.resolve_type(&imp.target_ty)
                         };
-                        let prev_self = self.active_self_ty.replace(self_ty);
+                        let prev_self = self.active_self_ty.replace(self_ty.clone());
                         self.push_generics(&imp.generics);
+                        let mut impl_callables = Vec::new();
                         for m in &imp.methods {
                             let mut callable = self.build_callable_from_fn(m, true, m.doc.clone());
                             let m_ty = Ty::Fn {
@@ -1386,10 +1621,16 @@ impl TypeChecker {
                             );
                             self.set_symbol_doc(msym, callable.doc.clone());
                             callable.symbol_id = Some(msym);
+                            impl_callables.push((m, callable.clone()));
                             self.methods
                                 .entry(target_name.clone())
                                 .or_default()
                                 .insert(m.name.clone(), callable);
+                        }
+                        if let Some(tname) = &imp.trait_name {
+                            let pairs: Vec<(&FnDecl, &CallableInfo)> =
+                                impl_callables.iter().map(|(m, c)| (*m, c)).collect();
+                            self.validate_trait_impl(tname, &target_name, &self_ty, &pairs, item.span);
                         }
                         self.pop_generics(&imp.generics);
                         self.active_self_ty = prev_self;
@@ -2142,6 +2383,9 @@ impl TypeChecker {
                         },
                     );
                 }
+                ItemKind::Trait(td) => {
+                    self.register_trait(td, item.doc.clone(), item.span);
+                }
                 ItemKind::Struct(s) => {
                     let s_sym = self.alloc_symbol(
                         s.name.clone(),
@@ -2266,8 +2510,9 @@ impl TypeChecker {
                         _ => continue,
                     };
                     let self_ty = self.resolve_type(&imp.target_ty);
-                    let prev_self = self.active_self_ty.replace(self_ty);
+                    let prev_self = self.active_self_ty.replace(self_ty.clone());
                     self.push_generics(&imp.generics);
+                    let mut impl_callables = Vec::new();
                     for m in &imp.methods {
                         let mut callable = self.build_callable_from_fn(m, true, m.doc.clone());
                         let fn_ty = Ty::Fn {
@@ -2286,10 +2531,16 @@ impl TypeChecker {
                         );
                         self.set_symbol_doc(sym, callable.doc.clone());
                         callable.symbol_id = Some(sym);
+                        impl_callables.push((m, callable.clone()));
                         self.methods
                             .entry(target_name.clone())
                             .or_default()
                             .insert(m.name.clone(), callable);
+                    }
+                    if let Some(tname) = &imp.trait_name {
+                        let pairs: Vec<(&FnDecl, &CallableInfo)> =
+                            impl_callables.iter().map(|(m, c)| (*m, c)).collect();
+                        self.validate_trait_impl(tname, &target_name, &self_ty, &pairs, item.span);
                     }
                     self.pop_generics(&imp.generics);
                     self.active_self_ty = prev_self;
@@ -3837,6 +4088,9 @@ impl TypeChecker {
                 }
                 if name == "Result" {
                     return Ty::Handle("type:Result".into());
+                }
+                if self.active_type_params.contains(name) {
+                    return Ty::Handle(format!("type:{name}"));
                 }
                 if matches!(name.as_str(), "std" | "print" | "println") {
                     self.builtin_refs.push((expr.span, format!("mod:{name}")));
@@ -6330,6 +6584,16 @@ impl TypeChecker {
                                     &mut ty_env,
                                 );
                             }
+                            if let Some(exp) = expected {
+                                Self::unify_ty(
+                                    &finfo.ret,
+                                    exp,
+                                    &mut const_env,
+                                    &mut dim_env,
+                                    &mut ty_env,
+                                );
+                            }
+                            self.check_trait_bounds(&finfo.generics, &ty_env, fname, span);
                         }
                         for &(pi, ai) in &matched {
                             let (pname, raw_exp) = &finfo.params[pi];
@@ -6910,6 +7174,38 @@ impl TypeChecker {
                 }
                 // Static/associated `impl` method calls or enum variant constructors (`Counter.new(...)`, `Color.Rgb(...)`)
                 if let Some(tname) = h.strip_prefix("type:") {
+                    if let Some(bound_trait) = self.active_type_bounds.get(tname).cloned() {
+                        if let Some(callable) = self
+                            .traits
+                            .get(&bound_trait)
+                            .and_then(|t| t.methods.get(name))
+                            .cloned()
+                        {
+                            if !callable.is_static {
+                                for a in args {
+                                    self.check_expr(&a.value);
+                                }
+                                self.diags.push(
+                                    Diagnostic::error(format!(
+                                        "trait method `{bound_trait}.{name}` takes `self` and cannot be called statically on `{tname}`"
+                                    ))
+                                    .with_code("E0207")
+                                    .with_label(*name_span, "requires an instance receiver"),
+                                );
+                                return Ty::Error;
+                            }
+                            let subst_callable = Self::subst_self_in_callable(
+                                &callable,
+                                &Ty::TypeParam(tname.to_string()),
+                            );
+                            return self.check_callable_call(
+                                &format!("{bound_trait}.{name}"),
+                                &subst_callable,
+                                args,
+                                span,
+                            );
+                        }
+                    }
                     if tname == "Option" && name == "Some" {
                         if args.len() != 1 {
                             for a in args {
@@ -7136,12 +7432,73 @@ impl TypeChecker {
                     }
                 }
             }
-            // Check package-defined or user-defined `impl` methods on any named type
+            // Trait method call on a bounded generic type parameter (`T: Trait`)
+            if let Ty::TypeParam(ref tp) = receiver {
+                if let Some(bound_trait) = self.active_type_bounds.get(tp).cloned() {
+                    if let Some(callable) = self
+                        .traits
+                        .get(&bound_trait)
+                        .and_then(|t| t.methods.get(name))
+                        .cloned()
+                    {
+                        if callable.is_static {
+                            for a in args {
+                                self.check_expr(&a.value);
+                            }
+                            self.diags.push(
+                                Diagnostic::error(format!(
+                                    "trait method `{bound_trait}.{name}` is static and must be called as `{tp}.{name}(...)`"
+                                ))
+                                .with_code("E0207")
+                                .with_label(*name_span, "static trait method"),
+                            );
+                            return Ty::Error;
+                        }
+                        if callable.self_is_mut {
+                            self.check_mut_arg(target, "self", &format!("{bound_trait}.{name}"));
+                        }
+                        let subst_callable = Self::subst_self_in_callable(&callable, &receiver);
+                        return self.check_callable_call(
+                            &format!("{bound_trait}.{name}"),
+                            &subst_callable,
+                            args,
+                            span,
+                        );
+                    }
+                    for a in args {
+                        self.check_expr(&a.value);
+                    }
+                    self.diags.push(
+                        Diagnostic::error(format!(
+                            "trait `{bound_trait}` (bound on `{tp}`) has no method `{name}`"
+                        ))
+                        .with_code("E0207")
+                        .with_label(*name_span, "unknown trait method"),
+                    );
+                    return Ty::Error;
+                }
+                for a in args {
+                    self.check_expr(&a.value);
+                }
+                self.diags.push(
+                    Diagnostic::error(format!(
+                        "type parameter `{tp}` has no trait bound providing method `{name}`"
+                    ))
+                    .with_code("E0207")
+                    .with_label(*name_span, "add a trait bound to `{tp}`"),
+                );
+                return Ty::Error;
+            }
+            // Check package-defined or user-defined `impl` methods on any named type (or primitive)
             let recv_type_name: Option<&str> = match &receiver {
                 Ty::Handle(h) if !h.starts_with("mod:") && !h.starts_with("type:") => {
                     Some(h.as_str())
                 }
                 Ty::Struct(s) | Ty::Enum(s) => Some(s.as_str()),
+                Ty::Float(_) => Some("float"),
+                Ty::Int => Some("int"),
+                Ty::Bool => Some("bool"),
+                Ty::Str => Some("str"),
                 _ => None,
             };
             if let Some(tname) = recv_type_name {
@@ -7553,6 +7910,45 @@ impl TypeChecker {
         Ty::Error
     }
 
+    fn check_trait_bounds(
+        &mut self,
+        generics: &[GenericParam],
+        ty_env: &IndexMap<String, Ty>,
+        call_name: &str,
+        span: Span,
+    ) {
+        for g in generics {
+            if g.kind == GenericParamKind::Type {
+                if let Some(bound) = &g.bound {
+                    if let Some(concrete) = ty_env.get(&g.name) {
+                        if *concrete != Ty::Error {
+                            let satisfies = match concrete {
+                                Ty::TypeParam(tp2) => {
+                                    self.active_type_bounds.get(tp2).map(|b| b.as_str())
+                                        == Some(bound.as_str())
+                                }
+                                other => Self::ty_impl_key(other)
+                                    .is_some_and(|k| self.trait_impls.contains(&(bound.clone(), k))),
+                            };
+                            if !satisfies {
+                                self.diags.push(
+                                    Diagnostic::error(format!(
+                                        "type `{concrete}` does not implement trait `{bound}` required by `{call_name}`"
+                                    ))
+                                    .with_code("E0216")
+                                    .with_label(
+                                        span,
+                                        format!("`{bound}` is not implemented for `{concrete}`"),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn check_callable_call(
         &mut self,
         call_name: &str,
@@ -7644,6 +8040,8 @@ impl TypeChecker {
                 }
             }
         }
+
+        self.check_trait_bounds(&callable.generics, &ty_env, call_name, span);
 
         // Check argument compatibility against substituted parameter types.
         for &(param_idx, arg_idx) in &matched {

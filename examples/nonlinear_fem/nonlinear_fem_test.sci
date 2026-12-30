@@ -160,7 +160,7 @@ fn test_cantilever_large_deflection() {
             Node.new(0.0, 0.0, fix_pos: true, fix_rot: true, label: "root"),
             Node.new(1.0, 0.0, fy: -500.0, label: "tip"),
         ],
-        [Element.by_label("root", "tip", beam, nbeams: 4)],
+        [Element.by_labels("root", "tip", beam, nbeams: 4)],
     )
     let fem = Solver.new(m)
     let out = fem.solve(SolverOptions { load_steps: 10, silent: true })
@@ -198,7 +198,7 @@ fn test_pure_bending_cantilever_circular_arc() {
             Node.new(0.0, 0.0, fix_pos: true, fix_rot: true, label: "root"),
             Node.new(L, 0.0, moment: M, label: "tip"),
         ],
-        [Element.by_label("root", "tip", beam, nbeams: 8)],
+        [Element.by_labels("root", "tip", beam, nbeams: 8)],
     )
     let out = Solver.new(m).solve(SolverOptions { load_steps: 10, silent: true })
     let tip = out.last_step().get_node_by_label("tip")
@@ -262,9 +262,9 @@ fn test_mixed_rigid_and_flexible_mechanism() {
             Node.new(0.0, 0.5, fix_pos: true, fix_rot: true, label: "top_pin"),
         ],
         [
-            Element.by_label("base", "mid", beam, nbeams: 2),
-            Element.by_label("mid", "end", rigid_b),
-            Element.by_label("top_pin", "mid", rigid_t),
+            Element.by_labels("base", "mid", beam, nbeams: 2),
+            Element.by_labels("mid", "end", rigid_b),
+            Element.by_labels("top_pin", "mid", rigid_t),
         ],
     )
     let fem = Solver.new(m)
@@ -304,8 +304,8 @@ fn test_global_residual_jacobian_finite_difference() {
             Node.new(0.0, 0.6, fix_pos: true, fix_rot: true, label: "c"),
         ],
         [
-            Element.by_label("a", "b", beam),
-            Element.by_label("c", "b", rigid_t),
+            Element.by_labels("a", "b", beam),
+            Element.by_labels("c", "b", rigid_t),
         ],
     )
     let fem = Solver.new(m)
@@ -349,7 +349,7 @@ fn ad_cantilever_model(w: float, ht: float, span: float, load_y: float) -> Model
             Node.new(span, 0.0, fy: load_y, label: "tip"),
         ],
         [
-            Element.by_label("root", "tip", beam, nbeams: 4),
+            Element.by_labels("root", "tip", beam, nbeams: 4),
         ],
     )
 }

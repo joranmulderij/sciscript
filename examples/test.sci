@@ -1,10 +1,23 @@
 use packages.counter
 use packages.counter.Counter
 
+enum A {
+    A
+}
+
+trait Trait {
+    fn must_have(self) -> int
+}
+
+impl Trait for A {
+    fn must_have(self) -> int { 12 }
+}
+
 fn main() {
-    var counter = 0.1
-    for i in 0..1000 {
-        counter += 1
-    }
-    print(counter)
+    let a = A.A
+    print(test(a))
+}
+
+fn test<T: Trait>(a: T) -> int {
+    return a.must_have()
 }

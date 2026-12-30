@@ -77,7 +77,7 @@ impl Element {
     }
 
     /// Connects two nodes specified by their string `Node.label`s.
-    pub fn by_label(
+    pub fn by_labels(
         node1: str,
         node2: str,
         properties: ElementBehavior,

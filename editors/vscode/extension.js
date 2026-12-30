@@ -36,8 +36,24 @@ let output;
 
 function resolveServerPath() {
   const cfg = vscode.workspace.getConfiguration("sciscript");
-  const configured = (cfg.get("serverPath") || "").trim();
+  let configured = (cfg.get("serverPath") || "").trim();
+  const root =
+    vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0]
+      ? vscode.workspace.workspaceFolders[0].uri.fsPath
+      : null;
+
   if (configured) {
+    if (root) {
+      configured = configured.replace(/\$\{workspaceFolder\}/g, root);
+    }
+    if (configured === "~") {
+      configured = os.homedir();
+    } else if (configured.startsWith("~/") || configured.startsWith("~\\")) {
+      configured = path.join(os.homedir(), configured.slice(2));
+    }
+    if (root && !path.isAbsolute(configured) && (configured.includes("/") || configured.includes("\\"))) {
+      configured = path.resolve(root, configured);
+    }
     return configured;
   }
 

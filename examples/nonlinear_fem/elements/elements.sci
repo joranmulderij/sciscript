@@ -39,11 +39,6 @@ impl ElementBehavior {
         }
     }
 
-    /// Returns `true` for truss elements (1 generalized strain).
-    pub fn is_truss(self) -> bool {
-        !self.is_beam()
-    }
-
     /// Returns the section descriptor used by `ElementOutput` for stress calculations.
     pub fn section(self) -> ElementSection {
         match self {

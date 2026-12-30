@@ -1,0 +1,4 @@
+{
+    "sciscript.serverPath": "${workspaceFolder}/../../target/release/sciscript",
+    "antigravity.enableInlineDiff": true
+}

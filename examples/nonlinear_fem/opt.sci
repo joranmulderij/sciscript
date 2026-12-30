@@ -41,7 +41,7 @@ fn build_model(width: float, height: float) -> Model {
             Node.new(1.0, 0.0, fy: -500.0, label: "tip"),
         ],
         elements: [
-            Element.by_label("root", "tip", beam, nbeams: 20),
+            Element.by_labels("root", "tip", beam, nbeams: 5),
         ],
     }
 }
@@ -75,6 +75,7 @@ fn evaluate(x: Vec<float, ?>) -> Eval {
             root_stress / 250.0e6 - 1.0,
         ],
     }
+
 }
 
 fn main() {

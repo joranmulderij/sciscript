@@ -415,6 +415,8 @@ pub fn lower_program_with_packages_checked(
         cur_pkg: None,
         in_pkg_expr: false,
         units: UnitRegistry::new(),
+        generic_fn_decls: IndexMap::new(),
+        monomorphized_sigs: IndexMap::new(),
     };
 
     // 1. Register all package declarations (`extern fn`, `pub fn`, private `fn`, `impl` methods, `const`)
@@ -473,7 +475,7 @@ pub fn lower_program_with_packages_checked(
                             )
                         });
                     let sig = LoweredFnSig {
-                        mir_name,
+                        mir_name: mir_name.clone(),
                         params: f.params.clone(),
                         param_tys,
                         ret_ty,
@@ -482,6 +484,9 @@ pub fn lower_program_with_packages_checked(
                         pkg_name: Some(pkg.name.clone()),
                         is_static: false,
                     };
+                    if has_type_generics(f) {
+                        ctx.generic_fn_decls.insert(mir_name, f.clone());
+                    }
                     priv_map.insert(f.name.clone(), sig.clone());
                     if item.is_pub {
                         ctx.pkg_fns.insert((pkg.name.clone(), f.name.clone()), sig);
@@ -681,6 +686,9 @@ pub fn lower_program_with_packages_checked(
                             .map(|t| resolve_ast_ty_for_mir(t, checked))
                             .unwrap_or(Ty::Unit)
                     });
+                if has_type_generics(f) {
+                    ctx.generic_fn_decls.insert(f.name.clone(), f.clone());
+                }
                 ctx.user_fns.insert(
                     f.name.clone(),
                     LoweredFnSig {
@@ -802,6 +810,9 @@ pub fn lower_program_with_packages_checked(
         for item in &pkg.program.items {
             match &item.kind {
                 ItemKind::Fn(f) if !item.attrs.iter().any(|a| a.name == "test") => {
+                    if has_type_generics(f) {
+                        continue;
+                    }
                     let sig = ctx
                         .pkg_private_fns
                         .get(&pkg.name)
@@ -822,13 +833,7 @@ pub fn lower_program_with_packages_checked(
                 }
                 ItemKind::Impl(imp) => {
                     if let TypeKind::Path { name: tname, .. } = &imp.target_ty.kind {
-                        let self_ty = if checked.structs.contains_key(tname) {
-                            Ty::Struct(tname.clone())
-                        } else if checked.enums.contains_key(tname) {
-                            Ty::Enum(tname.clone())
-                        } else {
-                            Ty::Handle(tname.clone())
-                        };
+                        let self_ty = resolve_impl_self_ty(tname, checked);
                         for m in &imp.methods {
                             if let Some(s) =
                                 ctx.method_fns.get(&(tname.clone(), m.name.clone())).cloned()
@@ -863,6 +868,9 @@ pub fn lower_program_with_packages_checked(
     for item in &prog.items {
         match &item.kind {
             ItemKind::Fn(f) => {
+                if has_type_generics(f) {
+                    continue;
+                }
                 let is_test = item.attrs.iter().any(|a| a.name == "test");
                 let is_exported = f.name == "main" || is_test || item.is_pub;
                 let mir_fn = ctx.lower_fn(f, is_exported, is_test);
@@ -870,13 +878,7 @@ pub fn lower_program_with_packages_checked(
             }
             ItemKind::Impl(imp) => {
                 if let TypeKind::Path { name: tname, .. } = &imp.target_ty.kind {
-                    let self_ty = if checked.structs.contains_key(tname) {
-                        Ty::Struct(tname.clone())
-                    } else if checked.enums.contains_key(tname) {
-                        Ty::Enum(tname.clone())
-                    } else {
-                        Ty::Handle(tname.clone())
-                    };
+                    let self_ty = resolve_impl_self_ty(tname, checked);
                     for m in &imp.methods {
                         if let Some(s) =
                             ctx.method_fns.get(&(tname.clone(), m.name.clone())).cloned()
@@ -1037,6 +1039,124 @@ struct LowerCtx<'a> {
     cur_pkg: Option<String>,
     in_pkg_expr: bool,
     units: UnitRegistry,
+    /// Generic function ASTs (those with `GenericParamKind::Type` params), keyed by base `mir_name`.
+    generic_fn_decls: IndexMap<String, FnDecl>,
+    /// Cache of already-monomorphized generic functions, keyed by mangled `mir_name`.
+    monomorphized_sigs: IndexMap<String, LoweredFnSig>,
+}
+
+fn has_type_generics(f: &FnDecl) -> bool {
+    f.generics
+        .iter()
+        .any(|g| matches!(g.kind, GenericParamKind::Type))
+}
+
+fn resolve_impl_self_ty(tname: &str, checked: &CheckedProgram) -> Ty {
+    match tname {
+        "float" => Ty::float_dimless(),
+        "int" => Ty::Int,
+        "bool" => Ty::Bool,
+        "str" => Ty::Str,
+        _ if checked.structs.contains_key(tname) => Ty::Struct(tname.to_owned()),
+        _ if checked.enums.contains_key(tname) => Ty::Enum(tname.to_owned()),
+        _ => Ty::Handle(tname.to_owned()),
+    }
+}
+
+fn ty_impl_key_for_mir(ty: &Ty) -> Option<String> {
+    match ty {
+        Ty::Struct(s) | Ty::Enum(s) => Some(s.clone()),
+        Ty::Handle(h) if !h.starts_with("mod:") && !h.starts_with("type:") => Some(h.clone()),
+        Ty::Float(_) | Ty::DimFloat(_) => Some("float".into()),
+        Ty::Int => Some("int".into()),
+        Ty::Bool => Some("bool".into()),
+        Ty::Str => Some("str".into()),
+        _ => None,
+    }
+}
+
+fn subst_ty(ty: &Ty, subst: &IndexMap<String, Ty>) -> Ty {
+    if subst.is_empty() {
+        return ty.clone();
+    }
+    match ty {
+        Ty::TypeParam(name) => subst.get(name).cloned().unwrap_or_else(|| ty.clone()),
+        Ty::Vec(elem, d) => Ty::Vec(Box::new(subst_ty(elem, subst)), d.clone()),
+        Ty::Mat(elem, r, c) => Ty::Mat(Box::new(subst_ty(elem, subst)), r.clone(), c.clone()),
+        Ty::Option(inner) => Ty::Option(Box::new(subst_ty(inner, subst))),
+        Ty::Result(ok, err) => {
+            Ty::Result(Box::new(subst_ty(ok, subst)), Box::new(subst_ty(err, subst)))
+        }
+        Ty::Tuple(elems) => Ty::Tuple(elems.iter().map(|e| subst_ty(e, subst)).collect()),
+        Ty::Fn {
+            params,
+            param_muts,
+            ret,
+        } => Ty::Fn {
+            params: params.iter().map(|p| subst_ty(p, subst)).collect(),
+            param_muts: param_muts.clone(),
+            ret: Box::new(subst_ty(ret, subst)),
+        },
+        _ => ty.clone(),
+    }
+}
+
+fn unify_mir_ty(pattern: &Ty, concrete: &Ty, subst: &mut IndexMap<String, Ty>) {
+    match (pattern, concrete) {
+        (Ty::TypeParam(name), c) if !matches!(c, Ty::TypeParam(_) | Ty::Error | Ty::Never) => {
+            subst.entry(name.clone()).or_insert_with(|| c.clone());
+        }
+        (Ty::Vec(a, _), Ty::Vec(b, _)) => unify_mir_ty(a, b, subst),
+        (Ty::Mat(a, _, _), Ty::Mat(b, _, _)) => unify_mir_ty(a, b, subst),
+        (Ty::Option(a), Ty::Option(b)) => unify_mir_ty(a, b, subst),
+        (Ty::Result(a1, a2), Ty::Result(b1, b2)) => {
+            unify_mir_ty(a1, b1, subst);
+            unify_mir_ty(a2, b2, subst);
+        }
+        (Ty::Tuple(as_), Ty::Tuple(bs)) => {
+            for (a, b) in as_.iter().zip(bs.iter()) {
+                unify_mir_ty(a, b, subst);
+            }
+        }
+        (
+            Ty::Fn {
+                params: ap,
+                ret: ar,
+                ..
+            },
+            Ty::Fn {
+                params: bp,
+                ret: br,
+                ..
+            },
+        ) => {
+            for (a, b) in ap.iter().zip(bp.iter()) {
+                unify_mir_ty(a, b, subst);
+            }
+            unify_mir_ty(ar, br, subst);
+        }
+        _ => {}
+    }
+}
+
+fn mangle_mir_ty(ty: &Ty) -> String {
+    match ty {
+        Ty::Int => "int".into(),
+        Ty::Float(_) | Ty::DimFloat(_) => "float".into(),
+        Ty::Bool => "bool".into(),
+        Ty::Str => "str".into(),
+        Ty::Unit => "unit".into(),
+        Ty::Struct(s) | Ty::Enum(s) | Ty::Handle(s) => s.clone(),
+        Ty::Vec(e, _) => format!("Vec_{}", mangle_mir_ty(e)),
+        Ty::Mat(e, _, _) => format!("Mat_{}", mangle_mir_ty(e)),
+        Ty::Option(e) => format!("Option_{}", mangle_mir_ty(e)),
+        Ty::Result(ok, err) => format!("Result_{}_{}", mangle_mir_ty(ok), mangle_mir_ty(err)),
+        Ty::Tuple(es) => format!(
+            "Tuple_{}",
+            es.iter().map(mangle_mir_ty).collect::<Vec<_>>().join("_")
+        ),
+        _ => "any".into(),
+    }
 }
 
 impl<'a> LowerCtx<'a> {
@@ -1141,8 +1261,33 @@ impl<'a> LowerCtx<'a> {
         is_exported: bool,
         is_test: bool,
     ) -> MirFunction {
+        self.lower_fn_with_sig_and_subst(
+            f,
+            mir_name,
+            self_ty,
+            param_tys,
+            ret_ty_ast,
+            is_exported,
+            is_test,
+            IndexMap::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_fn_with_sig_and_subst(
+        &mut self,
+        f: &FnDecl,
+        mir_name: &str,
+        self_ty: Option<Ty>,
+        param_tys: &[Ty],
+        ret_ty_ast: &Ty,
+        is_exported: bool,
+        is_test: bool,
+        type_subst: IndexMap<String, Ty>,
+    ) -> MirFunction {
         let ret_ty = self.mir_ty_of(ret_ty_ast);
         let mut b = FnBuilder::new(self, mir_name, ret_ty, is_exported, is_test);
+        b.type_subst = type_subst;
 
         let mut non_self_idx = 0usize;
         for (idx, p) in f.params.iter().enumerate() {
@@ -1206,6 +1351,8 @@ struct FnBuilder<'a, 'b> {
     scopes: Vec<IndexMap<String, (LocalId, Ty)>>,
     /// Stack of `(continue_bb, break_bb)` targets for active loops.
     loop_stack: Vec<(BlockId, BlockId)>,
+    /// Active type parameter substitutions when monomorphizing a generic function.
+    type_subst: IndexMap<String, Ty>,
     is_exported: bool,
     is_test: bool,
 }
@@ -1234,6 +1381,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             cur_block_terminated: false,
             scopes: vec![IndexMap::new()],
             loop_stack: Vec::new(),
+            type_subst: IndexMap::new(),
             is_exported,
             is_test,
         }
@@ -1674,7 +1822,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     }
 
     fn lookup_expr_ty(&self, span: Span) -> Option<Ty> {
-        if self.ctx.in_pkg_expr {
+        let ty = if self.ctx.in_pkg_expr {
             self.ctx
                 .cur_pkg
                 .as_ref()
@@ -1687,7 +1835,22 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 .expr_types
                 .get(&(span.start, span.end))
                 .cloned()
+        }?;
+        if self.type_subst.is_empty() {
+            Some(ty)
+        } else {
+            Some(subst_ty(&ty, &self.type_subst))
         }
+    }
+
+    fn expr_concrete_ty(&self, expr: &Expr) -> Option<Ty> {
+        self.lookup_expr_ty(expr.span).or_else(|| {
+            if let ExprKind::Ident(n) = &expr.kind {
+                self.lookup_var(n).map(|(_, t)| t)
+            } else {
+                None
+            }
+        })
     }
 
     fn resolve_mod_canonical(&self, name: &str) -> Option<String> {
@@ -1754,7 +1917,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     }
                     .or_else(|| {
                         ty.as_ref()
-                            .map(|t| resolve_ast_ty_for_mir(t, self.ctx.checked))
+                            .map(|t| subst_ty(&resolve_ast_ty_for_mir(t, self.ctx.checked), &self.type_subst))
                     });
                     if let Some(exp) = expected_ty {
                         if matches!(exp, Ty::Float(_) | Ty::DimFloat(_)) {
@@ -1776,7 +1939,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         .lookup_expr_ty(*name_span)
                         .or_else(|| {
                         ty.as_ref()
-                            .map(|t| resolve_ast_ty_for_mir(t, self.ctx.checked))
+                            .map(|t| subst_ty(&resolve_ast_ty_for_mir(t, self.ctx.checked), &self.type_subst))
                     });
                     if let Some(exp) = expected_ty {
                         if matches!(exp, Ty::Float(_) | Ty::DimFloat(_)) {
@@ -6882,12 +7045,17 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         return self.emit_sig_call(&sig, None, args, Some(inferred_ty));
                     }
                 }
-                // Static/associated `impl` method call on a bare type (`Counter.new(...)`)
+                // Static/associated `impl` method call on a bare type (`Counter.new(...)`) or type param (`T.zero()`)
                 if self.lookup_var(m).is_none() {
+                    let resolved_type_name = self
+                        .type_subst
+                        .get(m)
+                        .and_then(ty_impl_key_for_mir)
+                        .unwrap_or_else(|| m.clone());
                     if let Some(sig) = self
                         .ctx
                         .method_fns
-                        .get(&(m.clone(), name.clone()))
+                        .get(&(resolved_type_name, name.clone()))
                         .filter(|s| s.is_static)
                         .cloned()
                     {
@@ -7010,6 +7178,10 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             let recv_type_name: Option<&str> = match &recv_ty {
                 Ty::Handle(h) if !h.starts_with("mod:") => Some(h.as_str()),
                 Ty::Struct(s) | Ty::Enum(s) => Some(s.as_str()),
+                Ty::Float(_) | Ty::DimFloat(_) => Some("float"),
+                Ty::Int => Some("int"),
+                Ty::Bool => Some("bool"),
+                Ty::Str => Some("str"),
                 _ => None,
             };
             if let Some(tname) = recv_type_name {
@@ -8393,6 +8565,96 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         }
     }
 
+    fn monomorphize_generic_call(
+        &mut self,
+        sig: &LoweredFnSig,
+        decl: &FnDecl,
+        args: &[CallArg],
+        override_ret: Option<&Ty>,
+    ) -> LoweredFnSig {
+        let mut subst: IndexMap<String, Ty> = IndexMap::new();
+        for (idx, param) in sig.params.iter().enumerate() {
+            let explicit = args
+                .iter()
+                .find(|a| a.name.as_deref() == Some(param.name.as_str()))
+                .map(|a| &a.value)
+                .or_else(|| args.get(idx).filter(|a| a.name.is_none()).map(|a| &a.value));
+            if let (Some(arg_expr), Some(param_ty)) = (explicit, sig.param_tys.get(idx)) {
+                if let Some(arg_ty) = self.expr_concrete_ty(arg_expr) {
+                    unify_mir_ty(param_ty, &arg_ty, &mut subst);
+                }
+            }
+        }
+        if let Some(ret_ty) = override_ret {
+            unify_mir_ty(&sig.ret_ty, ret_ty, &mut subst);
+        }
+
+        let mut key_parts = Vec::new();
+        for gp in &decl.generics {
+            if matches!(gp.kind, GenericParamKind::Type) {
+                let concrete = subst
+                    .get(&gp.name)
+                    .cloned()
+                    .unwrap_or_else(Ty::float_dimless);
+                key_parts.push(mangle_mir_ty(&concrete));
+            }
+        }
+        let mono_name = format!("{}__mono__{}", sig.mir_name, key_parts.join("__"));
+
+        if let Some(existing) = self.ctx.monomorphized_sigs.get(&mono_name).cloned() {
+            return existing;
+        }
+
+        let concrete_param_tys: Vec<Ty> = sig
+            .param_tys
+            .iter()
+            .map(|t| subst_ty(t, &subst))
+            .collect();
+        let concrete_ret_ty = subst_ty(&sig.ret_ty, &subst);
+
+        let mono_sig = LoweredFnSig {
+            mir_name: mono_name.clone(),
+            params: sig.params.clone(),
+            param_tys: concrete_param_tys.clone(),
+            ret_ty: concrete_ret_ty.clone(),
+            extern_symbol: None,
+            from_pkg: sig.from_pkg,
+            pkg_name: sig.pkg_name.clone(),
+            is_static: sig.is_static,
+        };
+        // Cache before lowering body to support recursive generic functions.
+        self.ctx
+            .monomorphized_sigs
+            .insert(mono_name.clone(), mono_sig.clone());
+
+        let prev_pkg = self.ctx.cur_pkg.clone();
+        let prev_in_pkg = self.ctx.in_pkg_expr;
+        if sig.from_pkg {
+            self.ctx.cur_pkg = sig.pkg_name.clone();
+            self.ctx.in_pkg_expr = true;
+        } else {
+            self.ctx.cur_pkg = None;
+            self.ctx.in_pkg_expr = false;
+        }
+
+        let mir_fn = self.ctx.lower_fn_with_sig_and_subst(
+            decl,
+            &mono_name,
+            None,
+            &concrete_param_tys,
+            &concrete_ret_ty,
+            false,
+            false,
+            subst,
+        );
+        self.ctx.functions.push(mir_fn);
+
+        self.ctx.cur_pkg = prev_pkg;
+        self.ctx.in_pkg_expr = prev_in_pkg;
+
+        mono_sig
+    }
+
     /// Lower a call to any `LoweredFnSig` (package fn, `extern "C" fn`, `impl` method, or user fn),
     /// handling named-argument reordering and evaluating default parameter expressions generically.
     fn emit_sig_call(
@@ -8406,6 +8668,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             if let Some(res) = self.try_lower_std_time_call(sig, args, override_ret.as_ref()) {
                 return res;
             }
+        }
+
+        if let Some(decl) = self.ctx.generic_fn_decls.get(&sig.mir_name).cloned() {
+            let mono_sig = self.monomorphize_generic_call(sig, &decl, args, override_ret.as_ref());
+            return self.emit_sig_call(&mono_sig, recv, args, override_ret);
         }
 
         let mut arg_locals = Vec::with_capacity(sig.params.len() + usize::from(recv.is_some()));

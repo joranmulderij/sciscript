@@ -2202,3 +2202,198 @@ fn main() {
 "#,
     );
 }
+
+#[test]
+fn static_dispatch_traits_type_checking_and_errors() {
+    // 1. Valid traits: structs, enums, primitives, Self, mut self, static methods, nested generic forwarding
+    assert_ok(
+        r#"
+trait Area {
+    fn area(self) -> float
+}
+
+trait Zero {
+    fn zero() -> Self
+}
+
+trait Combine {
+    fn combine(self, other: Self) -> Self
+}
+
+trait Scale {
+    fn scale(mut self, k: float)
+}
+
+struct Rect { w: float, h: float }
+struct Circle { r: float }
+enum UnitShape { Square(float), Point }
+
+impl Area for Rect {
+    fn area(self) -> float = self.w * self.h
+}
+impl Zero for Rect {
+    fn zero() -> Self = Rect { w: 0.0, h: 0.0 }
+}
+impl Combine for Rect {
+    fn combine(self, other: Self) -> Self = Rect { w: self.w + other.w, h: self.h + other.h }
+}
+impl Scale for Rect {
+    fn scale(mut self, k: float) {
+        self.w = self.w * k
+        self.h = self.h * k
+    }
+}
+impl Area for Circle {
+    fn area(self) -> float = 3.141592653589793 * self.r * self.r
+}
+impl Area for UnitShape {
+    fn area(self) -> float {
+        match self {
+            UnitShape.Square(s) => s * s,
+            UnitShape.Point => 0.0,
+        }
+    }
+}
+impl Area for float {
+    fn area(self) -> float = self * self
+}
+impl Zero for float {
+    fn zero() -> Self = 0.0
+}
+
+fn get_area<T: Area>(x: T) -> float = x.area()
+fn double_area<U: Area>(x: U) -> float = 2.0 * get_area(x)
+fn total_area<T: Area>(items: Vec<T, ?>) -> float {
+    var acc = 0.0
+    for it in items {
+        acc = acc + it.area()
+    }
+    acc
+}
+fn default_val<T: Zero>() -> T = T.zero()
+fn merge_two<T: Combine>(a: T, b: T) -> T = a.combine(b)
+fn scale_in_place<T: Scale>(mut x: T, k: float) { x.scale(k) }
+
+fn main() {
+    var r = Rect { w: 3.0, h: 4.0 }
+    let c = Circle { r: 2.0 }
+    let u = UnitShape.Square(5.0)
+    let _ = double_area(r)
+    let _ = double_area(c)
+    let _ = double_area(u)
+    let _ = double_area(3.0)
+    let _ = total_area([r, Rect { w: 1.0, h: 2.0 }])
+    let _ = total_area([1.0, 2.0, 3.0])
+    let z: Rect = default_val()
+    let zf: float = default_val()
+    let _ = merge_two(r, z)
+    scale_in_place(r, 2.0)
+    let _ = zf
+}
+"#,
+    );
+
+    // 2. Unknown trait in impl
+    assert_errors(
+        r#"
+struct S { x: float }
+impl Missing for S {
+    fn f(self) -> float = self.x
+}
+"#,
+        "unknown trait",
+    );
+
+    // 3. Duplicate impl of same trait for same type
+    assert_errors(
+        r#"
+trait A { fn f(self) -> float }
+struct S { x: float }
+impl A for S { fn f(self) -> float = self.x }
+impl A for S { fn f(self) -> float = self.x }
+"#,
+        "duplicate",
+    );
+
+    // 4. Missing required trait method
+    assert_errors(
+        r#"
+trait A {
+    fn f(self) -> float
+    fn g(self) -> float
+}
+struct S { x: float }
+impl A for S {
+    fn f(self) -> float = self.x
+}
+"#,
+        "missing trait method",
+    );
+
+    // 5. Extra method not in trait
+    assert_errors(
+        r#"
+trait A { fn f(self) -> float }
+struct S { x: float }
+impl A for S {
+    fn f(self) -> float = self.x
+    fn extra(self) -> float = 0.0
+}
+"#,
+        "not a member of trait",
+    );
+
+    // 6. Signature / return type mismatch
+    assert_errors(
+        r#"
+trait A { fn f(self) -> float }
+struct S { x: int }
+impl A for S {
+    fn f(self) -> int = self.x
+}
+"#,
+        "returns `int`, but trait `A` requires `float`",
+    );
+
+    // 7. Receiver mismatch (mut self vs self)
+    assert_errors(
+        r#"
+trait A { fn f(mut self) }
+struct S { x: float }
+impl A for S {
+    fn f(self) {}
+}
+"#,
+        "receiver does not match",
+    );
+
+    // 8. Unknown trait bound on generic param
+    assert_errors(
+        r#"
+fn f<T: NoSuchTrait>(x: T) -> float = 0.0
+"#,
+        "unknown trait",
+    );
+
+    // 9. Calling bounded generic fn with a type that doesn't implement the trait
+    assert_errors(
+        r#"
+trait Area { fn area(self) -> float }
+struct Unimplemented { x: float }
+fn get_area<T: Area>(x: T) -> float = x.area()
+fn main() {
+    let u = Unimplemented { x: 1.0 }
+    let _ = get_area(u)
+}
+"#,
+        "does not implement trait",
+    );
+
+    // 10. Calling a method on an unbounded type parameter T
+    assert_errors(
+        r#"
+fn bad<T>(x: T) -> float = x.area()
+"#,
+        "has no trait bound providing method",
+    );
+}

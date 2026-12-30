@@ -4119,3 +4119,138 @@ fn boom_obj_oob() -> int {
         .expect_err("expected captured obj_vec OOB error");
     assert!(err5.contains("out of bounds"), "got {err5}");
 }
+
+#[test]
+fn static_dispatch_traits_monomorphization_ad_and_zero_leaks() {
+    let src = r#"
+use std.ad
+
+trait Area {
+    fn area(self) -> float
+}
+
+trait Zero {
+    fn zero() -> Self
+}
+
+trait Scale {
+    fn scale(mut self, k: float)
+}
+
+struct Rect { w: float, h: float }
+struct Circle { r: float }
+enum ShapeKind { Square(float), Empty }
+
+impl Area for Rect {
+    fn area(self) -> float = self.w * self.h
+}
+impl Zero for Rect {
+    fn zero() -> Self = Rect { w: 0.0, h: 0.0 }
+}
+impl Scale for Rect {
+    fn scale(mut self, k: float) {
+        self.w = self.w * k
+        self.h = self.h * k
+    }
+}
+
+impl Area for Circle {
+    fn area(self) -> float = 3.0 * self.r * self.r
+}
+
+impl Area for ShapeKind {
+    fn area(self) -> float {
+        match self {
+            ShapeKind.Square(s) => s * s,
+            ShapeKind.Empty => 0.0,
+        }
+    }
+}
+
+impl Area for float {
+    fn area(self) -> float = self * self
+}
+impl Zero for float {
+    fn zero() -> Self = 0.0
+}
+
+fn single_area<T: Area>(x: T) -> float = x.area()
+fn weighted_area<U: Area>(x: U, w: float) -> float = w * single_area(x)
+
+fn total_area<T: Area>(items: Vec<T, ?>) -> float {
+    var acc = 0.0
+    for it in items {
+        acc = acc + it.area()
+    }
+    acc
+}
+
+fn make_zero<T: Zero>() -> T = T.zero()
+
+fn scale_twice<T: Scale>(mut x: T, k: float) {
+    x.scale(k)
+    x.scale(k)
+}
+
+fn ad_area_obj(x: Vec<float, 2>) -> float {
+    let r = Rect { w: x[0], h: x[1] }
+    let c = Circle { r: x[0] }
+    weighted_area(r, 2.0) + single_area(c)
+}
+
+fn run_trait_tests() -> float {
+    // 1. Structs, enums, primitives via generic static dispatch
+    var r = Rect { w: 3.0, h: 4.0 }
+    let c = Circle { r: 2.0 }
+    let sq = ShapeKind.Square(5.0)
+    let em = ShapeKind.Empty
+
+    assert abs(single_area(r) - 12.0) < 1e-12, "Rect area"
+    assert abs(single_area(c) - 12.0) < 1e-12, "Circle area"
+    assert abs(single_area(sq) - 25.0) < 1e-12, "Enum Square area"
+    assert abs(single_area(em) - 0.0) < 1e-12, "Enum Empty area"
+    assert abs(single_area(4.0) - 16.0) < 1e-12, "float area"
+
+    // 2. Nested generic forwarding
+    assert abs(weighted_area(r, 0.5) - 6.0) < 1e-12, "nested generic Rect"
+    assert abs(weighted_area(c, 2.0) - 24.0) < 1e-12, "nested generic Circle"
+
+    // 3. Vec<T, ?> monomorphized for both ObjVec (Rect) and float SciVec (float)
+    let rects = [Rect { w: 2.0, h: 3.0 }, Rect { w: 4.0, h: 5.0 }]
+    assert abs(total_area(rects) - 26.0) < 1e-12, "total_area<Rect>"
+    let floats = [2.0, 3.0, 4.0]
+    assert abs(total_area(floats) - 29.0) < 1e-12, "total_area<float>"
+
+    // 4. Static trait methods via T.zero()
+    let zr: Rect = make_zero()
+    let zf: float = make_zero()
+    assert abs(zr.w) < 1e-12 && abs(zr.h) < 1e-12, "Rect.zero()"
+    assert abs(zf) < 1e-12, "float.zero()"
+
+    // 5. mut self trait method
+    scale_twice(r, 2.0)
+    assert abs(r.w - 12.0) < 1e-12 && abs(r.h - 16.0) < 1e-12, "scale_twice<Rect>"
+
+    // 6. Forward-mode AD through statically monomorphized generic trait functions!
+    // ad_area_obj([w, h]) = 2 * w * h + 3 * w^2
+    // d/dw = 2*h + 6*w, d/dh = 2*w
+    let (v, g) = ad.value_and_grad(ad_area_obj, [3.0, 5.0])
+    assert abs(v - (2.0 * 3.0 * 5.0 + 3.0 * 9.0)) < 1e-12, "AD primal value"
+    assert abs(g[0] - (2.0 * 5.0 + 6.0 * 3.0)) < 1e-12, "AD grad[0]"
+    assert abs(g[1] - (2.0 * 3.0)) < 1e-12, "AD grad[1]"
+
+    0.0
+}
+"#;
+
+    let jit = compile_to_jit("static_traits_e2e.sci", src)
+        .expect("static-dispatch traits test should compile");
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    let res = jit.call_f64("run_trait_tests").unwrap();
+    assert_eq!(res, 0.0);
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "static-dispatch traits execution must have zero RC leaks"
+    );
+}

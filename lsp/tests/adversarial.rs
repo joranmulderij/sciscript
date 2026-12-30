@@ -101,6 +101,13 @@ fn fuzz_malformed_and_incomplete_documents_never_panic() {
         "fn main() { let x = 1 + 2.5; let y = 1; y = 2 }",
         "/* nested /* comment */ still open",
         "fn a() { b() }\nfn b() { a() }",
+        // Regression: keyword or unexpected token inside struct decl / struct literal
+        // previously caused an infinite loop + OOM crash in the parser/LSP.
+        "struct A {\n    a: int\ntrait\n}\nfn main() {}\n",
+        "struct A {\n    a: int\nfn\n}\n",
+        "struct A {\n    a: int\nimpl\n}\n",
+        "fn main() {\n    let a = A {\n        trait\n    }\n}\n",
+        "fn main() {\n    let a = A { let x = 1 }\n}\n",
     ];
 
     let mut srv = LspServer::default();
