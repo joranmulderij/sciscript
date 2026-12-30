@@ -43,7 +43,7 @@ fn build_model(x: Vec<float, ?>) -> Model<BeamElementCollection> {
             Node.new(1.0, 0.0, fy: -500.0, label: "tip"),
         ],
         elements: [
-            Element.by_labels("root", "tip", beam, nbeams: 20),
+            Element.by_labels("root", "tip", beam, nbeams: 100),
         ],
     }
 }
@@ -88,7 +88,7 @@ fn main() {
     let x0 = [25.0, 25.0]
     let bounds = [(12.0, 100.0), (12.0, 100.0)]
     let problem = Problem.new(ad.value_and_grad(evaluate)) // With analytical gradients
-    let problem = Problem.new(evaluate) // No analytical gradients
+    // let problem = Problem.new(evaluate) // No analytical gradients
     let init_mass = build_model(x0).mass()
 
     let grad_check = opt.check_gradients(problem, x0, bounds: bounds)
