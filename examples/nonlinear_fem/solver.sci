@@ -234,7 +234,7 @@ impl<E: ElementBehavior> Solver<E> {
         self,
         p: Vec<float, ?>,
         iterations: int,
-    ) -> StepOutput {
+    ) -> StepOutput<E> {
         let (x_f, epsilon_f, sigma_p, sigma_f) = self.unpack_p(p)
         let sigma = self.get_full_sigma(sigma_p, sigma_f)
         var epsilon = zeros(self.n_epsilon)
@@ -257,7 +257,7 @@ impl<E: ElementBehavior> Solver<E> {
                     beta0: self.beta0[i],
                     epsilon: epsilon[s0..s1],
                     sigma: sigma[s0..s1],
-                    section: self.element_behaviors[i].section(),
+                    element: self.element_behaviors[i],
                 }
         }]
 
@@ -279,10 +279,10 @@ impl<E: ElementBehavior> Solver<E> {
     }
 
     /// Runs incremental load stepping from `mu = 0` to `mu = 1` and returns every step output.
-    pub fn solve(self, options: SolverOptions = SolverOptions.default()) -> SolverOutput {
+    pub fn solve(self, options: SolverOptions = SolverOptions.default()) -> SolverOutput<E> {
         assert options.load_steps >= 1, "load_steps must be at least 1."
         var p = self.initial_p()
-        var step_outputs: Vec<StepOutput, ?> = [self.assemble_step_output(p, 0)]
+        var step_outputs: Vec<StepOutput<E>, ?> = [self.assemble_step_output(p, 0)]
 
         for step in 1..=options.load_steps {
             let mu = step / options.load_steps

@@ -1,20 +1,7 @@
-// Structural model definitions: ElementSection, ElementBehavior, Node, Element, and Model.
-
-/// Section metadata attached to an `ElementOutput` for stress post-processing.
-pub enum ElementSection {
-    /// Element without physical section properties (no stress output).
-    NoSection
-    /// Rectangular beam cross-section (`width`, `height`).
-    RectBeam(width: float, height: float)
-    /// Truss cross-sectional area (`A`).
-    Truss(A: float)
-}
+// Structural model definitions: ElementBehavior, Node, Element, and Model.
 
 /// Element behavior interface for beam and truss formulations (static dispatch).
 pub trait ElementBehavior {
-    /// Returns the section descriptor used by `ElementOutput` for stress calculations.
-    fn section(self) -> ElementSection
-
     /// Returns a boolean mask indicating which generalized strains are free (`true`)
     /// vs prescribed (`false`).
     fn free_generalized_strains(self) -> Vec<bool, ?>
@@ -46,6 +33,19 @@ pub trait ElementBehavior {
         L0: float,
         beta0: float,
     ) -> Vec<Mat<float, ?, ?>, ?>
+
+    /// Computes element stress at normalized longitudinal position `xi in [0, 1]`.
+    fn stress_at(
+        self,
+        dx: float,
+        dy: float,
+        phi_p: float,
+        phi_q: float,
+        L0: float,
+        beta0: float,
+        sigma: Vec<float, ?>,
+        xi: float,
+    ) -> float
 }
 
 /// Reference to a node in a `Model`, either by integer index or by string label.

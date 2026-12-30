@@ -24,7 +24,9 @@ use model.{Model, Node, Element}
 use solver.{Solver, SolverOptions}
 use output.SolverOutput
 
-fn build_model(width: float, height: float) -> Model<BeamElementCollection> {
+fn build_model(x: Vec<float, ?>) -> Model<BeamElementCollection> {
+    let width = x[0] * 1.0e-3
+    let height = x[1] * 1.0e-3
     let E = 210.0e9
     let nu = 0.3
     let G = E / (2.0 * (1.0 + nu))
@@ -41,12 +43,12 @@ fn build_model(width: float, height: float) -> Model<BeamElementCollection> {
             Node.new(1.0, 0.0, fy: -500.0, label: "tip"),
         ],
         elements: [
-            Element.by_labels("root", "tip", beam, nbeams: 5),
+            Element.by_labels("root", "tip", beam, nbeams: 10),
         ],
     }
 }
 
-fn solve(m: Model<BeamElementCollection>) -> SolverOutput {
+fn solve(m: Model<BeamElementCollection>) -> SolverOutput<BeamElementCollection> {
     let fem = Solver.new(m)
     let options = SolverOptions {
         max_iterations: 15,
@@ -62,12 +64,17 @@ fn solve(m: Model<BeamElementCollection>) -> SolverOutput {
 // Vectorized forward-mode AD executes `evaluate` ONCE per `x` (1 `build_model`, 1 `Solver.new`,
 // 1 nonlinear `solve`), propagating all design-variable tangents simultaneously.
 fn evaluate(x: Vec<float, ?>) -> Eval {
-    let model = build_model(x[0] * 1.0e-3, x[1] * 1.0e-3)
+    let model = build_model(x)
     let mass = model.mass()
+
+    let start = time.Instant.now()
     let output = solve(model)
+    print('Model solve took ', start.elapsed().ms(), ' ms')
+
     let final_step = output.last_step()
     let tip_y = final_step.get_node_by_label("tip").y
     let root_stress = final_step.elements[0].get_stress_at(0.0)
+    print(tip_y)
     Eval {
         fun: mass,
         ineq: [
@@ -80,7 +87,7 @@ fn evaluate(x: Vec<float, ?>) -> Eval {
 
 fn main() {
     let x0 = [25.0, 25.0]
-    let init_mass = build_model(x0[0] * 1.0e-3, x0[1] * 1.0e-3).mass()
+    let init_mass = build_model(x0).mass()
 
     let start = time.Instant.now()
     let res = opt.slsqp_problem(
@@ -95,7 +102,7 @@ fn main() {
     )
     print('Optimization took ', start.elapsed().ms(), ' ms')
 
-    let model_opt = build_model(res.x[0] * 1.0e-3, res.x[1] * 1.0e-3)
+    let model_opt = build_model(res.x)
     let output = solve(model_opt)
     let final_step = output.last_step()
     let tip_y_opt = final_step.get_node_by_label("tip").y

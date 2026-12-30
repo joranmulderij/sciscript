@@ -2,7 +2,7 @@
 // - Truss enum (Rigid, PhysicalRigid, Flex) implementing `ElementBehavior`
 // - Axial stress
 
-use model.{ElementBehavior, ElementSection}
+use model.{ElementBehavior}
 
 /// Truss element behavior (1 generalized axial strain per element).
 pub enum Truss {
@@ -15,13 +15,6 @@ pub enum Truss {
 }
 
 impl ElementBehavior for Truss {
-    fn section(self) -> ElementSection {
-        match self {
-            PhysicalRigid(A, _) | Flex(_, A, _) => ElementSection.Truss(A)
-            Rigid => ElementSection.NoSection
-        }
-    }
-
     fn free_generalized_strains(self) -> Vec<bool, ?> {
         match self {
             Flex(..) => [true]
@@ -65,6 +58,23 @@ impl ElementBehavior for Truss {
         beta0: float,
     ) -> Vec<Mat<float, ?, ?>, ?> {
         truss_hessian_matrices(dx, dy, phi_p, phi_q, L0, beta0)
+    }
+
+    fn stress_at(
+        self,
+        dx: float,
+        dy: float,
+        phi_p: float,
+        phi_q: float,
+        L0: float,
+        beta0: float,
+        sigma: Vec<float, ?>,
+        xi: float,
+    ) -> float {
+        match self {
+            PhysicalRigid(A, _) | Flex(_, A, _) => truss_stress_at(sigma, A, xi)
+            Rigid => panic("Rigid truss element does not support stress calculations.")
+        }
     }
 }
 
@@ -122,7 +132,7 @@ fn truss_mass(A: float, density: float, L0: float) -> float {
 }
 
 /// Axial stress `sigma[0] / A` for a truss element.
-pub fn truss_stress_at(sigma: Vec<float, ?>, A: float, xi: float) -> float {
+fn truss_stress_at(sigma: Vec<float, ?>, A: float, xi: float) -> float {
     assert A > 0.0, "Cross-sectional area A must be positive."
     sigma[0] / A
 }

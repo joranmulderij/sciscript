@@ -3,7 +3,7 @@
 // - Timoshenko shear-deformable beam with large rotations
 // - Rectangular cross-section von Mises stress
 
-use model.{ElementBehavior, ElementSection}
+use model.{ElementBehavior}
 use util
 
 /// Beam element behavior (3 generalized strains per element).
@@ -17,14 +17,6 @@ pub enum BeamElementCollection {
 }
 
 impl ElementBehavior for BeamElementCollection {
-    fn section(self) -> ElementSection {
-        match self {
-            RectRigid(width, height, _) | RectFlex(_, _, width, height, _) =>
-            ElementSection.RectBeam(width, height)
-            Rigid => ElementSection.NoSection
-        }
-    }
-
     fn free_generalized_strains(self) -> Vec<bool, ?> {
         match self {
             RectFlex(..) => [true, true, true]
@@ -70,6 +62,24 @@ impl ElementBehavior for BeamElementCollection {
         beta0: float,
     ) -> Vec<Mat<float, ?, ?>, ?> {
         beam_hessian_matrices(dx, dy, phi_p, phi_q, L0, beta0)
+    }
+
+    fn stress_at(
+        self,
+        dx: float,
+        dy: float,
+        phi_p: float,
+        phi_q: float,
+        L0: float,
+        beta0: float,
+        sigma: Vec<float, ?>,
+        xi: float,
+    ) -> float {
+        match self {
+            RectRigid(width, height, _) | RectFlex(_, _, width, height, _) =>
+            rect_beam_stress_at(dx, dy, phi_p, phi_q, L0, beta0, sigma, width, height, xi)
+            Rigid => panic("Rigid beam element does not support stress calculations.")
+        }
     }
 }
 
@@ -263,7 +273,7 @@ fn eval_section_von_mises(
 }
 
 /// Maximum von Mises stress in the rectangular cross section at normalized position `xi in [0, 1]`.
-pub fn rect_beam_stress_at(
+fn rect_beam_stress_at(
     dx: float,
     dy: float,
     phi_p: float,

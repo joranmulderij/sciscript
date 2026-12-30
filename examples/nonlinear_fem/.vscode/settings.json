@@ -1,4 +1,4 @@
 {
     "sciscript.serverPath": "${workspaceFolder}/../../target/release/sciscript",
-    "antigravity.enableInlineDiff": true
+    "sciscript.inlayHints.enabled": false
 }

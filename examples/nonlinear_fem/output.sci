@@ -1,8 +1,6 @@
 // Solver output data structures and element stress post-processing.
 
-use elements.beam_elements
-use elements.truss_elements
-use model.{ElementSection}
+use model.{ElementBehavior}
 
 /// Deformed state of a single solver node at a load step.
 pub struct NodeOutput {
@@ -14,8 +12,8 @@ pub struct NodeOutput {
     pub node_id: Option<int>
 }
 
-/// Deformed state, generalized strains/stresses, and section metadata for a single element.
-pub struct ElementOutput {
+/// Deformed state, generalized strains/stresses, and element behavior for a single element.
+pub struct ElementOutput<E: ElementBehavior> {
     pub node1: int
     pub node2: int
     pub dx: float
@@ -26,29 +24,33 @@ pub struct ElementOutput {
     pub beta0: float
     pub epsilon: Vec<float, ?>
     pub sigma: Vec<float, ?>
-    pub section: ElementSection = ElementSection.NoSection
+    pub element: E
 }
 
-impl ElementOutput {
-    /// Computes maximum von Mises stress (rectangular beam) or axial stress (truss)
-    /// at normalized longitudinal position `xi in [0, 1]`.
+impl<E: ElementBehavior> ElementOutput<E> {
+    /// Computes element stress at normalized longitudinal position `xi in [0, 1]`.
     pub fn get_stress_at(self, xi: float) -> float {
-        match self.section {
-            ElementSection.RectBeam(width, height) => beam_elements.rect_beam_stress_at(self.dx, self.dy, self.phi_p, self.phi_q, self.L0, self.beta0, self.sigma, width, height, xi)
-            ElementSection.Truss(A) => truss_elements.truss_stress_at(self.sigma, A, xi)
-            ElementSection.NoSection => panic("Element type does not support stress calculations.")
-        }
+        self.element.stress_at(
+            self.dx,
+            self.dy,
+            self.phi_p,
+            self.phi_q,
+            self.L0,
+            self.beta0,
+            self.sigma,
+            xi,
+        )
     }
 }
 
 /// Complete equilibrium state at a single load step.
-pub struct StepOutput {
+pub struct StepOutput<E: ElementBehavior> {
     pub nodes: Vec<NodeOutput, ?>
-    pub elements: Vec<ElementOutput, ?>
+    pub elements: Vec<ElementOutput<E>, ?>
     pub iterations: int
 }
 
-impl StepOutput {
+impl<E: ElementBehavior> StepOutput<E> {
     /// Finds a node output by its string label.
     pub fn get_node_by_label(self, label: str) -> NodeOutput {
         for nd in self.nodes {
@@ -71,13 +73,13 @@ impl StepOutput {
 }
 
 /// Trajectory of equilibrium states across all load steps (step 0 is the unloaded state).
-pub struct SolverOutput {
-    pub steps: Vec<StepOutput, ?>
+pub struct SolverOutput<E: ElementBehavior> {
+    pub steps: Vec<StepOutput<E>, ?>
 }
 
-impl SolverOutput {
+impl<E: ElementBehavior> SolverOutput<E> {
     /// Returns the final converged load step.
-    pub fn last_step(self) -> StepOutput {
+    pub fn last_step(self) -> StepOutput<E> {
         self.steps[-1]
     }
 }
