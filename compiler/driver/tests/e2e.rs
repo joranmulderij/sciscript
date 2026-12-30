@@ -3028,6 +3028,153 @@ fn run_tests() -> float {
 }
 
 #[test]
+fn std_optimization_problem_ctx_and_zero_leaks() {
+    let src = r#"
+use std.ad
+use std.optimization
+use std.optimization.{Eval, Problem, SlsqpOptions}
+
+struct Params {
+    scale: float
+    radius: float
+}
+
+// Minimize scale * (x + y) subject to x^2 + y^2 == radius^2
+// Optimal: x = y = -radius / sqrt(2)
+fn eval_f64_ctx(x: Vec<float, ?>, scale: float) -> Eval {
+    Eval {
+        fun: scale * (x[0] + x[1]),
+        eq: [x[0] * x[0] + x[1] * x[1] - 1.0],
+    }
+}
+
+fn eval_struct_ctx(x: Vec<float, ?>, p: Params) -> Eval {
+    Eval {
+        fun: p.scale * (x[0] + x[1]),
+        eq: [x[0] * x[0] + x[1] * x[1] - p.radius * p.radius],
+    }
+}
+
+fn eval_int_ctx(x: Vec<float, ?>, power: int) -> Eval {
+    let r2 = x[0] * x[0] + x[1] * x[1]
+    Eval {
+        fun: (x[0] + x[1]) * power,
+        eq: [r2 - 1.0],
+    }
+}
+
+fn eval_bool_ctx(x: Vec<float, ?>, maximize_neg: bool) -> Eval {
+    let s = if maximize_neg { 1.0 } else { -1.0 }
+    Eval {
+        fun: s * (x[0] + x[1]),
+        eq: [x[0] * x[0] + x[1] * x[1] - 1.0],
+    }
+}
+
+fn run_tests() -> float {
+    let inv_s2 = 1.0 / sqrt(2.0)
+
+    // 1. float ctx + AD + check_gradients + slsqp_problem
+    let p_f64_ad = Problem.new(ad.value_and_grad(eval_f64_ctx), ctx: 3.5, eq_tol: 1e-7)
+    let gc1 = optimization.check_gradients(p_f64_ad, [0.3, -0.7])
+    assert gc1.passed, "f64 ctx gradient check failed"
+    let r1 = optimization.slsqp_problem(
+        p_f64_ad,
+        [-0.2, -0.8],
+        bounds: [(-2.0, 2.0), (-2.0, 2.0)],
+        options: SlsqpOptions { ftol: 1e-8, xtol: 1e-8, max_iter: 100 },
+    )
+    assert r1.success, "f64 ctx AD slsqp failed"
+    assert abs(r1.x[0] + inv_s2) < 1e-3 && abs(r1.x[1] + inv_s2) < 1e-3, "f64 ctx AD x mismatch"
+    assert abs(r1.fun + 3.5 * sqrt(2.0)) < 1e-3, "f64 ctx AD fun mismatch"
+
+    // 2. float ctx without AD (finite differences)
+    let p_f64_fd = Problem.new(eval_f64_ctx, ctx: 2.0, eq_tol: 1e-7)
+    let r2 = optimization.slsqp_problem(
+        p_f64_fd,
+        [-0.2, -0.8],
+        bounds: [(-2.0, 2.0), (-2.0, 2.0)],
+        options: SlsqpOptions { ftol: 1e-8, xtol: 1e-8, max_iter: 100 },
+    )
+    assert r2.success, "f64 ctx FD slsqp failed"
+    assert abs(r2.x[0] + inv_s2) < 1e-3 && abs(r2.x[1] + inv_s2) < 1e-3, "f64 ctx FD x mismatch"
+    assert abs(r2.fun + 2.0 * sqrt(2.0)) < 1e-3, "f64 ctx FD fun mismatch"
+
+    // 3. struct (heap/RC ptr) ctx + AD + check_gradients + slsqp_problem
+    let params = Params { scale: 5.0, radius: 2.0 }
+    let p_struct = Problem.new(ad.value_and_grad(eval_struct_ctx), ctx: params, eq_tol: 1e-7)
+    let gc3 = optimization.check_gradients(p_struct, [1.2, 0.8])
+    assert gc3.passed, "struct ctx gradient check failed"
+    let r3 = optimization.slsqp_problem(
+        p_struct,
+        [-0.4, -1.6],
+        bounds: [(-3.0, 3.0), (-3.0, 3.0)],
+        options: SlsqpOptions { ftol: 1e-8, xtol: 1e-8, max_iter: 100 },
+    )
+    assert r3.success, "struct ctx AD slsqp failed"
+    let target = -2.0 * inv_s2
+    assert abs(r3.x[0] - target) < 1e-3 && abs(r3.x[1] - target) < 1e-3, "struct ctx x mismatch"
+    assert abs(r3.fun + 10.0 * sqrt(2.0)) < 1e-3, "struct ctx fun mismatch"
+
+    // 4. int ctx + AD
+    let p_int = Problem.new(ad.value_and_grad(eval_int_ctx), ctx: 4, eq_tol: 1e-7)
+    let r4 = optimization.slsqp_problem(
+        p_int,
+        [-0.2, -0.8],
+        bounds: [(-2.0, 2.0), (-2.0, 2.0)],
+        options: SlsqpOptions { ftol: 1e-8, xtol: 1e-8, max_iter: 100 },
+    )
+    assert r4.success, "int ctx AD slsqp failed"
+    assert abs(r4.fun + 4.0 * sqrt(2.0)) < 1e-3, "int ctx fun mismatch"
+
+    // 5. bool ctx + AD
+    let p_bool = Problem.new(ad.value_and_grad(eval_bool_ctx), ctx: false, eq_tol: 1e-7)
+    let r5 = optimization.slsqp_problem(
+        p_bool,
+        [0.2, 0.8],
+        bounds: [(-2.0, 2.0), (-2.0, 2.0)],
+        options: SlsqpOptions { ftol: 1e-8, xtol: 1e-8, max_iter: 100 },
+    )
+    assert r5.success, "bool ctx AD slsqp failed"
+    assert abs(r5.x[0] - inv_s2) < 1e-3 && abs(r5.x[1] - inv_s2) < 1e-3, "bool ctx x mismatch"
+
+    0.0
+}
+"#;
+    let jit = compile_to_jit("std_optimization_problem_ctx.sci", src)
+        .expect("std.optimization Problem ctx e2e should compile");
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    let res = jit.call_f64("run_tests").unwrap();
+    assert_eq!(res, 0.0);
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "std.optimization Problem ctx execution must have zero RC leaks"
+    );
+
+    // Negative typecheck tests for Problem.new ctx:
+    let bad_missing_ctx = r#"
+use std.optimization.{Eval, Problem}
+fn eval_with_ctx(x: Vec<float, ?>, s: float) -> Eval { Eval { fun: s * x[0] } }
+fn main() { let _ = Problem.new(eval_with_ctx) }
+"#;
+    assert!(
+        compile_to_jit("bad_missing_ctx.sci", bad_missing_ctx).is_err(),
+        "Problem.new without ctx: for 2-arg eval must fail to compile"
+    );
+
+    let bad_ctx_type = r#"
+use std.optimization.{Eval, Problem}
+fn eval_with_ctx(x: Vec<float, ?>, s: float) -> Eval { Eval { fun: s * x[0] } }
+fn main() { let _ = Problem.new(eval_with_ctx, ctx: "nope") }
+"#;
+    assert!(
+        compile_to_jit("bad_ctx_type.sci", bad_ctx_type).is_err(),
+        "Problem.new with mismatched ctx: type must fail to compile"
+    );
+}
+
+#[test]
 fn vectorized_ad_single_execution_proof_all_ops_edge_cases_and_zero_leaks() {
     let src = r#"
 use std.ad

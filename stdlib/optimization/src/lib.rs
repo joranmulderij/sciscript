@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use sciscript_rt::{
-    sci_obj_vec_new, sci_obj_vec_set, sci_release, sci_runtime_error, sci_tuple_get_f64,
+    sci_obj_vec_new, sci_obj_vec_set, sci_release, sci_retain, sci_runtime_error, sci_tuple_get_f64,
     sci_tuple_get_i64, sci_tuple_get_ptr, sci_tuple_get_raw_ptr, sci_tuple_new, sci_tuple_set_f64,
     sci_tuple_set_i64, sci_tuple_set_ptr, SciObjVec, SciStr, SciTuple, SciVec,
 };
@@ -1194,10 +1194,56 @@ fn extract_option_jac(opt: *mut SciTuple) -> Option<Vec<Vec<f64>>> {
     Some(out)
 }
 
-fn call_eval_fn(f: EvalFn, x: &[f64]) -> Result<EvalData, String> {
-    let x_box = SciVec::from_vec(x.to_vec());
-    let tup = f(x_box);
-    sci_release(x_box as *mut u8);
+/// SciScript coupled evaluation callback with an extra `float` context argument.
+pub type EvalFnCtxF64 = extern "C" fn(x: *mut SciVec, ctx: f64) -> *mut SciTuple;
+/// SciScript coupled evaluation callback with an extra `int` context argument.
+pub type EvalFnCtxI64 = extern "C" fn(x: *mut SciVec, ctx: i64) -> *mut SciTuple;
+/// SciScript coupled evaluation callback with an extra `bool` context argument.
+pub type EvalFnCtxBool = extern "C" fn(x: *mut SciVec, ctx: i8) -> *mut SciTuple;
+/// SciScript coupled evaluation callback with an extra heap/RC pointer context argument.
+pub type EvalFnCtxPtr = extern "C" fn(x: *mut SciVec, ctx: *mut u8) -> *mut SciTuple;
+
+enum ProblemEval {
+    NoCtx(EvalFn),
+    CtxF64(EvalFnCtxF64, f64),
+    CtxI64(EvalFnCtxI64, i64),
+    CtxBool(EvalFnCtxBool, i8),
+    CtxPtr(EvalFnCtxPtr, *mut u8),
+}
+
+/// Opaque optimization problem handle exposed to SciScript as `std.optimization.Problem`.
+pub struct ProblemHandle {
+    eval: ProblemEval,
+    pub ineq_tol: f64,
+    pub eq_tol: f64,
+}
+
+impl Drop for ProblemHandle {
+    fn drop(&mut self) {
+        if let ProblemEval::CtxPtr(_, ctx) = self.eval {
+            if !ctx.is_null() {
+                sci_release(ctx);
+            }
+        }
+    }
+}
+
+impl ProblemHandle {
+    fn call(&self, x: &[f64]) -> Result<EvalData, String> {
+        let x_box = SciVec::from_vec(x.to_vec());
+        let tup = match self.eval {
+            ProblemEval::NoCtx(f) => f(x_box),
+            ProblemEval::CtxF64(f, ctx) => f(x_box, ctx),
+            ProblemEval::CtxI64(f, ctx) => f(x_box, ctx),
+            ProblemEval::CtxBool(f, ctx) => f(x_box, ctx),
+            ProblemEval::CtxPtr(f, ctx) => f(x_box, ctx),
+        };
+        sci_release(x_box as *mut u8);
+        parse_eval_tuple(tup)
+    }
+}
+
+fn parse_eval_tuple(tup: *mut SciTuple) -> Result<EvalData, String> {
     if tup.is_null() {
         return Err("problem eval callback returned null Eval".into());
     }
@@ -1255,6 +1301,217 @@ fn call_eval_fn(f: EvalFn, x: &[f64]) -> Result<EvalData, String> {
         eq,
         eq_jac,
     })
+}
+
+fn call_eval_fn(f: EvalFn, x: &[f64]) -> Result<EvalData, String> {
+    let x_box = SciVec::from_vec(x.to_vec());
+    let tup = f(x_box);
+    sci_release(x_box as *mut u8);
+    parse_eval_tuple(tup)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_opt_problem_new(
+    eval: EvalFn,
+    ineq_tol: f64,
+    eq_tol: f64,
+) -> *mut ProblemHandle {
+    Box::into_raw(Box::new(ProblemHandle {
+        eval: ProblemEval::NoCtx(eval),
+        ineq_tol,
+        eq_tol,
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_opt_problem_new_f64(
+    eval: EvalFnCtxF64,
+    ctx: f64,
+    ineq_tol: f64,
+    eq_tol: f64,
+) -> *mut ProblemHandle {
+    Box::into_raw(Box::new(ProblemHandle {
+        eval: ProblemEval::CtxF64(eval, ctx),
+        ineq_tol,
+        eq_tol,
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_opt_problem_new_i64(
+    eval: EvalFnCtxI64,
+    ctx: i64,
+    ineq_tol: f64,
+    eq_tol: f64,
+) -> *mut ProblemHandle {
+    Box::into_raw(Box::new(ProblemHandle {
+        eval: ProblemEval::CtxI64(eval, ctx),
+        ineq_tol,
+        eq_tol,
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_opt_problem_new_bool(
+    eval: EvalFnCtxBool,
+    ctx: i8,
+    ineq_tol: f64,
+    eq_tol: f64,
+) -> *mut ProblemHandle {
+    Box::into_raw(Box::new(ProblemHandle {
+        eval: ProblemEval::CtxBool(eval, ctx),
+        ineq_tol,
+        eq_tol,
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_opt_problem_new_ptr(
+    eval: EvalFnCtxPtr,
+    ctx: *mut u8,
+    ineq_tol: f64,
+    eq_tol: f64,
+) -> *mut ProblemHandle {
+    if !ctx.is_null() {
+        sci_retain(ctx);
+    }
+    Box::into_raw(Box::new(ProblemHandle {
+        eval: ProblemEval::CtxPtr(eval, ctx),
+        ineq_tol,
+        eq_tol,
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_opt_problem_free(problem: *mut ProblemHandle) {
+    if !problem.is_null() {
+        unsafe { drop(Box::from_raw(problem)) };
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C-unwind" fn sci_opt_slsqp_problem_handle(
+    problem: *mut ProblemHandle,
+    x0_ptr: *mut SciVec,
+    bounds_ptr: *mut SciObjVec,
+    ftol: f64,
+    xtol: f64,
+    max_iter: i64,
+    fd_step: f64,
+) -> *mut OptResult {
+    if problem.is_null() {
+        return Box::into_raw(Box::new(OptResult::failure(
+            Vec::new(),
+            f64::NAN,
+            0,
+            0,
+            "null Problem handle in `optimization.slsqp_problem`",
+        )));
+    }
+    if x0_ptr.is_null() {
+        return Box::into_raw(Box::new(OptResult::failure(
+            Vec::new(),
+            f64::NAN,
+            0,
+            0,
+            "null initial guess vector `x0` in `optimization.slsqp_problem`",
+        )));
+    }
+    let prob = unsafe { &*problem };
+    let x0 = unsafe { (*x0_ptr).as_slice() };
+
+    if max_iter <= 0 {
+        return Box::into_raw(Box::new(OptResult::failure(
+            x0.to_vec(),
+            f64::NAN,
+            0,
+            0,
+            format!("max_iter must be positive, got {max_iter}"),
+        )));
+    }
+
+    let bounds = match unsafe { extract_bounds(bounds_ptr) } {
+        Ok(b) => b,
+        Err(msg) => {
+            return Box::into_raw(Box::new(OptResult::failure(
+                x0.to_vec(),
+                f64::NAN,
+                0,
+                0,
+                msg,
+            )));
+        }
+    };
+
+    let cfg = SlsqpConfig {
+        ftol,
+        xtol,
+        max_iter: max_iter as usize,
+        fd_step,
+    };
+
+    let bounds_opt = if bounds.is_empty() {
+        None
+    } else {
+        Some(bounds.as_slice())
+    };
+
+    let res = solve_slsqp_problem(
+        |x| prob.call(x),
+        x0,
+        bounds_opt,
+        prob.ineq_tol,
+        prob.eq_tol,
+        cfg,
+    );
+
+    Box::into_raw(Box::new(res))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_opt_check_gradients_handle(
+    problem: *mut ProblemHandle,
+    x_ptr: *mut SciVec,
+    bounds_ptr: *mut SciObjVec,
+    fd_step: f64,
+    atol: f64,
+    rtol: f64,
+) -> *mut GradCheckResult {
+    if problem.is_null() {
+        return Box::into_raw(Box::new(GradCheckResult::failure(
+            0,
+            "null Problem handle in `optimization.check_gradients`",
+        )));
+    }
+    if x_ptr.is_null() {
+        return Box::into_raw(Box::new(GradCheckResult::failure(
+            0,
+            "null evaluation point vector `x` in `optimization.check_gradients`",
+        )));
+    }
+    let prob = unsafe { &*problem };
+    let x = unsafe { (*x_ptr).as_slice() };
+
+    let bounds = match unsafe { extract_bounds(bounds_ptr) } {
+        Ok(b) => b,
+        Err(msg) => return Box::into_raw(Box::new(GradCheckResult::failure(0, msg))),
+    };
+
+    let bounds_opt = if bounds.is_empty() {
+        None
+    } else {
+        Some(bounds.as_slice())
+    };
+
+    let cfg = GradCheckConfig {
+        fd_step,
+        atol,
+        rtol,
+    };
+
+    let res = check_problem_gradients(|xp| prob.call(xp), x, bounds_opt, cfg);
+    Box::into_raw(Box::new(res))
 }
 
 fn make_some_ptr(p: *mut u8) -> *mut SciTuple {
@@ -1503,6 +1760,32 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
     vec![
         ("sci_opt_slsqp", sci_opt_slsqp as *const u8),
         ("sci_opt_slsqp_problem", sci_opt_slsqp_problem as *const u8),
+        ("sci_opt_problem_new", sci_opt_problem_new as *const u8),
+        (
+            "sci_opt_problem_new_f64",
+            sci_opt_problem_new_f64 as *const u8,
+        ),
+        (
+            "sci_opt_problem_new_i64",
+            sci_opt_problem_new_i64 as *const u8,
+        ),
+        (
+            "sci_opt_problem_new_bool",
+            sci_opt_problem_new_bool as *const u8,
+        ),
+        (
+            "sci_opt_problem_new_ptr",
+            sci_opt_problem_new_ptr as *const u8,
+        ),
+        ("sci_opt_problem_free", sci_opt_problem_free as *const u8),
+        (
+            "sci_opt_slsqp_problem_handle",
+            sci_opt_slsqp_problem_handle as *const u8,
+        ),
+        (
+            "sci_opt_check_gradients_handle",
+            sci_opt_check_gradients_handle as *const u8,
+        ),
         (
             "sci_opt_build_eval_from_vjvp",
             sci_opt_build_eval_from_vjvp as *const u8,

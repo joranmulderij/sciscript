@@ -7513,7 +7513,10 @@ impl TypeChecker {
                                         self.arity_error(api_name, expected_args, arg_tys.len(), span);
                                         return Ty::Error;
                                     }
-                                    if is_fn_form && params.len() != 1 {
+                                    let is_eval_fn_form = is_fn_form
+                                        && is_val_and
+                                        && matches!(ret.as_ref(), Ty::Struct(s) if s == "Eval");
+                                    if is_fn_form && params.len() != 1 && !(is_eval_fn_form && params.len() == 2) {
                                         self.diags.push(
                                             Diagnostic::error(format!(
                                                 "`{api_name}` function-value form requires a function of 1 parameter, found {} parameters",
@@ -7681,9 +7684,15 @@ impl TypeChecker {
                                         }
                                     }
                                     if is_eval_ret {
+                                        let ret_params = if params.len() == 2 {
+                                            vec![p0_ty, params[1].clone()]
+                                        } else {
+                                            vec![p0_ty]
+                                        };
+                                        let ret_muts = vec![false; ret_params.len()];
                                         return Ty::Fn {
-                                            param_muts: vec![false],
-                                            params: vec![p0_ty],
+                                            param_muts: ret_muts,
+                                            params: ret_params,
                                             ret: Box::new(Ty::Struct("Eval".into())),
                                         };
                                     }
@@ -7812,6 +7821,132 @@ impl TypeChecker {
                                 span,
                             );
                         }
+                    }
+                    if tname == "Problem" && name == "new" && self.extern_types.contains_key("Problem") {
+                        let mut eval_arg: Option<&CallArg> = None;
+                        let mut ctx_arg: Option<&CallArg> = None;
+                        let mut ineq_tol_arg: Option<&CallArg> = None;
+                        let mut eq_tol_arg: Option<&CallArg> = None;
+                        let mut pos_idx = 0usize;
+                        for a in args {
+                            if let Some(lbl) = &a.name {
+                                match lbl.as_str() {
+                                    "eval" => eval_arg = Some(a),
+                                    "ctx" => ctx_arg = Some(a),
+                                    "ineq_tol" => ineq_tol_arg = Some(a),
+                                    "eq_tol" => eq_tol_arg = Some(a),
+                                    other => {
+                                        self.check_expr(&a.value);
+                                        self.diags.push(
+                                            Diagnostic::error(format!(
+                                                "`Problem.new` has no parameter named `{other}`"
+                                            ))
+                                            .with_code("E0210")
+                                            .with_label(a.value.span, "unknown named argument"),
+                                        );
+                                    }
+                                }
+                            } else {
+                                match pos_idx {
+                                    0 => eval_arg = Some(a),
+                                    1 => ineq_tol_arg = Some(a),
+                                    2 => eq_tol_arg = Some(a),
+                                    _ => {
+                                        self.check_expr(&a.value);
+                                        self.diags.push(
+                                            Diagnostic::error("`Problem.new` takes at most 3 positional arguments (`eval`, `ineq_tol`, `eq_tol`)")
+                                                .with_code("E0209")
+                                                .with_label(a.value.span, "unexpected positional argument"),
+                                        );
+                                    }
+                                }
+                                pos_idx += 1;
+                            }
+                        }
+                        if let Some(a) = ineq_tol_arg {
+                            let ty = self.check_expr_expected(&a.value, Some(&Ty::float_dimless()));
+                            self.expect_compatible(&Ty::float_dimless(), &ty, a.value.span);
+                        }
+                        if let Some(a) = eq_tol_arg {
+                            let ty = self.check_expr_expected(&a.value, Some(&Ty::float_dimless()));
+                            self.expect_compatible(&Ty::float_dimless(), &ty, a.value.span);
+                        }
+                        let Some(ev_a) = eval_arg else {
+                            if let Some(ca) = ctx_arg {
+                                self.check_expr(&ca.value);
+                            }
+                            self.diags.push(
+                                Diagnostic::error("`Problem.new` requires an `eval` function argument")
+                                    .with_code("E0209")
+                                    .with_label(span, "missing `eval` argument"),
+                            );
+                            return Ty::Handle("Problem".into());
+                        };
+                        let ev_ty = self.check_expr(&ev_a.value);
+                        if let Ty::Fn { params, ret, .. } = &ev_ty {
+                            if !matches!(ret.as_ref(), Ty::Struct(s) if s == "Eval") && **ret != Ty::Error {
+                                self.diags.push(
+                                    Diagnostic::error(format!(
+                                        "`Problem.new` requires `eval` to return `Eval`, found `{ret}`"
+                                    ))
+                                    .with_code("E0204")
+                                    .with_label(ev_a.value.span, "expected return type `Eval`"),
+                                );
+                            }
+                            if let Some(ca) = ctx_arg {
+                                let ctx_ty = if params.len() == 2 {
+                                    self.check_expr_expected(&ca.value, Some(&params[1]))
+                                } else {
+                                    self.check_expr(&ca.value)
+                                };
+                                if params.len() != 2 {
+                                    self.diags.push(
+                                        Diagnostic::error(format!(
+                                            "`Problem.new` with `ctx:` requires `eval` to take 2 parameters `(Vec<float, ?>, Ctx)`, found {}",
+                                            params.len()
+                                        ))
+                                        .with_code("E0204")
+                                        .with_label(ev_a.value.span, "expected `fn(Vec<float, ?>, Ctx) -> Eval`"),
+                                    );
+                                } else {
+                                    self.expect_compatible(&params[1], &ctx_ty, ca.value.span);
+                                }
+                            } else if params.len() != 1 {
+                                self.diags.push(
+                                    Diagnostic::error(format!(
+                                        "`Problem.new` without `ctx:` requires `eval` to take 1 parameter `(Vec<float, ?>)`, found {}",
+                                        params.len()
+                                    ))
+                                    .with_code("E0204")
+                                    .with_label(ev_a.value.span, "expected `fn(Vec<float, ?>) -> Eval` (or pass `ctx:`)"),
+                                );
+                            }
+                            if let Some(p0) = params.first() {
+                                if !matches!(p0, Ty::Vec(elem, _) if matches!(elem.as_ref(), Ty::Float(_))) && *p0 != Ty::Error {
+                                    self.diags.push(
+                                        Diagnostic::error(format!(
+                                            "`Problem.new` requires `eval`'s first parameter to be `Vec<float, ?>`, found `{p0}`"
+                                        ))
+                                        .with_code("E0204")
+                                        .with_label(ev_a.value.span, "expected `Vec<float, ?>` first parameter"),
+                                    );
+                                }
+                            }
+                        } else if ev_ty != Ty::Error {
+                            if let Some(ca) = ctx_arg {
+                                self.check_expr(&ca.value);
+                            }
+                            self.diags.push(
+                                Diagnostic::error(format!(
+                                    "`Problem.new` requires a function as its first argument, found `{ev_ty}`"
+                                ))
+                                .with_code("E0204")
+                                .with_label(ev_a.value.span, "expected function returning `Eval`"),
+                            );
+                        } else if let Some(ca) = ctx_arg {
+                            self.check_expr(&ca.value);
+                        }
+                        return Ty::Handle("Problem".into());
                     }
                     if tname == "Option" && name == "Some" {
                         if args.len() != 1 {

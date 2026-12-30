@@ -43,7 +43,7 @@ fn build_model(x: Vec<float, ?>) -> Model<BeamElementCollection> {
             Node.new(1.0, 0.0, fy: -500.0, label: "tip"),
         ],
         elements: [
-            Element.by_labels("root", "tip", beam, nbeams: 100),
+            Element.by_labels("root", "tip", beam, nbeams: 10),
         ],
     }
 }
@@ -60,22 +60,25 @@ fn solve(m: Model<BeamElementCollection>) -> SolverOutput<BeamElementCollection>
     return result
 }
 
-// Design variables `x = [width_mm, height_mm]` (in mm for clean O(1) scaling).
+// Design variables `x_norm = x / x0` (automatically normalized so `x0_norm = [1, 1]` and `f(x0_norm) = 1`).
 // Vectorized forward-mode AD executes `evaluate` ONCE per `x` (1 `build_model`, 1 `Solver.new`,
 // 1 nonlinear `solve`), propagating all design-variable tangents simultaneously.
-fn evaluate(x: Vec<float, ?>) -> Eval {
+fn evaluate(x_norm: Vec<float, ?>, ctx: (Vec<float, ?>, float)) -> Eval {
+    let (x0, m0) = ctx
+    let x = [for i in 0..x_norm.len() { x_norm[i] * x0[i] }]
+    print(x)
     let model = build_model(x)
     let mass = model.mass()
 
-    // let start = time.Instant.now()
+    let start = time.Instant.now()
     let output = solve(model)
-    // print('Model solve took ', start.elapsed().ms(), ' ms')
+    print('Model solve took ', start.elapsed().ms(), ' ms')
 
     let final_step = output.last_step()
     let tip_y = final_step.get_node_by_label("tip").y
     let root_stress = final_step.elements[0].get_stress_at(0.0)
     Eval {
-        fun: mass,
+        fun: mass / m0,
         ineq: [
             (-tip_y) / 0.1 - 1.0,
             root_stress / 250.0e6 - 1.0,
@@ -87,11 +90,18 @@ fn evaluate(x: Vec<float, ?>) -> Eval {
 fn main() {
     let x0 = [25.0, 25.0]
     let bounds = [(12.0, 100.0), (12.0, 100.0)]
-    let problem = Problem.new(ad.value_and_grad(evaluate)) // With analytical gradients
-    // let problem = Problem.new(evaluate) // No analytical gradients
     let init_mass = build_model(x0).mass()
 
-    let grad_check = opt.check_gradients(problem, x0, bounds: bounds)
+    // Automatically normalize initial guess and bounds by `x0`
+    let x0_norm = [for _ in 0..x0.len() { 1.0 }]
+    let bounds_norm = [for i in 0..x0.len() {
+        let (lo, hi) = bounds[i]
+        (lo / x0[i], hi / x0[i])
+    }]
+    let problem = Problem.new(ad.value_and_grad(evaluate), ctx: (x0, init_mass)) // With analytical gradients
+    // let problem = Problem.new(evaluate, ctx: (x0, init_mass)) // No analytical gradients
+
+    let grad_check = opt.check_gradients(problem, x0_norm, bounds: bounds_norm)
     print("=== Gradient Check (AD vs Finite Difference) ===")
     print("${grad_check.message}")
     assert grad_check.passed, "Gradient check failed: ${grad_check.message}"
@@ -99,17 +109,18 @@ fn main() {
     let start = time.Instant.now()
     let res = opt.slsqp_problem(
         problem,
-        x0,
-        bounds: bounds,
+        x0_norm,
+        bounds: bounds_norm,
         options: opt.SlsqpOptions {
-            ftol: 1.0e-8,
-            xtol: 1.0e-8,
+            ftol: 1.0e-6,
+            xtol: 1.0e-6,
             max_iter: 100,
         },
     )
     print('Optimization took ', start.elapsed().ms(), ' ms')
 
-    let model_opt = build_model(res.x)
+    let x_opt = [for i in 0..x0.len() { res.x[i] * x0[i] }]
+    let model_opt = build_model(x_opt)
     let output = solve(model_opt)
     let final_step = output.last_step()
     let tip_y_opt = final_step.get_node_by_label("tip").y
@@ -119,8 +130,8 @@ fn main() {
     print("Status:         ${res.message} (success=${res.success})")
     print("Iterations:     ${res.iterations} (objective evals: ${res.nfev})")
     print("Initial beam:   w = ${x0[0]:.4f} mm, h = ${x0[1]:.4f} mm")
-    print("Optimal beam:   w = ${res.x[0]:.4f} mm, h = ${res.x[1]:.4f} mm")
-    print("Mass:           ${res.fun:.4f} kg (initial: ${init_mass:.4f} kg)")
+    print("Optimal beam:   w = ${x_opt[0]:.4f} mm, h = ${x_opt[1]:.4f} mm")
+    print("Mass:           ${res.fun * init_mass:.4f} kg (initial: ${init_mass:.4f} kg)")
     print("Tip deflection: ${tip_y_opt * 1000.0:.2f} mm (limit: -100.00 mm)")
     print("Root von Mises: ${root_stress_opt / 1.0e6:.2f} MPa (limit: 250.00 MPa)")
 }

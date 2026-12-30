@@ -67,32 +67,11 @@ pub struct Eval {
     pub eq_jac: Option<Vec<Vec<float, ?>, ?>> = None
 }
 
-/// Coupled optimization problem where a single `eval(x) -> Eval` computes the
-/// objective, constraint residuals, and (optionally) analytical derivatives together,
+/// Coupled optimization problem where a single `eval(x)` (or `eval(x, ctx)` when `ctx:` is supplied)
+/// computes the objective, constraint residuals, and (optionally) analytical derivatives together,
 /// reusing shared simulation work across all outputs.
-pub struct Problem {
-    /// Joint evaluation function returning `Eval`.
-    pub eval: fn(Vec<float, ?>) -> Eval
-    /// Feasibility tolerance for inequality constraints (`g(x) <= ineq_tol`).
-    pub ineq_tol: float = 1e-8
-    /// Feasibility tolerance for equality constraints (`|h(x)| <= eq_tol`).
-    pub eq_tol: float = 1e-8
-}
-
-impl Problem {
-    /// Constructs a coupled optimization problem from a joint `eval(x) -> Eval` function.
-    pub fn new(
-        eval: fn(Vec<float, ?>) -> Eval,
-        ineq_tol: float = 1e-8,
-        eq_tol: float = 1e-8,
-    ) -> Self {
-        Problem {
-            eval: eval,
-            ineq_tol: ineq_tol,
-            eq_tol: eq_tol,
-        }
-    }
-}
+@drop("sci_opt_problem_free")
+pub extern type Problem
 
 /// Configuration options for the SLSQP optimizer.
 pub struct SlsqpOptions {
@@ -167,12 +146,10 @@ pub fn slsqp(
     )
 }
 
-extern "C" fn sci_opt_slsqp_problem(
-    eval: fn(Vec<float, ?>) -> Eval,
+extern "C" fn sci_opt_slsqp_problem_handle(
+    problem: Problem,
     x0: Vec<float, ?>,
     bounds: Vec<(float, float), ?>,
-    ineq_tol: float,
-    eq_tol: float,
     ftol: float,
     xtol: float,
     max_iter: int,
@@ -188,12 +165,10 @@ pub fn slsqp_problem(
     bounds: Vec<(float, float), ?> = [],
     options: SlsqpOptions = SlsqpOptions {},
 ) -> OptResult {
-    sci_opt_slsqp_problem(
-        problem.eval,
+    sci_opt_slsqp_problem_handle(
+        problem,
         x0,
         bounds,
-        problem.ineq_tol,
-        problem.eq_tol,
         options.ftol,
         options.xtol,
         options.max_iter,
@@ -249,8 +224,8 @@ pub extern type GradCheckResult {
     pub message: str,
 }
 
-extern "C" fn sci_opt_check_gradients(
-    eval: fn(Vec<float, ?>) -> Eval,
+extern "C" fn sci_opt_check_gradients_handle(
+    problem: Problem,
     x: Vec<float, ?>,
     bounds: Vec<(float, float), ?>,
     fd_step: float,
@@ -266,8 +241,8 @@ pub fn check_gradients(
     bounds: Vec<(float, float), ?> = [],
     options: GradCheckOptions = GradCheckOptions {},
 ) -> GradCheckResult {
-    sci_opt_check_gradients(
-        problem.eval,
+    sci_opt_check_gradients_handle(
+        problem,
         x,
         bounds,
         options.fd_step,

@@ -198,19 +198,20 @@ pub fn run_ad_pass(
                 }
             }
             AdRequestKind::ProblemValueAndGrad => {
-                if orig.params.len() != 1
+                if (orig.params.len() != 1 && orig.params.len() != 2)
                     || orig.params[0].1 != MirTy::Ptr
                     || orig.ret_ty != MirTy::Ptr
                 {
                     diags.push(
                         Diagnostic::error(format!(
-                            "cannot synthesize analytical problem value+Jacobian for `{target_fn}`: requires `fn(Vec<float, _>) -> Eval`"
+                            "cannot synthesize analytical problem value+Jacobian for `{target_fn}`: requires `fn(Vec<float, _>) -> Eval` or `fn(Vec<float, _>, Ctx) -> Eval`"
                         ))
                         .with_code("E0211")
                         .with_label(call_span, "unsupported signature for `ad.value_and_grad`"),
                     );
                     continue;
                 }
+                let extra_param_tys: Vec<MirTy> = orig.params[1..].iter().map(|(_, ty)| *ty).collect();
                 let inner_vjvp_pair = format!("{target_fn}__vjvp_pair");
                 if scheduled.insert(inner_vjvp_pair.clone()) {
                     worklist.push_back(JvpJob {
@@ -223,7 +224,11 @@ pub fn run_ad_pass(
                     });
                 }
                 if scheduled.insert(out_name.clone()) {
-                    extra_wrappers.push(build_problem_vag_wrapper(&inner_vjvp_pair, &out_name));
+                    extra_wrappers.push(build_problem_vag_wrapper(
+                        &inner_vjvp_pair,
+                        &out_name,
+                        &extra_param_tys,
+                    ));
                 }
             }
         }
@@ -3661,10 +3666,14 @@ fn build_grad_wrapper(
     }
 }
 
-/// Synthesizes `eval__problem_vag(x: Ptr) -> Ptr (Eval)`:
-/// executes `eval__vjvp_pair(x, basis, k)` **once**, returning a populated `Eval` with
+/// Synthesizes `eval__problem_vag(x: Ptr, extra...) -> Ptr (Eval)`:
+/// executes `eval__vjvp_pair(x, basis, extra..., k)` **once**, returning a populated `Eval` with
 /// primal `fun`/`ineq`/`eq` and analytical `grad`/`ineq_jac`/`eq_jac` from that single pass.
-fn build_problem_vag_wrapper(vjvp_pair_name: &str, out_name: &str) -> MirFunction {
+fn build_problem_vag_wrapper(
+    vjvp_pair_name: &str,
+    out_name: &str,
+    extra_param_tys: &[MirTy],
+) -> MirFunction {
     let mut locals = Vec::new();
     let mut alloc = |ty: MirTy| -> LocalId {
         let id = LocalId(locals.len() as u32);
@@ -3673,12 +3682,25 @@ fn build_problem_vag_wrapper(vjvp_pair_name: &str, out_name: &str) -> MirFunctio
     };
 
     let x = alloc(MirTy::Ptr);
+    let mut params = vec![(x, MirTy::Ptr)];
+    let mut extra_params = Vec::with_capacity(extra_param_tys.len());
+    for &ty in extra_param_tys {
+        let pid = alloc(ty);
+        params.push((pid, ty));
+        extra_params.push(pid);
+    }
     let k = alloc(MirTy::I64);
     let basis = alloc(MirTy::Ptr);
     let pair = alloc(MirTy::Ptr);
     let primal = alloc(MirTy::Ptr);
     let d_lanes = alloc(MirTy::Ptr);
     let out = alloc(MirTy::Ptr);
+
+    let mut vjvp_args = Vec::with_capacity(3 + extra_params.len());
+    vjvp_args.push(x);
+    vjvp_args.push(basis);
+    vjvp_args.extend_from_slice(&extra_params);
+    vjvp_args.push(k);
 
     let bb0 = MirBlock {
         id: BlockId(0),
@@ -3693,7 +3715,7 @@ fn build_problem_vag_wrapper(vjvp_pair_name: &str, out_name: &str) -> MirFunctio
             MirInst::Call {
                 dst: Some(pair),
                 callee: vjvp_pair_name.to_string(),
-                args: vec![x, basis, k],
+                args: vjvp_args,
             },
             MirInst::TupleGetPtr {
                 dst: primal,
@@ -3717,7 +3739,7 @@ fn build_problem_vag_wrapper(vjvp_pair_name: &str, out_name: &str) -> MirFunctio
 
     MirFunction {
         name: out_name.to_string(),
-        params: vec![(x, MirTy::Ptr)],
+        params,
         ret_ty: MirTy::Ptr,
         locals,
         blocks: vec![bb0],

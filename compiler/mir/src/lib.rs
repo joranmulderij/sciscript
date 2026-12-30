@@ -7044,6 +7044,87 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         // Module & method calls (`ad.*`, `<pkg>.<fn>`, `<recv>.<method>`)
         if let ExprKind::Field { target, name, .. } = &callee.kind {
             if let ExprKind::Ident(m) = &target.kind {
+                // `Problem.new(eval, ctx?: ..., ineq_tol?: ..., eq_tol?: ...)` for `std.optimization.Problem`
+                if m == "Problem"
+                    && name == "new"
+                    && matches!(&inferred_ty, Ty::Handle(h) if h == "Problem")
+                {
+                    let mut eval_arg: Option<&CallArg> = None;
+                    let mut ctx_arg: Option<&CallArg> = None;
+                    let mut ineq_tol_arg: Option<&CallArg> = None;
+                    let mut eq_tol_arg: Option<&CallArg> = None;
+                    let mut pos_idx = 0usize;
+                    for a in args {
+                        if let Some(lbl) = &a.name {
+                            match lbl.as_str() {
+                                "eval" => eval_arg = Some(a),
+                                "ctx" => ctx_arg = Some(a),
+                                "ineq_tol" => ineq_tol_arg = Some(a),
+                                "eq_tol" => eq_tol_arg = Some(a),
+                                _ => {}
+                            }
+                        } else {
+                            match pos_idx {
+                                0 => eval_arg = Some(a),
+                                1 => ineq_tol_arg = Some(a),
+                                2 => eq_tol_arg = Some(a),
+                                _ => {}
+                            }
+                            pos_idx += 1;
+                        }
+                    }
+                    let (eval_val, _) = self.lower_expr(&eval_arg?.value)?;
+                    let ineq_tol_val = if let Some(a) = ineq_tol_arg {
+                        let (v, vt) = self.lower_expr(&a.value)?;
+                        self.ensure_f64(v, &vt)
+                    } else {
+                        let c = self.new_local(MirTy::F64);
+                        self.emit(MirInst::ConstFloat { dst: c, val: 1e-8 });
+                        c
+                    };
+                    let eq_tol_val = if let Some(a) = eq_tol_arg {
+                        let (v, vt) = self.lower_expr(&a.value)?;
+                        self.ensure_f64(v, &vt)
+                    } else {
+                        let c = self.new_local(MirTy::F64);
+                        self.emit(MirInst::ConstFloat { dst: c, val: 1e-8 });
+                        c
+                    };
+                    let raw_dst = self.new_local(MirTy::RawPtr);
+                    if let Some(ca) = ctx_arg {
+                        let (ctx_val, _) = self.lower_expr(&ca.value)?;
+                        let ctx_mty = self.locals[ctx_val.0 as usize];
+                        let sym = match ctx_mty {
+                            MirTy::F64 => "sci_opt_problem_new_f64",
+                            MirTy::I64 => "sci_opt_problem_new_i64",
+                            MirTy::Bool => "sci_opt_problem_new_bool",
+                            MirTy::Ptr | MirTy::RawPtr => "sci_opt_problem_new_ptr",
+                            MirTy::Void => {
+                                self.ctx.diags.push(
+                                    Diagnostic::error("`Problem.new` `ctx:` argument cannot be `void`")
+                                        .with_code("E0204")
+                                        .with_label(ca.value.span, "unsupported `ctx` type"),
+                                );
+                                return None;
+                            }
+                        };
+                        self.emit(MirInst::RuntimeCall {
+                            dst: Some(raw_dst),
+                            symbol: sym.into(),
+                            args: vec![eval_val, ctx_val, ineq_tol_val, eq_tol_val],
+                            ret_ty: MirTy::RawPtr,
+                        });
+                    } else {
+                        self.emit(MirInst::RuntimeCall {
+                            dst: Some(raw_dst),
+                            symbol: "sci_opt_problem_new".into(),
+                            args: vec![eval_val, ineq_tol_val, eq_tol_val],
+                            ret_ty: MirTy::RawPtr,
+                        });
+                    }
+                    let wrapped = self.emit_extern_wrap(raw_dst, "sci_opt_problem_free");
+                    return Some((wrapped, inferred_ty));
+                }
                 let is_ad_mod =
                     m == "ad" || self.resolve_mod_canonical(m).as_deref() == Some("ad");
                 if is_ad_mod {
