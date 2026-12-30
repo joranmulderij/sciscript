@@ -14,6 +14,8 @@
 
 use std.ad
 
+use std.time
+
 use std.optimization as opt
 use std.optimization.{Eval, Problem}
 
@@ -79,6 +81,7 @@ fn main() {
     let x0 = [25.0, 25.0]
     let init_mass = build_model(x0[0] * 1.0e-3, x0[1] * 1.0e-3).mass()
 
+    let start = time.Instant.now()
     let res = opt.slsqp_problem(
         Problem.new(ad.value_and_grad(evaluate)),
         x0,
@@ -89,9 +92,10 @@ fn main() {
             max_iter: 100,
         },
     )
+    print('Optimization took ', start.elapsed().ms(), ' ms')
 
-    let m_opt = build_model(res.x[0] * 1.0e-3, res.x[1] * 1.0e-3)
-    let output = solve(m_opt)
+    let model_opt = build_model(res.x[0] * 1.0e-3, res.x[1] * 1.0e-3)
+    let output = solve(model_opt)
     let final_step = output.last_step()
     let tip_y_opt = final_step.get_node_by_label("tip").y
     let root_stress_opt = final_step.elements[0].get_stress_at(0.0)

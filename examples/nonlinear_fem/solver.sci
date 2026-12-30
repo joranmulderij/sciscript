@@ -53,7 +53,6 @@ impl Solver {
     /// Converts an object-oriented `Model` (expanding `nbeams` subdivisions) into the
     /// numerical arrays and stiffness matrices used by the Newton-Raphson solver.
     pub fn new(model: Model) -> Self {
-        print('Model.new()')
         assert !model.elements.is_empty(), "Model must contain at least one element."
 
         var new_nodes: Vec<Node, ?> = []

@@ -20,6 +20,7 @@ members = [
     "stdlib/optimization",
     "stdlib/signal",
     "stdlib/plot",
+    "stdlib/time",
     "website/builder",
 ]
 
@@ -49,6 +50,7 @@ sciscript-ode = { path = "stdlib/ode" }
 sciscript-optimization = { path = "stdlib/optimization" }
 sciscript-signal = { path = "stdlib/signal" }
 sciscript-plot = { path = "stdlib/plot" }
+sciscript-time = { path = "stdlib/time" }
 
 # External crates
 indexmap = "2"

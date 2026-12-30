@@ -11,6 +11,7 @@ pub use sciscript_optimization;
 pub use sciscript_plot;
 pub use sciscript_rt;
 pub use sciscript_signal;
+pub use sciscript_time;
 
 /// Embedded SciScript standard-library package sources `(module_path, source_text)`.
 pub const STDLIB_SOURCES: &[(&[&str], &str)] = &[
@@ -23,6 +24,7 @@ pub const STDLIB_SOURCES: &[(&[&str], &str)] = &[
     (&["std", "stats"], include_str!("../signal/stats.sci")),
     (&["std", "linalg"], include_str!("../linalg/linalg.sci")),
     (&["std", "rng"], include_str!("../signal/rng.sci")),
+    (&["std", "time"], include_str!("../time/time.sci")),
 ];
 
 /// Complete list of stdlib package C-ABI symbols for Cranelift JIT registration.
@@ -36,5 +38,6 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
     syms.extend(sciscript_optimization::jit_symbols());
     syms.extend(sciscript_signal::jit_symbols());
     syms.extend(sciscript_plot::jit_symbols());
+    syms.extend(sciscript_time::jit_symbols());
     syms
 }

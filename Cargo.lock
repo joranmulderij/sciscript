@@ -2979,7 +2979,15 @@ dependencies = [
  "sciscript-rt",
  "sciscript-signal",
  "sciscript-span",
+ "sciscript-time",
  "sciscript-ty",
+]
+
+[[package]]
+name = "sciscript-time"
+version = "0.1.0"
+dependencies = [
+ "sciscript-rt",
 ]
 
 [[package]]

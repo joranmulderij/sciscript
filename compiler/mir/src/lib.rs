@@ -8402,6 +8402,12 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         args: &[CallArg],
         override_ret: Option<Ty>,
     ) -> Option<(LocalId, Ty)> {
+        if recv.is_none() && sig.pkg_name.as_deref() == Some("time") {
+            if let Some(res) = self.try_lower_std_time_call(sig, args, override_ret.as_ref()) {
+                return res;
+            }
+        }
+
         let mut arg_locals = Vec::with_capacity(sig.params.len() + usize::from(recv.is_some()));
         if let Some(r) = recv {
             arg_locals.push(r);
@@ -8489,6 +8495,416 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 args: arg_locals,
             });
             dst.map(|d| (d, ret_ty))
+        }
+    }
+
+    fn lower_thunk_arg(
+        &mut self,
+        expr: &Expr,
+        expected_ret: Option<&Ty>,
+    ) -> Option<(LocalId, Ty)> {
+        if let ExprKind::Closure { params, body, .. } = &expr.kind {
+            if params.is_empty() {
+                return self.lower_expr(body);
+            }
+        }
+        let ret_ty = expected_ret.cloned().unwrap_or(Ty::Error);
+        self.lower_call(expr, &[], false, ret_ty)
+    }
+
+    fn emit_time_now_ns(&mut self) -> LocalId {
+        let dst = self.new_local(MirTy::I64);
+        self.emit(MirInst::RuntimeCall {
+            dst: Some(dst),
+            symbol: "sci_time_now_ns".into(),
+            args: Vec::new(),
+            ret_ty: MirTy::I64,
+        });
+        dst
+    }
+
+    fn emit_time_elapsed_secs(&mut self, t0_ns: LocalId) -> LocalId {
+        let t1_ns = self.emit_time_now_ns();
+        let diff = self.new_local(MirTy::I64);
+        self.emit(MirInst::Binary {
+            dst: diff,
+            op: MirBinOp::ISub,
+            lhs: t1_ns,
+            rhs: t0_ns,
+        });
+        let zero_i = self.new_local(MirTy::I64);
+        self.emit(MirInst::ConstInt { dst: zero_i, val: 0 });
+        let is_pos = self.new_local(MirTy::Bool);
+        self.emit(MirInst::Binary {
+            dst: is_pos,
+            op: MirBinOp::IGt,
+            lhs: diff,
+            rhs: zero_i,
+        });
+
+        let secs = self.new_local(MirTy::F64);
+        self.emit(MirInst::ConstFloat {
+            dst: secs,
+            val: 0.0,
+        });
+
+        let pos_bb = self.new_block();
+        let join_bb = self.new_block();
+        self.terminate(MirTerm::Branch {
+            cond: is_pos,
+            then_bb: pos_bb,
+            else_bb: join_bb,
+        });
+
+        self.switch_to(pos_bb);
+        let diff_f = self.new_local(MirTy::F64);
+        self.emit(MirInst::Unary {
+            dst: diff_f,
+            op: MirUnaryOp::I2F,
+            src: diff,
+        });
+        let scale = self.new_local(MirTy::F64);
+        self.emit(MirInst::ConstFloat {
+            dst: scale,
+            val: 1e-9,
+        });
+        let computed = self.new_local(MirTy::F64);
+        self.emit(MirInst::Binary {
+            dst: computed,
+            op: MirBinOp::FMul,
+            lhs: diff_f,
+            rhs: scale,
+        });
+        self.emit(MirInst::Copy {
+            dst: secs,
+            src: computed,
+        });
+        self.terminate(MirTerm::Jump(join_bb));
+
+        self.switch_to(join_bb);
+        secs
+    }
+
+    fn emit_time_duration_struct(&mut self, secs: LocalId) -> LocalId {
+        let len_loc = self.new_local(MirTy::I64);
+        self.emit(MirInst::ConstInt {
+            dst: len_loc,
+            val: 1,
+        });
+        let ptr = self.new_local(MirTy::Ptr);
+        self.emit(MirInst::RuntimeCall {
+            dst: Some(ptr),
+            symbol: "sci_tuple_new".into(),
+            args: vec![len_loc],
+            ret_ty: MirTy::Ptr,
+        });
+        self.emit_tuple_set(ptr, 0, secs, MirTy::F64);
+        ptr
+    }
+
+    fn try_lower_std_time_call(
+        &mut self,
+        sig: &LoweredFnSig,
+        args: &[CallArg],
+        override_ret: Option<&Ty>,
+    ) -> Option<Option<(LocalId, Ty)>> {
+        let find_arg = |name: &str, pos: usize| -> Option<&Expr> {
+            args.iter()
+                .find(|a| a.name.as_deref() == Some(name))
+                .map(|a| &a.value)
+                .or_else(|| args.get(pos).filter(|a| a.name.is_none()).map(|a| &a.value))
+        };
+
+        match sig.mir_name.as_str() {
+            "__pkg_time__measure" => {
+                let f_expr = find_arg("f", 0)?;
+                let expected_val_ty = match override_ret {
+                    Some(Ty::Tuple(ts)) => ts.first(),
+                    _ => None,
+                };
+                let t0 = self.emit_time_now_ns();
+                let val_opt = self.lower_thunk_arg(f_expr, expected_val_ty);
+                let secs = self.emit_time_elapsed_secs(t0);
+                let dur_ptr = self.emit_time_duration_struct(secs);
+
+                let len_loc = self.new_local(MirTy::I64);
+                self.emit(MirInst::ConstInt {
+                    dst: len_loc,
+                    val: 2,
+                });
+                let tup_ptr = self.new_local(MirTy::Ptr);
+                self.emit(MirInst::RuntimeCall {
+                    dst: Some(tup_ptr),
+                    symbol: "sci_tuple_new".into(),
+                    args: vec![len_loc],
+                    ret_ty: MirTy::Ptr,
+                });
+                let val_ty = if let Some((val_loc, vty)) = val_opt {
+                    let mty = self.locals[val_loc.0 as usize];
+                    self.emit_tuple_set(tup_ptr, 0, val_loc, mty);
+                    vty
+                } else {
+                    let z = self.new_local(MirTy::I64);
+                    self.emit(MirInst::ConstInt { dst: z, val: 0 });
+                    self.emit_tuple_set(tup_ptr, 0, z, MirTy::I64);
+                    Ty::Unit
+                };
+                self.emit_tuple_set(tup_ptr, 1, dur_ptr, MirTy::Ptr);
+
+                let ret_ty = override_ret
+                    .cloned()
+                    .filter(|t| *t != Ty::Error)
+                    .unwrap_or_else(|| Ty::Tuple(vec![val_ty, Ty::Struct("Duration".into())]));
+                Some(Some((tup_ptr, ret_ty)))
+            }
+            "__pkg_time__timed" => {
+                let label_expr = find_arg("label", 0)?;
+                let f_expr = find_arg("f", 1)?;
+                let (label_loc, _) = self.lower_expr(label_expr)?;
+                let t0 = self.emit_time_now_ns();
+                let val_opt = self.lower_thunk_arg(f_expr, override_ret);
+                let secs = self.emit_time_elapsed_secs(t0);
+                let fmt_ptr = self.new_local(MirTy::Ptr);
+                self.emit(MirInst::RuntimeCall {
+                    dst: Some(fmt_ptr),
+                    symbol: "sci_time_format_duration".into(),
+                    args: vec![secs],
+                    ret_ty: MirTy::Ptr,
+                });
+                let sep = self.emit_str_lit(": ");
+                self.emit(MirInst::RuntimeCall {
+                    dst: None,
+                    symbol: "sci_print_sci_str".into(),
+                    args: vec![label_loc],
+                    ret_ty: MirTy::Void,
+                });
+                self.emit(MirInst::RuntimeCall {
+                    dst: None,
+                    symbol: "sci_print_sci_str".into(),
+                    args: vec![sep],
+                    ret_ty: MirTy::Void,
+                });
+                self.emit(MirInst::RuntimeCall {
+                    dst: None,
+                    symbol: "sci_print_sci_str".into(),
+                    args: vec![fmt_ptr],
+                    ret_ty: MirTy::Void,
+                });
+                self.emit(MirInst::RuntimeCall {
+                    dst: None,
+                    symbol: "sci_print_newline".into(),
+                    args: Vec::new(),
+                    ret_ty: MirTy::Void,
+                });
+                Some(val_opt)
+            }
+            "__pkg_time__bench" => {
+                let f_expr = find_arg("f", 0)?;
+                let runs_loc = if let Some(re) = find_arg("runs", 1) {
+                    self.lower_expr(re)?.0
+                } else {
+                    let c = self.new_local(MirTy::I64);
+                    self.emit(MirInst::ConstInt { dst: c, val: 10 });
+                    c
+                };
+                let warmup_loc = if let Some(we) = find_arg("warmup", 2) {
+                    self.lower_expr(we)?.0
+                } else {
+                    let c = self.new_local(MirTy::I64);
+                    self.emit(MirInst::ConstInt { dst: c, val: 1 });
+                    c
+                };
+
+                // Warmup loop: for w in 0..warmup { f() }
+                let zero_i = self.new_local(MirTy::I64);
+                self.emit(MirInst::ConstInt {
+                    dst: zero_i,
+                    val: 0,
+                });
+                let one_i = self.new_local(MirTy::I64);
+                self.emit(MirInst::ConstInt { dst: one_i, val: 1 });
+                let w_idx = self.new_local(MirTy::I64);
+                self.emit(MirInst::Copy {
+                    dst: w_idx,
+                    src: zero_i,
+                });
+
+                let w_cond_bb = self.new_block();
+                let w_body_bb = self.new_block();
+                let w_done_bb = self.new_block();
+                self.terminate(MirTerm::Jump(w_cond_bb));
+
+                self.switch_to(w_cond_bb);
+                let w_lt = self.new_local(MirTy::Bool);
+                self.emit(MirInst::Binary {
+                    dst: w_lt,
+                    op: MirBinOp::ILt,
+                    lhs: w_idx,
+                    rhs: warmup_loc,
+                });
+                self.terminate(MirTerm::Branch {
+                    cond: w_lt,
+                    then_bb: w_body_bb,
+                    else_bb: w_done_bb,
+                });
+
+                self.switch_to(w_body_bb);
+                let _ = self.lower_thunk_arg(f_expr, None);
+                let w_next = self.new_local(MirTy::I64);
+                self.emit(MirInst::Binary {
+                    dst: w_next,
+                    op: MirBinOp::IAdd,
+                    lhs: w_idx,
+                    rhs: one_i,
+                });
+                self.emit(MirInst::Copy {
+                    dst: w_idx,
+                    src: w_next,
+                });
+                self.terminate(MirTerm::Jump(w_cond_bb));
+
+                // Timed loop: clamp n = max(runs, 0), push each elapsed secs into `samples`
+                self.switch_to(w_done_bb);
+                let n_runs = self.new_local(MirTy::I64);
+                self.emit(MirInst::Copy {
+                    dst: n_runs,
+                    src: zero_i,
+                });
+                let runs_pos = self.new_local(MirTy::Bool);
+                self.emit(MirInst::Binary {
+                    dst: runs_pos,
+                    op: MirBinOp::IGt,
+                    lhs: runs_loc,
+                    rhs: zero_i,
+                });
+                let set_n_bb = self.new_block();
+                let alloc_bb = self.new_block();
+                self.terminate(MirTerm::Branch {
+                    cond: runs_pos,
+                    then_bb: set_n_bb,
+                    else_bb: alloc_bb,
+                });
+                self.switch_to(set_n_bb);
+                self.emit(MirInst::Copy {
+                    dst: n_runs,
+                    src: runs_loc,
+                });
+                self.terminate(MirTerm::Jump(alloc_bb));
+
+                self.switch_to(alloc_bb);
+                let samples = self.new_local(MirTy::Ptr);
+                self.emit(MirInst::RuntimeCall {
+                    dst: Some(samples),
+                    symbol: "sci_vec_new".into(),
+                    args: vec![zero_i],
+                    ret_ty: MirTy::Ptr,
+                });
+                let r_idx = self.new_local(MirTy::I64);
+                self.emit(MirInst::Copy {
+                    dst: r_idx,
+                    src: zero_i,
+                });
+
+                let r_cond_bb = self.new_block();
+                let r_body_bb = self.new_block();
+                let r_done_bb = self.new_block();
+                self.terminate(MirTerm::Jump(r_cond_bb));
+
+                self.switch_to(r_cond_bb);
+                let r_lt = self.new_local(MirTy::Bool);
+                self.emit(MirInst::Binary {
+                    dst: r_lt,
+                    op: MirBinOp::ILt,
+                    lhs: r_idx,
+                    rhs: n_runs,
+                });
+                self.terminate(MirTerm::Branch {
+                    cond: r_lt,
+                    then_bb: r_body_bb,
+                    else_bb: r_done_bb,
+                });
+
+                self.switch_to(r_body_bb);
+                let t0 = self.emit_time_now_ns();
+                let _ = self.lower_thunk_arg(f_expr, None);
+                let dt_secs = self.emit_time_elapsed_secs(t0);
+                self.emit(MirInst::RuntimeCall {
+                    dst: None,
+                    symbol: "sci_vec_push".into(),
+                    args: vec![samples, dt_secs],
+                    ret_ty: MirTy::Void,
+                });
+                let r_next = self.new_local(MirTy::I64);
+                self.emit(MirInst::Binary {
+                    dst: r_next,
+                    op: MirBinOp::IAdd,
+                    lhs: r_idx,
+                    rhs: one_i,
+                });
+                self.emit(MirInst::Copy {
+                    dst: r_idx,
+                    src: r_next,
+                });
+                self.terminate(MirTerm::Jump(r_cond_bb));
+
+                self.switch_to(r_done_bb);
+                let min_loc = self.new_local(MirTy::F64);
+                self.emit(MirInst::RuntimeCall {
+                    dst: Some(min_loc),
+                    symbol: "sci_time_samples_min".into(),
+                    args: vec![samples],
+                    ret_ty: MirTy::F64,
+                });
+                let max_loc = self.new_local(MirTy::F64);
+                self.emit(MirInst::RuntimeCall {
+                    dst: Some(max_loc),
+                    symbol: "sci_time_samples_max".into(),
+                    args: vec![samples],
+                    ret_ty: MirTy::F64,
+                });
+                let mean_loc = self.new_local(MirTy::F64);
+                self.emit(MirInst::RuntimeCall {
+                    dst: Some(mean_loc),
+                    symbol: "sci_time_samples_mean".into(),
+                    args: vec![samples],
+                    ret_ty: MirTy::F64,
+                });
+                let median_loc = self.new_local(MirTy::F64);
+                self.emit(MirInst::RuntimeCall {
+                    dst: Some(median_loc),
+                    symbol: "sci_time_samples_median".into(),
+                    args: vec![samples],
+                    ret_ty: MirTy::F64,
+                });
+                let std_loc = self.new_local(MirTy::F64);
+                self.emit(MirInst::RuntimeCall {
+                    dst: Some(std_loc),
+                    symbol: "sci_time_samples_std".into(),
+                    args: vec![samples],
+                    ret_ty: MirTy::F64,
+                });
+
+                let len_loc = self.new_local(MirTy::I64);
+                self.emit(MirInst::ConstInt {
+                    dst: len_loc,
+                    val: 6,
+                });
+                let bench_ptr = self.new_local(MirTy::Ptr);
+                self.emit(MirInst::RuntimeCall {
+                    dst: Some(bench_ptr),
+                    symbol: "sci_tuple_new".into(),
+                    args: vec![len_loc],
+                    ret_ty: MirTy::Ptr,
+                });
+                self.emit_tuple_set(bench_ptr, 0, n_runs, MirTy::I64);
+                self.emit_tuple_set(bench_ptr, 1, min_loc, MirTy::F64);
+                self.emit_tuple_set(bench_ptr, 2, max_loc, MirTy::F64);
+                self.emit_tuple_set(bench_ptr, 3, mean_loc, MirTy::F64);
+                self.emit_tuple_set(bench_ptr, 4, median_loc, MirTy::F64);
+                self.emit_tuple_set(bench_ptr, 5, std_loc, MirTy::F64);
+                Some(Some((bench_ptr, Ty::Struct("BenchResult".into()))))
+            }
+            _ => None,
         }
     }
 
