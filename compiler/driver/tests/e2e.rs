@@ -2912,6 +2912,122 @@ fn run_tests() -> float {
 }
 
 #[test]
+fn std_optimization_check_gradients_e2e() {
+    let src = r#"
+use std.ad
+use std.optimization
+use std.optimization.{Eval, GradCheckOptions, Problem}
+
+fn coupled_nonlinear(x: Vec<float, ?>) -> Eval {
+    let x0 = x[0]
+    let x1 = x[1]
+    Eval {
+        fun: sin(x0 * x1) + x0 * x0 * exp(x1),
+        ineq: [x0 * x0 + x1 * x1 - 4.0, x0 - 2.0 * x1],
+        eq: [x0 * x1 - 1.0],
+    }
+}
+
+fn manual_wrong_grad(x: Vec<float, ?>) -> Eval {
+    Eval {
+        fun: x[0] * x[0] + 3.0 * x[1] * x[1],
+        grad: Some([2.0 * x[0], -6.0 * x[1]]),
+    }
+}
+
+fn manual_wrong_ineq_jac(x: Vec<float, ?>) -> Eval {
+    Eval {
+        fun: x[0] + x[1],
+        grad: Some([1.0, 1.0]),
+        ineq: [x[0] * x[1]],
+        ineq_jac: Some([[x[1] + 1.0, x[0]]]),
+    }
+}
+
+fn manual_no_grads(x: Vec<float, ?>) -> Eval {
+    Eval {
+        fun: x[0] * x[0] + x[1] * x[1],
+    }
+}
+
+fn run_tests() -> float {
+    // 1. AD-differentiated coupled nonlinear problem passes with tiny error
+    let p_ad = Problem.new(ad.value_and_grad(coupled_nonlinear))
+    let r1 = optimization.check_gradients(p_ad, [1.2, -0.4])
+    assert r1.passed, "AD gradient check should pass"
+    assert r1.max_abs_err < 1e-6, "AD max_abs_err too large"
+    assert r1.max_rel_err < 1e-6, "AD max_rel_err too large"
+    assert r1.nfev == 5, "central FD on 2D problem should use 5 evals"
+    assert r1.grad_analytical.len() == 2 && r1.grad_fd.len() == 2, "grad length mismatch"
+    assert r1.ineq_jac_analytical.len() == 2 && r1.ineq_jac_fd.len() == 2, "ineq_jac rows mismatch"
+    assert r1.eq_jac_analytical.len() == 1 && r1.eq_jac_fd.len() == 1, "eq_jac rows mismatch"
+    assert abs(r1.ineq_jac_analytical[0][0] - r1.ineq_jac_fd[0][0]) < 1e-6, "ineq_jac[0][0] mismatch"
+    assert abs(r1.eq_jac_analytical[0][1] - r1.eq_jac_fd[0][1]) < 1e-6, "eq_jac[0][1] mismatch"
+
+    // 2. Bound corners use one-sided FD without stepping outside bounds
+    let r2 = optimization.check_gradients(
+        p_ad,
+        [0.0, 2.0],
+        bounds: [(0.0, 2.0), (0.0, 2.0)],
+    )
+    assert r2.passed, "corner gradient check should pass"
+    assert r2.nfev == 3, "both corners should use one-sided FD (3 evals)"
+
+    // 3. Partial fixed variable (lb == ub) is skipped cleanly
+    let r3 = optimization.check_gradients(
+        p_ad,
+        [1.0, 0.5],
+        bounds: [(1.0, 1.0), (0.0, 2.0)],
+    )
+    assert r3.passed, "partial fixed variable check should pass"
+    assert r3.nfev == 3, "only free variable should be perturbed"
+
+    // 4. Wrong objective gradient fails
+    let r4 = optimization.check_gradients(Problem.new(manual_wrong_grad), [1.0, 2.0])
+    assert !r4.passed, "wrong obj grad must fail"
+    assert r4.max_abs_err > 20.0, "wrong obj grad error magnitude mismatch"
+
+    // 5. Wrong constraint Jacobian fails
+    let r5 = optimization.check_gradients(Problem.new(manual_wrong_ineq_jac), [2.0, 3.0])
+    assert !r5.passed, "wrong ineq_jac must fail"
+    assert abs(r5.max_abs_err - 1.0) < 1e-3, "wrong ineq_jac error magnitude mismatch"
+
+    // 6. Problem with no analytical gradients fails (not vacuously passing)
+    let r6 = optimization.check_gradients(Problem.new(manual_no_grads), [1.0, 2.0])
+    assert !r6.passed, "problem with no analytical gradients must fail"
+
+    // 7. Out-of-bounds evaluation point fails cleanly
+    let r7 = optimization.check_gradients(
+        p_ad,
+        [5.0, 0.5],
+        bounds: [(0.0, 2.0), (0.0, 2.0)],
+    )
+    assert !r7.passed, "out-of-bounds x must fail"
+
+    // 8. Custom tight options fail when fd_step is huge
+    let r8 = optimization.check_gradients(
+        p_ad,
+        [1.2, -0.4],
+        options: GradCheckOptions { fd_step: 1e-1, atol: 1e-10, rtol: 1e-10 },
+    )
+    assert !r8.passed, "huge fd_step with tight tolerance must fail"
+
+    0.0
+}
+"#;
+    let jit = compile_to_jit("std_optimization_check_gradients.sci", src)
+        .expect("std.optimization check_gradients e2e should compile");
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    let res = jit.call_f64("run_tests").unwrap();
+    assert_eq!(res, 0.0);
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "std.optimization check_gradients execution must have zero RC leaks"
+    );
+}
+
+#[test]
 fn vectorized_ad_single_execution_proof_all_ops_edge_cases_and_zero_leaks() {
     let src = r#"
 use std.ad

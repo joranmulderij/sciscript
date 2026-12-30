@@ -43,7 +43,7 @@ fn build_model(x: Vec<float, ?>) -> Model<BeamElementCollection> {
             Node.new(1.0, 0.0, fy: -500.0, label: "tip"),
         ],
         elements: [
-            Element.by_labels("root", "tip", beam, nbeams: 10),
+            Element.by_labels("root", "tip", beam, nbeams: 20),
         ],
     }
 }
@@ -53,7 +53,7 @@ fn solve(m: Model<BeamElementCollection>) -> SolverOutput<BeamElementCollection>
     let options = SolverOptions {
         max_iterations: 15,
         tolerance: 1.0e-9,
-        load_steps: 5,
+        load_steps: 1,
         silent: true,
     }
     let result = fem.solve(options)
@@ -67,14 +67,13 @@ fn evaluate(x: Vec<float, ?>) -> Eval {
     let model = build_model(x)
     let mass = model.mass()
 
-    let start = time.Instant.now()
+    // let start = time.Instant.now()
     let output = solve(model)
-    print('Model solve took ', start.elapsed().ms(), ' ms')
+    // print('Model solve took ', start.elapsed().ms(), ' ms')
 
     let final_step = output.last_step()
     let tip_y = final_step.get_node_by_label("tip").y
     let root_stress = final_step.elements[0].get_stress_at(0.0)
-    print(tip_y)
     Eval {
         fun: mass,
         ineq: [
@@ -87,13 +86,21 @@ fn evaluate(x: Vec<float, ?>) -> Eval {
 
 fn main() {
     let x0 = [25.0, 25.0]
+    let bounds = [(12.0, 100.0), (12.0, 100.0)]
+    let problem = Problem.new(ad.value_and_grad(evaluate)) // With analytical gradients
+    let problem = Problem.new(evaluate) // No analytical gradients
     let init_mass = build_model(x0).mass()
+
+    let grad_check = opt.check_gradients(problem, x0, bounds: bounds)
+    print("=== Gradient Check (AD vs Finite Difference) ===")
+    print("${grad_check.message}")
+    assert grad_check.passed, "Gradient check failed: ${grad_check.message}"
 
     let start = time.Instant.now()
     let res = opt.slsqp_problem(
-        Problem.new(ad.value_and_grad(evaluate)),
+        problem,
         x0,
-        bounds: [(12.0, 100.0), (12.0, 100.0)],
+        bounds: bounds,
         options: opt.SlsqpOptions {
             ftol: 1.0e-8,
             xtol: 1.0e-8,

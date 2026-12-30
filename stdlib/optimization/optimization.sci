@@ -200,3 +200,78 @@ pub fn slsqp_problem(
         options.fd_step,
     )
 }
+
+/// Configuration options for `optimization.check_gradients`.
+pub struct GradCheckOptions {
+    /// Base step size for bound-respecting finite differences (`h_i = fd_step * (1 + |x_i|)`).
+    pub fd_step: float = 1e-6
+    /// Absolute error tolerance in `|analytical - fd| <= atol + rtol * max(|analytical|, |fd|)`.
+    pub atol: float = 1e-5
+    /// Relative error tolerance in `|analytical - fd| <= atol + rtol * max(|analytical|, |fd|)`.
+    pub rtol: float = 1e-4
+}
+
+/// Result returned by `optimization.check_gradients`.
+@drop("sci_opt_grad_check_free")
+pub extern type GradCheckResult {
+    /// `true` if every checked analytical derivative matches finite differences within tolerance.
+    @get("sci_opt_gc_passed")
+    pub passed: bool,
+    /// Maximum absolute error `|analytical - fd|` across all checked entries.
+    @get("sci_opt_gc_max_abs_err")
+    pub max_abs_err: float,
+    /// Maximum relative error `|analytical - fd| / max(|analytical|, |fd|, 1e-12)` across all checked entries.
+    @get("sci_opt_gc_max_rel_err")
+    pub max_rel_err: float,
+    /// Analytical objective gradient `df/dx` (empty if `Eval.grad` was `None`).
+    @get("sci_opt_gc_grad_analytical")
+    pub grad_analytical: Vec<float, ?>,
+    /// Finite-difference objective gradient `df/dx` (empty if `Eval.grad` was `None`).
+    @get("sci_opt_gc_grad_fd")
+    pub grad_fd: Vec<float, ?>,
+    /// Analytical inequality constraint Jacobian (`m_ineq` rows; empty if `Eval.ineq_jac` was `None`).
+    @get("sci_opt_gc_ineq_jac_analytical")
+    pub ineq_jac_analytical: Vec<Vec<float, ?>, ?>,
+    /// Finite-difference inequality constraint Jacobian (`m_ineq` rows; empty if `Eval.ineq_jac` was `None`).
+    @get("sci_opt_gc_ineq_jac_fd")
+    pub ineq_jac_fd: Vec<Vec<float, ?>, ?>,
+    /// Analytical equality constraint Jacobian (`m_eq` rows; empty if `Eval.eq_jac` was `None`).
+    @get("sci_opt_gc_eq_jac_analytical")
+    pub eq_jac_analytical: Vec<Vec<float, ?>, ?>,
+    /// Finite-difference equality constraint Jacobian (`m_eq` rows; empty if `Eval.eq_jac` was `None`).
+    @get("sci_opt_gc_eq_jac_fd")
+    pub eq_jac_fd: Vec<Vec<float, ?>, ?>,
+    /// Total number of `problem.eval` evaluations performed.
+    @get("sci_opt_gc_nfev")
+    pub nfev: int,
+    /// Human-readable summary or failure diagnostic.
+    @get("sci_opt_gc_message")
+    pub message: str,
+}
+
+extern "C" fn sci_opt_check_gradients(
+    eval: fn(Vec<float, ?>) -> Eval,
+    x: Vec<float, ?>,
+    bounds: Vec<(float, float), ?>,
+    fd_step: float,
+    atol: float,
+    rtol: float,
+) -> GradCheckResult
+
+/// Verifies analytical derivatives (`grad`, `ineq_jac`, `eq_jac`) returned by `problem.eval(x)`
+/// against bound-respecting finite differences at `x`.
+pub fn check_gradients(
+    problem: Problem,
+    x: Vec<float, ?>,
+    bounds: Vec<(float, float), ?> = [],
+    options: GradCheckOptions = GradCheckOptions {},
+) -> GradCheckResult {
+    sci_opt_check_gradients(
+        problem.eval,
+        x,
+        bounds,
+        options.fd_step,
+        options.atol,
+        options.rtol,
+    )
+}

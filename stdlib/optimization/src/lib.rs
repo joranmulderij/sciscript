@@ -1514,5 +1514,733 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("sci_opt_res_iterations", sci_opt_res_iterations as *const u8),
         ("sci_opt_res_nfev", sci_opt_res_nfev as *const u8),
         ("sci_opt_res_message", sci_opt_res_message as *const u8),
+        (
+            "sci_opt_check_gradients",
+            sci_opt_check_gradients as *const u8,
+        ),
+        (
+            "sci_opt_grad_check_free",
+            sci_opt_grad_check_free as *const u8,
+        ),
+        ("sci_opt_gc_passed", sci_opt_gc_passed as *const u8),
+        (
+            "sci_opt_gc_max_abs_err",
+            sci_opt_gc_max_abs_err as *const u8,
+        ),
+        (
+            "sci_opt_gc_max_rel_err",
+            sci_opt_gc_max_rel_err as *const u8,
+        ),
+        (
+            "sci_opt_gc_grad_analytical",
+            sci_opt_gc_grad_analytical as *const u8,
+        ),
+        ("sci_opt_gc_grad_fd", sci_opt_gc_grad_fd as *const u8),
+        (
+            "sci_opt_gc_ineq_jac_analytical",
+            sci_opt_gc_ineq_jac_analytical as *const u8,
+        ),
+        (
+            "sci_opt_gc_ineq_jac_fd",
+            sci_opt_gc_ineq_jac_fd as *const u8,
+        ),
+        (
+            "sci_opt_gc_eq_jac_analytical",
+            sci_opt_gc_eq_jac_analytical as *const u8,
+        ),
+        ("sci_opt_gc_eq_jac_fd", sci_opt_gc_eq_jac_fd as *const u8),
+        ("sci_opt_gc_nfev", sci_opt_gc_nfev as *const u8),
+        ("sci_opt_gc_message", sci_opt_gc_message as *const u8),
     ]
+}
+
+// ============================================================================
+// Analytical vs. Finite-Difference Gradient Checker (`optimization.check_gradients`)
+// ============================================================================
+
+/// Configuration for [`check_problem_gradients`].
+#[derive(Clone, Debug)]
+pub struct GradCheckConfig {
+    pub fd_step: f64,
+    pub atol: f64,
+    pub rtol: f64,
+}
+
+impl Default for GradCheckConfig {
+    fn default() -> Self {
+        Self {
+            fd_step: 1e-6,
+            atol: 1e-5,
+            rtol: 1e-4,
+        }
+    }
+}
+
+/// Result returned by [`check_problem_gradients`] and exposed to SciScript as `GradCheckResult`.
+#[derive(Clone, Debug)]
+pub struct GradCheckResult {
+    pub passed: bool,
+    pub max_abs_err: f64,
+    pub max_rel_err: f64,
+    pub grad_analytical: Vec<f64>,
+    pub grad_fd: Vec<f64>,
+    pub ineq_jac_analytical: Vec<Vec<f64>>,
+    pub ineq_jac_fd: Vec<Vec<f64>>,
+    pub eq_jac_analytical: Vec<Vec<f64>>,
+    pub eq_jac_fd: Vec<Vec<f64>>,
+    pub nfev: i64,
+    pub message: String,
+}
+
+impl GradCheckResult {
+    fn failure(nfev: i64, msg: impl Into<String>) -> Self {
+        Self {
+            passed: false,
+            max_abs_err: f64::NAN,
+            max_rel_err: f64::NAN,
+            grad_analytical: Vec::new(),
+            grad_fd: Vec::new(),
+            ineq_jac_analytical: Vec::new(),
+            ineq_jac_fd: Vec::new(),
+            eq_jac_analytical: Vec::new(),
+            eq_jac_fd: Vec::new(),
+            nfev,
+            message: msg.into(),
+        }
+    }
+}
+
+/// Compares all analytical derivatives (`grad`, `ineq_jac`, `eq_jac`) returned by `eval(x)`
+/// against bound-respecting finite differences at `x`.
+pub fn check_problem_gradients<E>(
+    eval: E,
+    x: &[f64],
+    bounds: Option<&[(f64, f64)]>,
+    cfg: GradCheckConfig,
+) -> GradCheckResult
+where
+    E: Fn(&[f64]) -> Result<EvalData, String>,
+{
+    let n = x.len();
+    if n == 0 {
+        return GradCheckResult::failure(0, "evaluation point x must not be empty");
+    }
+    for (i, &v) in x.iter().enumerate() {
+        if !v.is_finite() {
+            return GradCheckResult::failure(
+                0,
+                format!("evaluation point x[{i}] is not finite ({v})"),
+            );
+        }
+    }
+    if !cfg.fd_step.is_finite() || cfg.fd_step <= 0.0 {
+        return GradCheckResult::failure(
+            0,
+            format!("fd_step must be positive and finite, got {}", cfg.fd_step),
+        );
+    }
+    if !cfg.atol.is_finite() || cfg.atol < 0.0 {
+        return GradCheckResult::failure(
+            0,
+            format!("atol must be non-negative and finite, got {}", cfg.atol),
+        );
+    }
+    if !cfg.rtol.is_finite() || cfg.rtol < 0.0 {
+        return GradCheckResult::failure(
+            0,
+            format!("rtol must be non-negative and finite, got {}", cfg.rtol),
+        );
+    }
+
+    let eff_bounds: Vec<(f64, f64)> = match bounds {
+        Some(bs) if !bs.is_empty() => {
+            if bs.len() != n {
+                return GradCheckResult::failure(
+                    0,
+                    format!(
+                        "bounds length ({}) does not match x length ({n})",
+                        bs.len()
+                    ),
+                );
+            }
+            for (i, &(lb, ub)) in bs.iter().enumerate() {
+                if lb.is_nan() || ub.is_nan() {
+                    return GradCheckResult::failure(0, format!("bounds[{i}] contains NaN"));
+                }
+                if lb > ub {
+                    return GradCheckResult::failure(
+                        0,
+                        format!("invalid bounds at index {i}: lower ({lb}) > upper ({ub})"),
+                    );
+                }
+                if x[i] < lb || x[i] > ub {
+                    return GradCheckResult::failure(
+                        0,
+                        format!(
+                            "evaluation point x[{i}] = {} is outside bounds [{lb}, {ub}]",
+                            x[i]
+                        ),
+                    );
+                }
+            }
+            bs.to_vec()
+        }
+        _ => vec![(f64::NEG_INFINITY, f64::INFINITY); n],
+    };
+
+    let fixed: Vec<bool> = eff_bounds.iter().map(|&(lb, ub)| lb == ub).collect();
+    if fixed.iter().all(|&is_fixed| is_fixed) {
+        return GradCheckResult::failure(
+            0,
+            "all variables are fixed (lb == ub); cannot compute finite differences",
+        );
+    }
+
+    let base = match eval(x) {
+        Ok(e) => e,
+        Err(msg) => return GradCheckResult::failure(1, msg),
+    };
+    let mut nfev: i64 = 1;
+
+    let m_ineq = base.ineq.len();
+    let m_eq = base.eq.len();
+
+    let check_obj = base.grad.is_some();
+    let check_ineq = m_ineq > 0 && base.ineq_jac.is_some();
+    let check_eq = m_eq > 0 && base.eq_jac.is_some();
+
+    // Validate shapes even when m_ineq == 0 or m_eq == 0 if a Jacobian was explicitly provided.
+    if let Some(ref g) = base.grad {
+        if g.len() != n {
+            return GradCheckResult::failure(
+                nfev,
+                format!(
+                    "objective gradient returned length {}, expected {n}",
+                    g.len()
+                ),
+            );
+        }
+    }
+    if let Some(ref jac) = base.ineq_jac {
+        if jac.len() != m_ineq {
+            return GradCheckResult::failure(
+                nfev,
+                format!(
+                    "ineq_jac returned {} rows, expected {m_ineq}",
+                    jac.len()
+                ),
+            );
+        }
+        for (k, row) in jac.iter().enumerate() {
+            if row.len() != n {
+                return GradCheckResult::failure(
+                    nfev,
+                    format!(
+                        "ineq_jac[{k}] returned length {}, expected {n}",
+                        row.len()
+                    ),
+                );
+            }
+        }
+    }
+    if let Some(ref jac) = base.eq_jac {
+        if jac.len() != m_eq {
+            return GradCheckResult::failure(
+                nfev,
+                format!("eq_jac returned {} rows, expected {m_eq}", jac.len()),
+            );
+        }
+        for (k, row) in jac.iter().enumerate() {
+            if row.len() != n {
+                return GradCheckResult::failure(
+                    nfev,
+                    format!("eq_jac[{k}] returned length {}, expected {n}", row.len()),
+                );
+            }
+        }
+    }
+
+    if !check_obj && !check_ineq && !check_eq {
+        return GradCheckResult::failure(nfev, "no analytical gradients provided in Eval");
+    }
+
+    // Validate finiteness of base primal outputs that we will differentiate.
+    if check_obj && !base.fun.is_finite() {
+        return GradCheckResult::failure(
+            nfev,
+            format!("base objective value is not finite ({})", base.fun),
+        );
+    }
+    if check_ineq {
+        for (k, &v) in base.ineq.iter().enumerate() {
+            if !v.is_finite() {
+                return GradCheckResult::failure(
+                    nfev,
+                    format!("base inequality constraint ineq[{k}] is not finite ({v})"),
+                );
+            }
+        }
+    }
+    if check_eq {
+        for (k, &v) in base.eq.iter().enumerate() {
+            if !v.is_finite() {
+                return GradCheckResult::failure(
+                    nfev,
+                    format!("base equality constraint eq[{k}] is not finite ({v})"),
+                );
+            }
+        }
+    }
+
+    // Compute bound-respecting finite differences in one pass over coordinates.
+    let mut grad_fd = if check_obj { vec![0.0; n] } else { Vec::new() };
+    let mut ineq_jac_fd = if check_ineq {
+        vec![vec![0.0; n]; m_ineq]
+    } else {
+        Vec::new()
+    };
+    let mut eq_jac_fd = if check_eq {
+        vec![vec![0.0; n]; m_eq]
+    } else {
+        Vec::new()
+    };
+
+    let mut x_pert = x.to_vec();
+    for i in 0..n {
+        if fixed[i] {
+            continue;
+        }
+        let (lb, ub) = eff_bounds[i];
+        let span = ub - lb;
+        let mut h = cfg.fd_step * (1.0 + x[i].abs());
+        if span.is_finite() && h > 0.25 * span {
+            h = 0.25 * span;
+        }
+
+        let can_plus = !ub.is_finite() || x[i] + h <= ub;
+        let can_minus = !lb.is_finite() || x[i] - h >= lb;
+
+        let mut eval_pert = |xp: &[f64]| -> Result<EvalData, String> {
+            nfev += 1;
+            let e = eval(xp)?;
+            if e.ineq.len() != m_ineq {
+                return Err(format!(
+                    "perturbed eval returned {} inequality constraints, expected {m_ineq}",
+                    e.ineq.len()
+                ));
+            }
+            if e.eq.len() != m_eq {
+                return Err(format!(
+                    "perturbed eval returned {} equality constraints, expected {m_eq}",
+                    e.eq.len()
+                ));
+            }
+            if check_obj && !e.fun.is_finite() {
+                return Err(format!(
+                    "perturbed objective value at coordinate {i} is not finite ({})",
+                    e.fun
+                ));
+            }
+            if check_ineq {
+                for (k, &v) in e.ineq.iter().enumerate() {
+                    if !v.is_finite() {
+                        return Err(format!(
+                            "perturbed ineq[{k}] at coordinate {i} is not finite ({v})"
+                        ));
+                    }
+                }
+            }
+            if check_eq {
+                for (k, &v) in e.eq.iter().enumerate() {
+                    if !v.is_finite() {
+                        return Err(format!(
+                            "perturbed eq[{k}] at coordinate {i} is not finite ({v})"
+                        ));
+                    }
+                }
+            }
+            Ok(e)
+        };
+
+        if can_plus && can_minus {
+            let x_plus = x[i] + h;
+            let x_minus = x[i] - h;
+            let dx = x_plus - x_minus;
+            if dx <= 0.0 || !dx.is_finite() {
+                return GradCheckResult::failure(
+                    nfev,
+                    format!("finite-difference step underflowed at coordinate {i}"),
+                );
+            }
+            x_pert[i] = x_plus;
+            let ep = match eval_pert(&x_pert) {
+                Ok(e) => e,
+                Err(msg) => return GradCheckResult::failure(nfev, msg),
+            };
+            x_pert[i] = x_minus;
+            let em = match eval_pert(&x_pert) {
+                Ok(e) => e,
+                Err(msg) => return GradCheckResult::failure(nfev, msg),
+            };
+            x_pert[i] = x[i];
+
+            if check_obj {
+                grad_fd[i] = (ep.fun - em.fun) / dx;
+            }
+            if check_ineq {
+                for k in 0..m_ineq {
+                    ineq_jac_fd[k][i] = (ep.ineq[k] - em.ineq[k]) / dx;
+                }
+            }
+            if check_eq {
+                for k in 0..m_eq {
+                    eq_jac_fd[k][i] = (ep.eq[k] - em.eq[k]) / dx;
+                }
+            }
+        } else if can_plus {
+            let x_plus = x[i] + h;
+            let dx = x_plus - x[i];
+            if dx <= 0.0 || !dx.is_finite() {
+                return GradCheckResult::failure(
+                    nfev,
+                    format!("finite-difference step underflowed at coordinate {i}"),
+                );
+            }
+            x_pert[i] = x_plus;
+            let ep = match eval_pert(&x_pert) {
+                Ok(e) => e,
+                Err(msg) => return GradCheckResult::failure(nfev, msg),
+            };
+            x_pert[i] = x[i];
+
+            if check_obj {
+                grad_fd[i] = (ep.fun - base.fun) / dx;
+            }
+            if check_ineq {
+                for k in 0..m_ineq {
+                    ineq_jac_fd[k][i] = (ep.ineq[k] - base.ineq[k]) / dx;
+                }
+            }
+            if check_eq {
+                for k in 0..m_eq {
+                    eq_jac_fd[k][i] = (ep.eq[k] - base.eq[k]) / dx;
+                }
+            }
+        } else if can_minus {
+            let x_minus = x[i] - h;
+            let dx = x[i] - x_minus;
+            if dx <= 0.0 || !dx.is_finite() {
+                return GradCheckResult::failure(
+                    nfev,
+                    format!("finite-difference step underflowed at coordinate {i}"),
+                );
+            }
+            x_pert[i] = x_minus;
+            let em = match eval_pert(&x_pert) {
+                Ok(e) => e,
+                Err(msg) => return GradCheckResult::failure(nfev, msg),
+            };
+            x_pert[i] = x[i];
+
+            if check_obj {
+                grad_fd[i] = (base.fun - em.fun) / dx;
+            }
+            if check_ineq {
+                for k in 0..m_ineq {
+                    ineq_jac_fd[k][i] = (base.ineq[k] - em.ineq[k]) / dx;
+                }
+            }
+            if check_eq {
+                for k in 0..m_eq {
+                    eq_jac_fd[k][i] = (base.eq[k] - em.eq[k]) / dx;
+                }
+            }
+        }
+    }
+
+    let grad_analytical = if check_obj {
+        base.grad.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let ineq_jac_analytical = if check_ineq {
+        base.ineq_jac.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let eq_jac_analytical = if check_eq {
+        base.eq_jac.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    // Compare every non-fixed analytical entry against its FD counterpart.
+    let mut total_checked: usize = 0;
+    let mut failed_count: usize = 0;
+    let mut max_abs_err: f64 = 0.0;
+    let mut max_rel_err: f64 = 0.0;
+    let mut worst_score: f64 = -1.0;
+    let mut worst_desc = String::new();
+    let mut non_finite_desc: Option<String> = None;
+
+    let mut compare_entry = |label: String, a: f64, b: f64| {
+        total_checked += 1;
+        if !a.is_finite() || !b.is_finite() {
+            failed_count += 1;
+            max_abs_err = f64::INFINITY;
+            max_rel_err = f64::INFINITY;
+            if non_finite_desc.is_none() {
+                non_finite_desc = Some(format!(
+                    "non-finite derivative at {label} (analytical={a}, fd={b})"
+                ));
+            }
+            return;
+        }
+        let abs_err = (a - b).abs();
+        let scale = a.abs().max(b.abs());
+        let rel_err = if abs_err == 0.0 {
+            0.0
+        } else {
+            abs_err / scale.max(1e-12)
+        };
+        if abs_err > max_abs_err {
+            max_abs_err = abs_err;
+        }
+        if rel_err > max_rel_err {
+            max_rel_err = rel_err;
+        }
+        let tol = cfg.atol + cfg.rtol * scale;
+        let ratio = if tol > 0.0 {
+            abs_err / tol
+        } else if abs_err > 0.0 {
+            f64::INFINITY
+        } else {
+            0.0
+        };
+        if abs_err > tol {
+            failed_count += 1;
+        }
+        if ratio > worst_score {
+            worst_score = ratio;
+            worst_desc = format!(
+                "{label} (analytical={a:.6e}, fd={b:.6e}, abs_err={abs_err:.3e}, rel_err={rel_err:.3e})"
+            );
+        }
+    };
+
+    if check_obj {
+        for i in 0..n {
+            if !fixed[i] {
+                compare_entry(format!("grad[{i}]"), grad_analytical[i], grad_fd[i]);
+            }
+        }
+    }
+    if check_ineq {
+        for k in 0..m_ineq {
+            for i in 0..n {
+                if !fixed[i] {
+                    compare_entry(
+                        format!("ineq_jac[{k}][{i}]"),
+                        ineq_jac_analytical[k][i],
+                        ineq_jac_fd[k][i],
+                    );
+                }
+            }
+        }
+    }
+    if check_eq {
+        for k in 0..m_eq {
+            for i in 0..n {
+                if !fixed[i] {
+                    compare_entry(
+                        format!("eq_jac[{k}][{i}]"),
+                        eq_jac_analytical[k][i],
+                        eq_jac_fd[k][i],
+                    );
+                }
+            }
+        }
+    }
+
+    let passed = failed_count == 0;
+    let message = if let Some(nf) = non_finite_desc {
+        format!("gradient check failed: {nf}")
+    } else if passed {
+        format!(
+            "gradient check passed ({total_checked} entries, max_abs_err={max_abs_err:.3e}, max_rel_err={max_rel_err:.3e})"
+        )
+    } else {
+        format!(
+            "gradient check failed: {failed_count}/{total_checked} entries exceeded tolerance (atol={:.1e}, rtol={:.1e}); worst at {worst_desc}",
+            cfg.atol, cfg.rtol
+        )
+    };
+
+    GradCheckResult {
+        passed,
+        max_abs_err,
+        max_rel_err,
+        grad_analytical,
+        grad_fd,
+        ineq_jac_analytical,
+        ineq_jac_fd,
+        eq_jac_analytical,
+        eq_jac_fd,
+        nfev,
+        message,
+    }
+}
+
+fn jac_to_sci_obj_vec(rows: &[Vec<f64>]) -> *mut SciObjVec {
+    let out = sci_obj_vec_new(rows.len() as i64, 1);
+    for (i, row) in rows.iter().enumerate() {
+        let rv = SciVec::from_vec(row.clone());
+        sci_obj_vec_set(out, i as i64, rv as *mut u8);
+        sci_release(rv as *mut u8);
+    }
+    out
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn sci_opt_check_gradients(
+    eval: EvalFn,
+    x_ptr: *mut SciVec,
+    bounds_ptr: *mut SciObjVec,
+    fd_step: f64,
+    atol: f64,
+    rtol: f64,
+) -> *mut GradCheckResult {
+    if x_ptr.is_null() {
+        return Box::into_raw(Box::new(GradCheckResult::failure(
+            0,
+            "null evaluation point vector `x` in `optimization.check_gradients`",
+        )));
+    }
+    let x = unsafe { (*x_ptr).as_slice() };
+
+    let bounds = match unsafe { extract_bounds(bounds_ptr) } {
+        Ok(b) => b,
+        Err(msg) => return Box::into_raw(Box::new(GradCheckResult::failure(0, msg))),
+    };
+
+    let bounds_opt = if bounds.is_empty() {
+        None
+    } else {
+        Some(bounds.as_slice())
+    };
+
+    let cfg = GradCheckConfig {
+        fd_step,
+        atol,
+        rtol,
+    };
+
+    let res = check_problem_gradients(|xp| call_eval_fn(eval, xp), x, bounds_opt, cfg);
+    Box::into_raw(Box::new(res))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_opt_grad_check_free(res: *mut GradCheckResult) {
+    if !res.is_null() {
+        unsafe { drop(Box::from_raw(res)) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_opt_gc_passed(res: *mut GradCheckResult) -> i8 {
+    if res.is_null() {
+        sci_runtime_error("null GradCheckResult pointer in `.passed`");
+        return 0;
+    }
+    i8::from(unsafe { (*res).passed })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_opt_gc_max_abs_err(res: *mut GradCheckResult) -> f64 {
+    if res.is_null() {
+        sci_runtime_error("null GradCheckResult pointer in `.max_abs_err`");
+        return f64::NAN;
+    }
+    unsafe { (*res).max_abs_err }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_opt_gc_max_rel_err(res: *mut GradCheckResult) -> f64 {
+    if res.is_null() {
+        sci_runtime_error("null GradCheckResult pointer in `.max_rel_err`");
+        return f64::NAN;
+    }
+    unsafe { (*res).max_rel_err }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_opt_gc_grad_analytical(res: *mut GradCheckResult) -> *mut SciVec {
+    if res.is_null() {
+        sci_runtime_error("null GradCheckResult pointer in `.grad_analytical`");
+        return SciVec::from_vec(Vec::new());
+    }
+    SciVec::from_vec(unsafe { (*res).grad_analytical.clone() })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_opt_gc_grad_fd(res: *mut GradCheckResult) -> *mut SciVec {
+    if res.is_null() {
+        sci_runtime_error("null GradCheckResult pointer in `.grad_fd`");
+        return SciVec::from_vec(Vec::new());
+    }
+    SciVec::from_vec(unsafe { (*res).grad_fd.clone() })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_opt_gc_ineq_jac_analytical(res: *mut GradCheckResult) -> *mut SciObjVec {
+    if res.is_null() {
+        sci_runtime_error("null GradCheckResult pointer in `.ineq_jac_analytical`");
+        return sci_obj_vec_new(0, 1);
+    }
+    jac_to_sci_obj_vec(unsafe { &(*res).ineq_jac_analytical })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_opt_gc_ineq_jac_fd(res: *mut GradCheckResult) -> *mut SciObjVec {
+    if res.is_null() {
+        sci_runtime_error("null GradCheckResult pointer in `.ineq_jac_fd`");
+        return sci_obj_vec_new(0, 1);
+    }
+    jac_to_sci_obj_vec(unsafe { &(*res).ineq_jac_fd })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_opt_gc_eq_jac_analytical(res: *mut GradCheckResult) -> *mut SciObjVec {
+    if res.is_null() {
+        sci_runtime_error("null GradCheckResult pointer in `.eq_jac_analytical`");
+        return sci_obj_vec_new(0, 1);
+    }
+    jac_to_sci_obj_vec(unsafe { &(*res).eq_jac_analytical })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_opt_gc_eq_jac_fd(res: *mut GradCheckResult) -> *mut SciObjVec {
+    if res.is_null() {
+        sci_runtime_error("null GradCheckResult pointer in `.eq_jac_fd`");
+        return sci_obj_vec_new(0, 1);
+    }
+    jac_to_sci_obj_vec(unsafe { &(*res).eq_jac_fd })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_opt_gc_nfev(res: *mut GradCheckResult) -> i64 {
+    if res.is_null() {
+        sci_runtime_error("null GradCheckResult pointer in `.nfev`");
+        return 0;
+    }
+    unsafe { (*res).nfev }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sci_opt_gc_message(res: *mut GradCheckResult) -> *mut SciStr {
+    if res.is_null() {
+        sci_runtime_error("null GradCheckResult pointer in `.message`");
+        return SciStr::from_string(String::new());
+    }
+    SciStr::from_string(unsafe { (*res).message.clone() })
 }
