@@ -308,7 +308,7 @@ impl<E: ElementBehavior> Solver<E> {
         let (p_star, its, J_star) = ad.stop_grad(self).solve_step_primal(
             ad.stop_grad(p_init),
             ad.stop_grad(mu),
-            options,
+            ad.stop_grad(options),
         )
         let r_sens = self.compute_residual_vector(p_star, mu)
         (p_star + J_star \ (-r_sens), its)
