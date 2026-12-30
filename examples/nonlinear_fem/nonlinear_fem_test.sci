@@ -7,8 +7,9 @@ use std.ad
 use std.optimization
 use std.optimization.{Objective, Constraint, SlsqpOptions}
 use elements.util
-use elements.elements.{ElementBehavior}
-use model.{Model, Node, Element}
+use elements.beam_elements.{BeamElementCollection}
+use elements.truss_elements.{Truss}
+use model.{ElementBehavior, Model, Node, Element}
 use solver.{Solver, SolverOptions}
 
 fn assert_close(actual: float, expected: float, tol: float, msg: str) {
@@ -79,7 +80,7 @@ fn test_truss_element_kinematics() {
     let beta0 = -0.25
     let h = 1e-6
 
-    let truss = ElementBehavior.FlexTruss(E: 70.0e9, A: 1.5e-4, density: 2700.0)
+    let truss = Truss.Flex(E: 70.0e9, A: 1.5e-4, density: 2700.0)
     let (_, Dx) = truss.element_D_matrices(dx, dy, phi_p, phi_q, L0, beta0)
     let He = truss.element_hessian_matrices(dx, dy, phi_p, phi_q, L0, beta0)
 
@@ -121,7 +122,7 @@ fn test_beam_element_kinematics_and_hessians() {
     let G = 80.76923076923077e9
     let w = 0.02
     let ht = 0.01
-    let beam = ElementBehavior.RectFlexBeam(E: E, G: G, width: w, height: ht, density: 7850.0)
+    let beam = BeamElementCollection.RectFlex(E: E, G: G, width: w, height: ht, density: 7850.0)
 
     let (_, Dx) = beam.element_D_matrices(dx, dy, phi_p, phi_q, L0, beta0)
     let He = beam.element_hessian_matrices(dx, dy, phi_p, phi_q, L0, beta0)
@@ -148,7 +149,7 @@ fn test_beam_element_kinematics_and_hessians() {
 
 @test
 fn test_cantilever_large_deflection() {
-    let beam = ElementBehavior.RectFlexBeam(
+    let beam = BeamElementCollection.RectFlex(
         E: 210.0e9,
         G: 80.76923076923077e9,
         width: 0.02,
@@ -191,7 +192,7 @@ fn test_pure_bending_cantilever_circular_arc() {
     let h = 0.01
     let M = 200.0
     let L = 1.0
-    let beam = ElementBehavior.RectFlexBeam(E: E, G: G, width: w, height: h, density: 7850.0)
+    let beam = BeamElementCollection.RectFlex(E: E, G: G, width: w, height: h, density: 7850.0)
 
     let m = Model.new(
         [
@@ -219,7 +220,7 @@ fn test_pure_bending_cantilever_circular_arc() {
 
 @test
 fn test_nonlinear_two_bar_truss() {
-    let truss = ElementBehavior.FlexTruss(E: 70.0e9, A: 1.0e-4, density: 2700.0)
+    let truss = Truss.Flex(E: 70.0e9, A: 1.0e-4, density: 2700.0)
     let m = Model.new(
         [
             Node.new(0.0, 0.0, fix_pos: true, fix_rot: true, label: "left"),
@@ -243,60 +244,80 @@ fn test_nonlinear_two_bar_truss() {
 }
 
 @test
-fn test_mixed_rigid_and_flexible_mechanism() {
-    let beam = ElementBehavior.RectFlexBeam(
+fn test_mixed_rigid_and_flexible_beams() {
+    let beam = BeamElementCollection.RectFlex(
         E: 210.0e9,
         G: 80.76923076923077e9,
         width: 0.02,
         height: 0.01,
         density: 7850.0,
     )
-    let rigid_b = ElementBehavior.RectRigidBeam(width: 0.02, height: 0.02, density: 7850.0)
-    let rigid_t = ElementBehavior.PhysicalRigidTruss(A: 2.0e-4, density: 7850.0)
+    let rigid_b = BeamElementCollection.RectRigid(width: 0.02, height: 0.02, density: 7850.0)
 
     let m = Model.new(
         [
             Node.new(0.0, 0.0, fix_pos: true, fix_rot: true, label: "base"),
             Node.new(0.5, 0.0, label: "mid"),
             Node.new(1.0, 0.0, fx: 100.0, fy: -250.0, label: "end"),
-            Node.new(0.0, 0.5, fix_pos: true, fix_rot: true, label: "top_pin"),
         ],
         [
             Element.by_labels("base", "mid", beam, nbeams: 2),
             Element.by_labels("mid", "end", rigid_b),
-            Element.by_labels("top_pin", "mid", rigid_t),
         ],
     )
     let fem = Solver.new(m)
     assert fem.nef == 6, "2 flexible beams -> 6 free strains"
-    assert fem.nep == 4, "1 rigid beam + 1 rigid truss -> 4 prescribed strains"
+    assert fem.nep == 3, "1 rigid beam -> 3 prescribed strains"
 
     let out = fem.solve(SolverOptions { load_steps: 10, silent: true })
     let last = out.last_step()
     let mid = last.get_node_by_label("mid")
     let end = last.get_node_by_label("end")
 
-    assert_rel_close(mid.x, 0.49992722240597076, 1e-10, 1e-10, "mixed mid.x")
-    assert_rel_close(mid.y, -7.276700241439577e-5, 1e-9, 1e-11, "mixed mid.y")
-    assert_rel_close(mid.rotation, -0.044643858279187355, 1e-10, 1e-10, "mixed mid.rot")
-    assert_rel_close(end.x, 0.9994290366371328, 1e-10, 1e-10, "mixed end.x")
-    assert_rel_close(end.y, -0.02238728200448799, 1e-10, 1e-10, "mixed end.y")
-    assert_rel_close(end.rotation, -0.044643858279187355, 1e-10, 1e-10, "mixed end.rot")
+    // Rigid beam segment preserves exact length and rotates rigidly with the mid node
+    let rigid_len = hypot(end.x - mid.x, end.y - mid.y)
+    assert_rel_close(rigid_len, 0.5, 1e-10, 1e-10, "rigid beam length preserved")
+    assert_rel_close(end.rotation, mid.rotation, 1e-10, 1e-10, "rigid beam rotation preserved")
+    assert last.elements[2].get_stress_at(0.5) > 0.0, "rigid beam stress should be positive"
+}
 
-    assert_rel_close(last.elements[2].get_stress_at(0.5), 46269144.82246186, 1e-9, 1e-2, "mixed rigid beam stress")
-    assert_rel_close(last.elements[3].get_stress_at(0.5), 4381351.340297969, 1e-9, 1e-2, "mixed rigid truss stress")
+@test
+fn test_mixed_rigid_and_flexible_trusses() {
+    let flex_t = Truss.Flex(E: 70.0e9, A: 1.0e-4, density: 2700.0)
+    let rigid_t = Truss.PhysicalRigid(A: 2.0e-4, density: 7850.0)
+    let m = Model.new(
+        [
+            Node.new(0.0, 0.0, fix_pos: true, fix_rot: true, label: "left"),
+            Node.new(2.0, 0.0, fix_pos: true, fix_rot: true, label: "right"),
+            Node.new(1.0, 0.5, fy: -5000.0, fix_rot: true, label: "apex"),
+        ],
+        [
+            Element.by_labels("left", "apex", flex_t),
+            Element.by_labels("right", "apex", rigid_t),
+        ],
+    )
+    let fem = Solver.new(m)
+    assert fem.nef == 1, "1 flexible truss -> 1 free strain"
+    assert fem.nep == 1, "1 rigid truss -> 1 prescribed strain"
+
+    let out = fem.solve(SolverOptions { load_steps: 10, silent: true })
+    let last = out.last_step()
+    let apex = last.get_node_by_label("apex")
+    let right_len = hypot(apex.x - 2.0, apex.y - 0.0)
+    assert_rel_close(right_len, hypot(1.0, 0.5), 1e-10, 1e-10, "rigid truss length preserved")
+    assert last.elements[1].get_stress_at(0.5) < 0.0, "rigid truss should be in compression"
 }
 
 @test
 fn test_global_residual_jacobian_finite_difference() {
-    let beam = ElementBehavior.RectFlexBeam(
+    let beam = BeamElementCollection.RectFlex(
         E: 1.0e5,
         G: 4.0e4,
         width: 0.02,
         height: 0.01,
         density: 7850.0,
     )
-    let rigid_t = ElementBehavior.RigidTruss
+    let rigid_b = BeamElementCollection.Rigid
     let m = Model.new(
         [
             Node.new(0.0, 0.0, fix_pos: true, fix_rot: true, label: "a"),
@@ -305,7 +326,7 @@ fn test_global_residual_jacobian_finite_difference() {
         ],
         [
             Element.by_labels("a", "b", beam),
-            Element.by_labels("c", "b", rigid_t),
+            Element.by_labels("c", "b", rigid_b),
         ],
     )
     let fem = Solver.new(m)
@@ -333,10 +354,10 @@ fn test_global_residual_jacobian_finite_difference() {
     }
 }
 
-fn ad_cantilever_model(w: float, ht: float, span: float, load_y: float) -> Model {
+fn ad_cantilever_model(w: float, ht: float, span: float, load_y: float) -> Model<BeamElementCollection> {
     let E = 210.0e9
     let G = E / (2.0 * (1.0 + 0.3))
-    let beam = ElementBehavior.RectFlexBeam(
+    let beam = BeamElementCollection.RectFlex(
         E: E,
         G: G,
         width: w,

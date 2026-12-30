@@ -3,8 +3,8 @@
 // Run with:
 //   sciscript run examples/nonlinear_fem/main.sci
 
-use elements.elements.{ElementBehavior}
-use model.{Model, Node, Element}
+use elements.beam_elements.{BeamElementCollection}
+use model.{ElementBehavior, Model, Node, Element}
 use solver.{Solver, SolverOptions}
 
 fn main() {
@@ -12,7 +12,7 @@ fn main() {
     let E = 210.0e9
     let nu = 0.3
     let G = E / (2.0 * (1.0 + nu))
-    let beam = ElementBehavior.RectFlexBeam(
+    let beam = BeamElementCollection.RectFlex(
         E: E,
         G: G,
         width: 0.02,

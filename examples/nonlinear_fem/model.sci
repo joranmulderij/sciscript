@@ -1,6 +1,52 @@
-// Structural model definitions: Node, Element, and Model.
+// Structural model definitions: ElementSection, ElementBehavior, Node, Element, and Model.
 
-use elements.elements.{ElementBehavior}
+/// Section metadata attached to an `ElementOutput` for stress post-processing.
+pub enum ElementSection {
+    /// Element without physical section properties (no stress output).
+    NoSection
+    /// Rectangular beam cross-section (`width`, `height`).
+    RectBeam(width: float, height: float)
+    /// Truss cross-sectional area (`A`).
+    Truss(A: float)
+}
+
+/// Element behavior interface for beam and truss formulations (static dispatch).
+pub trait ElementBehavior {
+    /// Returns the section descriptor used by `ElementOutput` for stress calculations.
+    fn section(self) -> ElementSection
+
+    /// Returns a boolean mask indicating which generalized strains are free (`true`)
+    /// vs prescribed (`false`).
+    fn free_generalized_strains(self) -> Vec<bool, ?>
+
+    /// Returns the elemental stiffness matrix `S_e` for initial length `L0`.
+    fn stiffness_matrix(self, L0: float) -> Mat<float, ?, ?>
+
+    /// Returns the element mass for initial length `L0`.
+    fn mass(self, L0: float) -> float
+
+    /// Computes element generalized strains `De` and Jacobian `De_x`.
+    fn element_D_matrices(
+        self,
+        dx: float,
+        dy: float,
+        phi_p: float,
+        phi_q: float,
+        L0: float,
+        beta0: float,
+    ) -> (Vec<float, ?>, Mat<float, ?, ?>)
+
+    /// Returns one 6x6 strain Hessian matrix per generalized strain.
+    fn element_hessian_matrices(
+        self,
+        dx: float,
+        dy: float,
+        phi_p: float,
+        phi_q: float,
+        L0: float,
+        beta0: float,
+    ) -> Vec<Mat<float, ?, ?>, ?>
+}
 
 /// Reference to a node in a `Model`, either by integer index or by string label.
 pub enum NodeRef {
@@ -52,19 +98,19 @@ impl Node {
 
 /// A structural element connecting two model nodes (referenced by index or by string label),
 /// optionally subdivided into `nbeams` equal-length segments.
-pub struct Element {
+pub struct Element<E: ElementBehavior> {
     pub node1: NodeRef
     pub node2: NodeRef
-    pub properties: ElementBehavior
+    pub properties: E
     pub nbeams: int = 1
 }
 
-impl Element {
+impl<E: ElementBehavior> Element<E> {
     /// Connects two nodes specified by their integer indices in `Model.nodes`.
     pub fn by_index(
         node1: int,
         node2: int,
-        properties: ElementBehavior,
+        properties: E,
         nbeams: int = 1,
     ) -> Self {
         assert nbeams >= 1, "nbeams must be at least 1."
@@ -80,7 +126,7 @@ impl Element {
     pub fn by_labels(
         node1: str,
         node2: str,
-        properties: ElementBehavior,
+        properties: E,
         nbeams: int = 1,
     ) -> Self {
         assert nbeams >= 1, "nbeams must be at least 1."
@@ -93,14 +139,14 @@ impl Element {
     }
 }
 
-/// Complete 2D nonlinear finite-element structural model.
-pub struct Model {
+/// Complete 2D nonlinear finite-element structural model restricted to a single element type `E`.
+pub struct Model<E: ElementBehavior> {
     pub nodes: Vec<Node, ?>
-    pub elements: Vec<Element, ?>
+    pub elements: Vec<Element<E>, ?>
 }
 
-impl Model {
-    pub fn new(nodes: Vec<Node, ?>, elements: Vec<Element, ?>) -> Self {
+impl<E: ElementBehavior> Model<E> {
+    pub fn new(nodes: Vec<Node, ?>, elements: Vec<Element<E>, ?>) -> Self {
         Model {
             nodes: nodes,
             elements: elements,

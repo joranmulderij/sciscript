@@ -2397,3 +2397,442 @@ fn bad<T>(x: T) -> float = x.area()
         "has no trait bound providing method",
     );
 }
+
+#[test]
+fn generic_structs_and_enums_type_checking_and_errors() {
+    // 1. Valid generic structs, nested generics, generic enums, impl<T>, trait bounds
+    assert_ok(
+        r#"
+trait Area { fn area(self) -> float }
+struct Rect { w: float, h: float }
+impl Area for Rect { fn area(self) -> float = self.w * self.h }
+
+struct Box<T> {
+    value: T,
+}
+
+impl<T> Box<T> {
+    fn get(self) -> T = self.value
+    fn set(mut self, v: T) {
+        self.value = v
+    }
+}
+
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+struct Measurable<T: Area> {
+    item: T,
+}
+
+enum MyOpt<T> {
+    None,
+    Some(T),
+}
+
+enum Either<L, R> {
+    Left(L),
+    Right(R),
+}
+
+fn unbox<T>(b: Box<T>) -> T = b.value
+
+fn main() {
+    var bi: Box<int> = Box { value: 10 }
+    let bf: Box<float> = Box { value: 2.5 }
+    let bs = Box { value: "hello" }
+    bi.set(20)
+    let _i: int = bi.get()
+    let _f: float = bf.get()
+    let _s: str = bs.get()
+    let _ui: int = unbox(bi)
+    let _uf: float = unbox(bf)
+
+    let p: Pair<int, float> = Pair { first: 1, second: 2.0 }
+    let nested: Box<Pair<int, float>> = Box { value: p }
+    let _n: float = nested.value.second
+
+    let m = Measurable { item: Rect { w: 3.0, h: 4.0 } }
+    let _a: float = m.item.area()
+
+    let o1: MyOpt<float> = MyOpt.None
+    let o2 = MyOpt.Some(42.0)
+    let v1: float = match o1 {
+        MyOpt.None => 0.0,
+        MyOpt.Some(x) => x,
+    }
+    let v2: float = match o2 {
+        MyOpt.None => 0.0,
+        MyOpt.Some(x) => x,
+    }
+    let e: Either<int, str> = Either.Right("ok")
+    let _es: str = match e {
+        Either.Left(_) => "",
+        Either.Right(s) => s,
+    }
+    let _ = v1 + v2
+}
+"#,
+    );
+
+    // 2. Wrong number of type arguments on struct
+    assert_errors(
+        r#"
+struct Box<T> { value: T }
+fn f(b: Box<int, float>) {}
+"#,
+        "expects 1 type argument",
+    );
+
+    // 3. Wrong number of type arguments on enum
+    assert_errors(
+        r#"
+enum MyOpt<T> { None, Some(T) }
+fn f(o: MyOpt<int, str>) {}
+"#,
+        "expects 1 type argument",
+    );
+
+    // 4. Missing type arguments on generic struct annotation
+    assert_errors(
+        r#"
+struct Box<T> { value: T }
+fn f(b: Box) {}
+"#,
+        "expects 1 type argument",
+    );
+
+    // 5. Distinct instantiations are incompatible (Box<int> vs Box<str>)
+    assert_errors(
+        r#"
+struct Box<T> { value: T }
+fn main() {
+    let b: Box<int> = Box { value: "not an int" }
+}
+"#,
+        "expected",
+    );
+
+    // 6. Unsatisfied trait bound on generic struct
+    assert_errors(
+        r#"
+trait Area { fn area(self) -> float }
+struct NotArea { x: float }
+struct Measurable<T: Area> { item: T }
+fn main() {
+    let m = Measurable { item: NotArea { x: 1.0 } }
+}
+"#,
+        "does not implement trait",
+    );
+
+    // 7. Generic enum/struct implementing a trait passed to a trait-bounded generic fn
+    assert_ok(
+        r#"
+enum A<Type> { A(a: Type) }
+struct Wrap<Inner> { val: Inner }
+trait Trait { fn must_have(self) -> int }
+impl<T> Trait for A<T> { fn must_have(self) -> int = 12 }
+impl<T> Trait for Wrap<T> { fn must_have(self) -> int = 7 }
+fn call<U: Trait>(x: U) -> int = x.must_have()
+fn main() {
+    let a = A.A(1)
+    let w = Wrap { val: "ok" }
+    let _ = call(a) + call(w)
+}
+"#,
+    );
+
+    // 8. Generic enum without trait impl is still rejected by a bounded generic fn
+    assert_errors(
+        r#"
+enum NoImpl<T> { Val(T) }
+trait Trait { fn must_have(self) -> int }
+fn call<U: Trait>(x: U) -> int = x.must_have()
+fn main() {
+    let x = NoImpl.Val(1)
+    let _ = call(x)
+}
+"#,
+        "does not implement trait",
+    );
+
+    // 9. Specialized impl on A<float> must NOT satisfy bound for A<int>
+    assert_errors(
+        r#"
+enum A<Type> { A(a: Type) }
+trait Trait { fn must_have(self) -> int }
+impl Trait for A<float> { fn must_have(self) -> int = 12 }
+fn call<T: Trait>(a: T) -> int = a.must_have()
+fn main() {
+    let a = A.A(1)
+    let _ = call(a)
+}
+"#,
+        "does not implement trait",
+    );
+
+    // 10. Specialized impl on A<float> must NOT allow direct method call on A<int>
+    assert_errors(
+        r#"
+enum A<Type> { A(a: Type) }
+trait Trait { fn must_have(self) -> int }
+impl Trait for A<float> { fn must_have(self) -> int = 12 }
+fn main() {
+    let a = A.A(1)
+    let _ = a.must_have()
+}
+"#,
+        "no method `must_have`",
+    );
+
+    // 11. Specialized impl on struct Box<float> must NOT satisfy bound for Box<int>
+    assert_errors(
+        r#"
+struct Box<T> { val: T }
+trait Trait { fn must_have(self) -> int }
+impl Trait for Box<float> { fn must_have(self) -> int = 12 }
+fn call<T: Trait>(b: T) -> int = b.must_have()
+fn main() {
+    let b = Box { val: 1 }
+    let _ = call(b)
+}
+"#,
+        "does not implement trait",
+    );
+
+    // 12. Specialized impl on Box<float> must NOT allow direct method call on Box<int>
+    assert_errors(
+        r#"
+struct Box<T> { val: T }
+trait Trait { fn must_have(self) -> int }
+impl Trait for Box<float> { fn must_have(self) -> int = 12 }
+fn main() {
+    let b = Box { val: 1 }
+    let _ = b.must_have()
+}
+"#,
+        "no method `must_have`",
+    );
+
+    // 13. Specialized impl on A<float> DOES satisfy bound for A<float> AND distinct impl for A<int> coexists
+    assert_ok(
+        r#"
+enum A<Type> { A(a: Type) }
+trait Trait { fn must_have(self) -> int }
+impl Trait for A<float> { fn must_have(self) -> int = 12 }
+impl Trait for A<int> { fn must_have(self) -> int = 99 }
+fn call<T: Trait>(a: T) -> int = a.must_have()
+fn main() {
+    let af: A<float> = A.A(1.5)
+    let ai: A<int> = A.A(1)
+    let _ = call(af) + call(ai)
+}
+"#,
+    );
+
+    // 14. Duplicate specialized impl on A<float> is rejected
+    assert_errors(
+        r#"
+enum A<Type> { A(a: Type) }
+trait Trait { fn must_have(self) -> int }
+impl Trait for A<float> { fn must_have(self) -> int = 12 }
+impl Trait for A<float> { fn must_have(self) -> int = 13 }
+"#,
+        "duplicate implementation",
+    );
+
+    // 15. Duplicate blanket impl on A<T> is rejected
+    assert_errors(
+        r#"
+enum A<Type> { A(a: Type) }
+trait Trait { fn must_have(self) -> int }
+impl<T> Trait for A<T> { fn must_have(self) -> int = 12 }
+impl<T> Trait for A<T> { fn must_have(self) -> int = 13 }
+"#,
+        "duplicate implementation",
+    );
+
+    // 16. Unbounded generic fn calling a trait-bounded generic fn is rejected
+    assert_errors(
+        r#"
+trait Area { fn area(self) -> float }
+fn need_area<T: Area>(x: T) -> float = x.area()
+fn unbounded<U>(x: U) -> float = need_area(x)
+"#,
+        "does not implement trait",
+    );
+
+    // 17. Immutable `let` cannot call `mut self` trait method
+    assert_errors(
+        r#"
+trait Bump { fn bump(mut self) }
+struct C { n: int }
+impl Bump for C { fn bump(mut self) { self.n = self.n + 1 } }
+fn main() {
+    let c = C { n: 0 }
+    c.bump()
+}
+"#,
+        "immutable",
+    );
+
+    // 18. Multiple traits on the same struct + physical units in trait methods
+    assert_ok(
+        r#"
+trait Mass { fn mass(self) -> float[kg] }
+trait Force { fn force(self, a: float[m/s^2]) -> float[N] }
+struct Body { m: float[kg] }
+impl Mass for Body { fn mass(self) -> float[kg] = self.m }
+impl Force for Body { fn force(self, a: float[m/s^2]) -> float[N] = self.m * a }
+fn get_mass<T: Mass>(x: T) -> float[kg] = x.mass()
+fn get_force<T: Force>(x: T, a: float[m/s^2]) -> float[N] = x.force(a)
+fn main() {
+    let b = Body { m: 2.0 [kg] }
+    let _m: float[kg] = get_mass(b)
+    let _f: float[N] = get_force(b, 9.81 [m/s^2])
+}
+"#,
+    );
+
+    // 19. Non-generic struct/enum given type arguments is rejected
+    assert_errors(
+        r#"
+struct Plain { x: int }
+fn f(p: Plain<int>) {}
+"#,
+        "does not take type arguments",
+    );
+    assert_errors(
+        r#"
+enum PlainEnum { A, B }
+fn f(p: PlainEnum<int>) {}
+"#,
+        "does not take type arguments",
+    );
+
+    // 20. Conflicting field types for the same type parameter T in struct literal
+    assert_errors(
+        r#"
+struct Same<T> { a: T, b: T }
+fn main() {
+    let _ = Same { a: 1, b: "oops" }
+}
+"#,
+        "type mismatch",
+    );
+
+    // 21. Passing Box<int> where Box<float> is expected (and MyOpt<int> where MyOpt<float> is expected)
+    assert_errors(
+        r#"
+struct Box<T> { v: T }
+fn take_f(b: Box<float>) {}
+fn main() {
+    let bi: Box<int> = Box { v: 1 }
+    take_f(bi)
+}
+"#,
+        "type mismatch",
+    );
+    assert_errors(
+        r#"
+enum MyOpt<T> { None, Some(T) }
+fn take_opt(o: MyOpt<float>) {}
+fn main() {
+    let oi: MyOpt<int> = MyOpt.Some(1)
+    take_opt(oi)
+}
+"#,
+        "type mismatch",
+    );
+
+    // 22. Unsatisfied trait bound on generic enum
+    assert_errors(
+        r#"
+trait Area { fn area(self) -> float }
+struct Plain { x: float }
+enum Bounded<T: Area> { Val(T) }
+fn main() {
+    let _ = Bounded.Val(Plain { x: 1.0 })
+}
+"#,
+        "does not implement trait",
+    );
+
+    // 23. Deeply nested generics, generic enum impl<T>, defaults, named enum fields
+    assert_ok(
+        r#"
+struct Box<T> { val: T }
+struct Tagged<T> { val: T, label: str = "def" }
+struct Pair<A, B> { first: A, second: B }
+enum MyOpt<T> { None, Some(val: T) }
+
+impl<T> MyOpt<T> {
+    fn is_some(self) -> bool {
+        match self {
+            MyOpt.None => false,
+            MyOpt.Some(_) => true,
+        }
+    }
+    fn unwrap_or(self, fallback: T) -> T {
+        match self {
+            MyOpt.None => fallback,
+            MyOpt.Some(v) => v,
+        }
+    }
+}
+
+impl<A, B> Pair<A, B> {
+    fn fst(self) -> A = self.first
+    fn snd(self) -> B = self.second
+}
+
+fn main() {
+    let deep: Box<Box<int>> = Box { val: Box { val: 42 } }
+    let _d: int = deep.val.val
+    let t: Tagged<float> = Tagged { val: 3.0 }
+    let _tl: str = t.label
+    let p: Pair<int, str> = Pair { first: 1, second: "hi" }
+    let _pf: int = p.fst()
+    let _ps: str = p.snd()
+    let o: MyOpt<Pair<int, str>> = MyOpt.Some(p)
+    let _b: bool = o.is_some()
+    let _u: Pair<int, str> = o.unwrap_or(Pair { first: 0, second: "" })
+    let vs: Vec<Box<int>, ?> = [Box { val: 1 }, Box { val: 2 }]
+    let _v0: int = vs[0].val
+}
+"#,
+    );
+
+    // 24. Constructing generic struct with in-scope type param E inside impl<E: T> and static `new` -> `Self`
+    assert_ok(
+        r#"
+trait T { fn val(self) -> int }
+struct S { x: int }
+impl T for S { fn val(self) -> int = self.x }
+struct S2 { y: int }
+impl T for S2 { fn val(self) -> int = self.y * 2 }
+
+struct Box1<E: T> { inner: E }
+impl<E: T> Box1<E> {
+    fn new(inner: E) -> Self {
+        let b: Box1<E> = Box1 { inner: inner }
+        b
+    }
+    fn get(self) -> int = self.inner.val()
+}
+
+fn wrap_in_fn<E: T>(inner: E) -> Box1<E> {
+    Box1 { inner: inner }
+}
+
+fn main() {
+    let b1 = Box1.new(S { x: 42 })
+    let b2 = wrap_in_fn(S2 { y: 10 })
+    let _ = b1.get() + b2.get() + Box1.new(S { x: 1 }).get()
+}
+"#,
+    );
+}

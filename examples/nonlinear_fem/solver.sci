@@ -4,8 +4,7 @@
 // `p = [x_f, epsilon_f, sigma_p, sigma_f]` over incremental load steps `mu in (0, 1]`.
 
 use std.ad
-use elements.elements.{ElementBehavior}
-use model.{Model, Node}
+use model.{ElementBehavior, Model, Node}
 use output.{SolverOutput, StepOutput, NodeOutput, ElementOutput}
 
 /// Configuration parameters for incremental Newton-Raphson load stepping.
@@ -22,14 +21,14 @@ impl SolverOptions {
     }
 }
 
-/// Compiled numerical representation of a nonlinear FEM `Model`.
-pub struct Solver {
+/// Compiled numerical representation of a nonlinear FEM `Model<E>`.
+pub struct Solver<E: ElementBehavior> {
     pub nnodes: int
     pub ndof: int
     pub ne: int
     pub node_labels: Vec<Option<str>, ?>
     pub node_ids: Vec<Option<int>, ?>
-    pub element_behaviors: Vec<ElementBehavior, ?>
+    pub element_behaviors: Vec<E, ?>
     pub x0: Vec<float, ?>
     pub forces: Vec<float, ?>
     pub fidx: Vec<int, ?>
@@ -49,17 +48,17 @@ pub struct Solver {
     pub Sff: Mat<float, ?, ?>
 }
 
-impl Solver {
-    /// Converts an object-oriented `Model` (expanding `nbeams` subdivisions) into the
+impl<E: ElementBehavior> Solver<E> {
+    /// Converts an object-oriented `Model<E>` (expanding `nbeams` subdivisions) into the
     /// numerical arrays and stiffness matrices used by the Newton-Raphson solver.
-    pub fn new(model: Model) -> Self {
+    pub fn new(model: Model<E>) -> Self {
         assert !model.elements.is_empty(), "Model must contain at least one element."
 
         var new_nodes: Vec<Node, ?> = []
         var node_labels: Vec<Option<str>, ?> = []
         var node_ids: Vec<Option<int>, ?> = []
         var model_node_to_solver_node: Vec<Option<int>, ?> = [for _ in 0..model.nodes.len() { None }]
-        var element_behaviors: Vec<ElementBehavior, ?> = []
+        var element_behaviors: Vec<E, ?> = []
         var enodes1: Vec<int, ?> = []
         var enodes2: Vec<int, ?> = []
 
@@ -208,7 +207,7 @@ impl Solver {
     }
 
     /// Decomposes `p = [x_f, epsilon_f, sigma_p, sigma_f]`.
-    pub fn unpack_p(
+    fn unpack_p(
         self,
         p: Vec<float, ?>,
     ) -> (Vec<float, ?>, Vec<float, ?>, Vec<float, ?>, Vec<float, ?>) {
@@ -406,7 +405,7 @@ impl Solver {
     }
 
     /// Assembles the global geometric stiffness matrix `KG(x, sigma)`.
-    pub fn assemble_geometric_stiffness_matrix(
+    fn assemble_geometric_stiffness_matrix(
         self,
         x: Vec<float, ?>,
         sigma: Vec<float, ?>,
@@ -426,7 +425,7 @@ impl Solver {
     }
 
     /// Evaluates the elemental 6x6 strain Hessians for element `e` at configuration `x`.
-    pub fn assemble_element_hessian_matrices(
+    fn assemble_element_hessian_matrices(
         self,
         e: int,
         x: Vec<float, ?>,
@@ -442,7 +441,7 @@ impl Solver {
     }
 
     /// Assembles the global generalized strain vector `D` and strain Jacobian `Dx`.
-    pub fn assemble_D_matrices(
+    fn assemble_D_matrices(
         self,
         x: Vec<float, ?>,
     ) -> (Vec<float, ?>, Mat<float, ?, ?>) {

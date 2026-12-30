@@ -1,20 +1,24 @@
 use packages.counter
 use packages.counter.Counter
 
-enum A {
-    A
+enum A<Type> {
+    A(a: Type)
 }
 
 trait Trait {
     fn must_have(self) -> int
 }
 
-impl Trait for A {
-    fn must_have(self) -> int { 12 }
+impl Trait for A<int> {
+    fn must_have(self) -> int {
+        match self {
+            A(a) => a
+        }
+    }
 }
 
 fn main() {
-    let a = A.A
+    let a = A.A(3)
     print(test(a))
 }
 

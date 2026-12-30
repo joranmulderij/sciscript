@@ -2,7 +2,7 @@
 
 use elements.beam_elements
 use elements.truss_elements
-use elements.elements.{ElementSection}
+use model.{ElementSection}
 
 /// Deformed state of a single solver node at a load step.
 pub struct NodeOutput {

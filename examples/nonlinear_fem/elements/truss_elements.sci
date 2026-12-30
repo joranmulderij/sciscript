@@ -1,15 +1,79 @@
 // Truss element formulations:
-// - RigidTrussElementBehavior
-// - PhysicalRigidTrussElementBehavior
-// - FlexTrussElementBehavior
+// - Truss enum (Rigid, PhysicalRigid, Flex) implementing `ElementBehavior`
 // - Axial stress
+
+use model.{ElementBehavior, ElementSection}
+
+/// Truss element behavior (1 generalized axial strain per element).
+pub enum Truss {
+    /// Rigid truss element behavior without mass or stress calculations.
+    Rigid
+    /// Rigid truss element behavior with cross-sectional area `A` and density.
+    PhysicalRigid(A: float, density: float)
+    /// Flexible axial truss element behavior.
+    Flex(E: float, A: float, density: float)
+}
+
+impl ElementBehavior for Truss {
+    fn section(self) -> ElementSection {
+        match self {
+            PhysicalRigid(A, _) | Flex(_, A, _) => ElementSection.Truss(A)
+            Rigid => ElementSection.NoSection
+        }
+    }
+
+    fn free_generalized_strains(self) -> Vec<bool, ?> {
+        match self {
+            Flex(..) => [true]
+            Rigid | PhysicalRigid(..) => [false]
+        }
+    }
+
+    fn stiffness_matrix(self, L0: float) -> Mat<float, ?, ?> {
+        match self {
+            Flex(E, A, _) => flex_truss_stiffness_matrix(E, A, L0)
+            Rigid | PhysicalRigid(..) => rigid_truss_stiffness_matrix(L0)
+        }
+    }
+
+    fn mass(self, L0: float) -> float {
+        match self {
+            PhysicalRigid(A, density) | Flex(_, A, density) => truss_mass(A, density, L0)
+            Rigid => 0.0
+        }
+    }
+
+    fn element_D_matrices(
+        self,
+        dx: float,
+        dy: float,
+        phi_p: float,
+        phi_q: float,
+        L0: float,
+        beta0: float,
+    ) -> (Vec<float, ?>, Mat<float, ?, ?>) {
+        truss_D_matrices(dx, dy, phi_p, phi_q, L0, beta0)
+    }
+
+    fn element_hessian_matrices(
+        self,
+        dx: float,
+        dy: float,
+        phi_p: float,
+        phi_q: float,
+        L0: float,
+        beta0: float,
+    ) -> Vec<Mat<float, ?, ?>, ?> {
+        truss_hessian_matrices(dx, dy, phi_p, phi_q, L0, beta0)
+    }
+}
 
 fn validate_length(L0: float) {
     assert L0 > 0.0, "Element length must be positive."
 }
 
 /// Computes generalized truss strain `[L - L0]` and 1x6 strain Jacobian `De_x`.
-pub fn truss_D_matrices(
+fn truss_D_matrices(
     dx: float,
     dy: float,
     phi_p: float,
@@ -25,7 +89,7 @@ pub fn truss_D_matrices(
 }
 
 /// Computes the single 6x6 axial strain Hessian `[H1]` for a truss element.
-pub fn truss_hessian_matrices(
+fn truss_hessian_matrices(
     dx: float,
     dy: float,
     phi_p: float,
@@ -39,12 +103,12 @@ pub fn truss_hessian_matrices(
 }
 
 /// Zero 1x1 stiffness matrix for rigid truss elements.
-pub fn rigid_truss_stiffness_matrix(L0: float) -> Mat<float, ?, ?> {
+fn rigid_truss_stiffness_matrix(L0: float) -> Mat<float, ?, ?> {
     zeros(1, 1)
 }
 
 /// 1x1 axial stiffness matrix `[[E * A / L0]]` for a flexible truss element.
-pub fn flex_truss_stiffness_matrix(E: float, A: float, L0: float) -> Mat<float, ?, ?> {
+fn flex_truss_stiffness_matrix(E: float, A: float, L0: float) -> Mat<float, ?, ?> {
     validate_length(L0)
     var S = zeros(1, 1)
     S[0, 0] = E * A / L0
@@ -52,7 +116,7 @@ pub fn flex_truss_stiffness_matrix(E: float, A: float, L0: float) -> Mat<float, 
 }
 
 /// Mass of a truss element with cross-sectional area `A` and density.
-pub fn truss_mass(A: float, density: float, L0: float) -> float {
+fn truss_mass(A: float, density: float, L0: float) -> float {
     validate_length(L0)
     density * A * L0
 }

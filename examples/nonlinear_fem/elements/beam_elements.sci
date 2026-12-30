@@ -1,10 +1,77 @@
 // Beam element formulations:
-// - RigidBeamElementBehavior
-// - RectRigidBeamElementBehavior
-// - RectFlexBeamElementBehavior (Timoshenko shear-deformable beam with large rotations)
+// - Beam enum (Rigid, RectRigid, RectFlex) implementing `ElementBehavior`
+// - Timoshenko shear-deformable beam with large rotations
 // - Rectangular cross-section von Mises stress
 
+use model.{ElementBehavior, ElementSection}
 use util
+
+/// Beam element behavior (3 generalized strains per element).
+pub enum BeamElementCollection {
+    /// Rigid beam element behavior without mass or stress calculations.
+    Rigid
+    /// Rigid beam element behavior with rectangular cross-section and density.
+    RectRigid(width: float, height: float, density: float)
+    /// Flexible Timoshenko beam element behavior with rectangular cross-section.
+    RectFlex(E: float, G: float, width: float, height: float, density: float)
+}
+
+impl ElementBehavior for BeamElementCollection {
+    fn section(self) -> ElementSection {
+        match self {
+            RectRigid(width, height, _) | RectFlex(_, _, width, height, _) =>
+            ElementSection.RectBeam(width, height)
+            Rigid => ElementSection.NoSection
+        }
+    }
+
+    fn free_generalized_strains(self) -> Vec<bool, ?> {
+        match self {
+            RectFlex(..) => [true, true, true]
+            Rigid | RectRigid(..) => [false, false, false]
+        }
+    }
+
+    fn stiffness_matrix(self, L0: float) -> Mat<float, ?, ?> {
+        match self {
+            RectFlex(E, G, width, height, _) =>
+            rect_flex_beam_stiffness_matrix(E, G, width, height, L0)
+            Rigid | RectRigid(..) => rigid_beam_stiffness_matrix(L0)
+        }
+    }
+
+    fn mass(self, L0: float) -> float {
+        match self {
+            RectRigid(width, height, density) | RectFlex(_, _, width, height, density) =>
+            rect_beam_mass(width, height, density, L0)
+            Rigid => 0.0
+        }
+    }
+
+    fn element_D_matrices(
+        self,
+        dx: float,
+        dy: float,
+        phi_p: float,
+        phi_q: float,
+        L0: float,
+        beta0: float,
+    ) -> (Vec<float, ?>, Mat<float, ?, ?>) {
+        beam_D_matrices(dx, dy, phi_p, phi_q, L0, beta0)
+    }
+
+    fn element_hessian_matrices(
+        self,
+        dx: float,
+        dy: float,
+        phi_p: float,
+        phi_q: float,
+        L0: float,
+        beta0: float,
+    ) -> Vec<Mat<float, ?, ?>, ?> {
+        beam_hessian_matrices(dx, dy, phi_p, phi_q, L0, beta0)
+    }
+}
 
 fn validate_length(L0: float) {
     assert L0 > 0.0, "Element length must be positive."
@@ -12,7 +79,7 @@ fn validate_length(L0: float) {
 
 /// Computes generalized beam strains `De` (length 3) and strain Jacobian `De_x_hat` (3x6)
 /// with second-order bending shortening and large-rotation corrections.
-pub fn beam_D_matrices(
+fn beam_D_matrices(
     dx: float,
     dy: float,
     phi_p: float,
@@ -61,7 +128,7 @@ pub fn beam_D_matrices(
 }
 
 /// Computes the three 6x6 strain Hessian matrices `[H1, He2, He3]` for a beam element.
-pub fn beam_hessian_matrices(
+fn beam_hessian_matrices(
     dx: float,
     dy: float,
     phi_p: float,
@@ -146,12 +213,12 @@ pub fn beam_hessian_matrices(
 }
 
 /// Zero 3x3 stiffness matrix for rigid beam elements.
-pub fn rigid_beam_stiffness_matrix(L0: float) -> Mat<float, ?, ?> {
+fn rigid_beam_stiffness_matrix(L0: float) -> Mat<float, ?, ?> {
     zeros(3, 3)
 }
 
 /// 3x3 Timoshenko beam stiffness matrix for a rectangular flexible beam (Eq. 4.3.16).
-pub fn rect_flex_beam_stiffness_matrix(
+fn rect_flex_beam_stiffness_matrix(
     E: float,
     G: float,
     width: float,
@@ -177,7 +244,7 @@ pub fn rect_flex_beam_stiffness_matrix(
 }
 
 /// Mass of a rectangular beam segment of length `L0`.
-pub fn rect_beam_mass(width: float, height: float, density: float, L0: float) -> float {
+fn rect_beam_mass(width: float, height: float, density: float, L0: float) -> float {
     validate_length(L0)
     density * width * height * L0
 }

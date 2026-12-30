@@ -314,6 +314,9 @@ pub struct InlayHintInfo {
 #[derive(Clone, Debug)]
 pub struct StructInfo {
     pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub base_name: Option<String>,
+    pub type_args: Vec<Ty>,
     pub fields: IndexMap<String, Ty>,
     pub field_symbols: IndexMap<String, SymbolId>,
     pub required_fields: Vec<String>,
@@ -333,6 +336,9 @@ pub struct EnumVariantInfo {
 #[derive(Clone, Debug)]
 pub struct EnumInfo {
     pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub base_name: Option<String>,
+    pub type_args: Vec<Ty>,
     pub variants: IndexMap<String, EnumVariantInfo>,
     pub symbol_id: SymbolId,
 }
@@ -622,6 +628,8 @@ struct TypeChecker {
     visible_structs: IndexMap<String, String>,
     /// Enum types visible in the current program's bare lexical scope.
     visible_enums: IndexMap<String, String>,
+    /// Traits visible in the current program's bare lexical scope (`local_name -> canonical_name`).
+    visible_traits: IndexMap<String, String>,
     /// Explicit aliases created via `use a.b as alias`.
     module_aliases: IndexMap<String, String>,
     functions: IndexMap<String, FnInfo>,
@@ -673,6 +681,7 @@ impl TypeChecker {
             visible_extern_types: IndexMap::new(),
             visible_structs: IndexMap::new(),
             visible_enums: IndexMap::new(),
+            visible_traits: IndexMap::new(),
             module_aliases: IndexMap::new(),
             functions: IndexMap::new(),
             consts: IndexMap::new(),
@@ -715,7 +724,15 @@ impl TypeChecker {
                 GenericParamKind::Type => {
                     self.active_type_params.push(g.name.clone());
                     if let Some(bound) = &g.bound {
-                        if !self.traits.contains_key(bound) {
+                        let resolved_bound = self
+                            .visible_traits
+                            .get(bound)
+                            .cloned()
+                            .filter(|c| self.traits.contains_key(c));
+                        if let Some(canonical_bound) = resolved_bound {
+                            self.active_type_bounds
+                                .insert(g.name.clone(), canonical_bound);
+                        } else {
                             self.diags.push(
                                 Diagnostic::error(format!(
                                     "unknown trait `{bound}` in bound on type parameter `{}`",
@@ -724,9 +741,6 @@ impl TypeChecker {
                                 .with_code("E0216")
                                 .with_label(g.span, "trait not found in scope"),
                             );
-                        } else {
-                            self.active_type_bounds
-                                .insert(g.name.clone(), bound.clone());
                         }
                     }
                 }
@@ -760,6 +774,360 @@ impl TypeChecker {
             Ty::Bool => Some("bool".into()),
             Ty::Str => Some("str".into()),
             _ => None,
+        }
+    }
+
+    fn impl_target_key(self_ty: &Ty, base_name: &str, impl_generics: &[GenericParam]) -> String {
+        if impl_generics
+            .iter()
+            .any(|g| g.kind == GenericParamKind::Type)
+        {
+            base_name.to_string()
+        } else {
+            Self::ty_impl_key(self_ty).unwrap_or_else(|| base_name.to_string())
+        }
+    }
+
+    fn format_generic_inst_name(base: &str, args: &[Ty]) -> String {
+        if args.is_empty() {
+            base.to_string()
+        } else {
+            let parts: Vec<String> = args.iter().map(|t| t.to_string()).collect();
+            format!("{base}<{}>", parts.join(", "))
+        }
+    }
+
+    /// Returns `(base_name, type_args)` if `name` is an instantiated generic struct/enum.
+    fn generic_origin_of(&self, ty: &Ty) -> (Option<String>, Vec<Ty>) {
+        match ty {
+            Ty::Struct(s) => {
+                if let Some(info) = self.structs.get(s) {
+                    (info.base_name.clone(), info.type_args.clone())
+                } else {
+                    (None, Vec::new())
+                }
+            }
+            Ty::Enum(e) => {
+                if let Some(info) = self.enums.get(e) {
+                    (info.base_name.clone(), info.type_args.clone())
+                } else {
+                    (None, Vec::new())
+                }
+            }
+            _ => (None, Vec::new()),
+        }
+    }
+
+    fn subst_ty_inst(&mut self, ty: &Ty, ty_env: &IndexMap<String, Ty>) -> Ty {
+        if ty_env.is_empty() {
+            return ty.clone();
+        }
+        match ty {
+            Ty::TypeParam(name) => ty_env.get(name).cloned().unwrap_or_else(|| ty.clone()),
+            Ty::Vec(e, n) => Ty::Vec(Box::new(self.subst_ty_inst(e, ty_env)), *n),
+            Ty::Mat(e, r, c) => Ty::Mat(Box::new(self.subst_ty_inst(e, ty_env)), *r, *c),
+            Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.subst_ty_inst(t, ty_env)).collect()),
+            Ty::Option(inner) => Ty::Option(Box::new(self.subst_ty_inst(inner, ty_env))),
+            Ty::Result(ok, err) => Ty::Result(
+                Box::new(self.subst_ty_inst(ok, ty_env)),
+                Box::new(self.subst_ty_inst(err, ty_env)),
+            ),
+            Ty::Fn {
+                params,
+                param_muts,
+                ret,
+            } => Ty::Fn {
+                params: params.iter().map(|p| self.subst_ty_inst(p, ty_env)).collect(),
+                param_muts: param_muts.clone(),
+                ret: Box::new(self.subst_ty_inst(ret, ty_env)),
+            },
+            Ty::Struct(sname) => {
+                let origin = self
+                    .structs
+                    .get(sname)
+                    .and_then(|i| i.base_name.clone().map(|b| (b, i.type_args.clone())));
+                if let Some((base, args)) = origin {
+                    let new_args: Vec<Ty> = args.iter().map(|a| self.subst_ty_inst(a, ty_env)).collect();
+                    if new_args == args {
+                        ty.clone()
+                    } else {
+                        self.instantiate_struct(&base, &new_args, Span::DUMMY)
+                    }
+                } else {
+                    ty.clone()
+                }
+            }
+            Ty::Enum(ename) => {
+                let origin = self
+                    .enums
+                    .get(ename)
+                    .and_then(|i| i.base_name.clone().map(|b| (b, i.type_args.clone())));
+                if let Some((base, args)) = origin {
+                    let new_args: Vec<Ty> = args.iter().map(|a| self.subst_ty_inst(a, ty_env)).collect();
+                    if new_args == args {
+                        ty.clone()
+                    } else {
+                        self.instantiate_enum(&base, &new_args, Span::DUMMY)
+                    }
+                } else {
+                    ty.clone()
+                }
+            }
+            other => other.clone(),
+        }
+    }
+
+    fn instantiate_struct(&mut self, base: &str, type_args: &[Ty], span: Span) -> Ty {
+        let Some(tmpl) = self.structs.get(base).cloned() else {
+            return Ty::Struct(base.to_string());
+        };
+        if tmpl.generics.is_empty() {
+            if !type_args.is_empty() {
+                self.diags.push(
+                    Diagnostic::error(format!(
+                        "struct `{base}` does not take type arguments, found {}",
+                        type_args.len()
+                    ))
+                    .with_code("E0208")
+                    .with_label(span, "unexpected type arguments"),
+                );
+            }
+            return Ty::Struct(base.to_string());
+        }
+        if type_args.len() != tmpl.generics.len() {
+            self.diags.push(
+                Diagnostic::error(format!(
+                    "struct `{base}` expects {} type argument(s), found {}",
+                    tmpl.generics.len(),
+                    type_args.len()
+                ))
+                .with_code("E0208")
+                .with_label(span, "wrong number of type arguments"),
+            );
+            return Ty::Error;
+        }
+        let mut ty_env = IndexMap::new();
+        for (gp, arg) in tmpl.generics.iter().zip(type_args.iter()) {
+            ty_env.insert(gp.name.clone(), arg.clone());
+        }
+        if span != Span::DUMMY {
+            self.check_trait_bounds(&tmpl.generics, &ty_env, base, span);
+        }
+        let inst_name = Self::format_generic_inst_name(base, type_args);
+        if self.structs.contains_key(&inst_name) {
+            return Ty::Struct(inst_name);
+        }
+        // Pre-insert placeholder to allow recursive generic structs.
+        self.structs.insert(
+            inst_name.clone(),
+            StructInfo {
+                name: inst_name.clone(),
+                generics: Vec::new(),
+                base_name: Some(base.to_string()),
+                type_args: type_args.to_vec(),
+                fields: IndexMap::new(),
+                field_symbols: tmpl.field_symbols.clone(),
+                required_fields: tmpl.required_fields.clone(),
+                symbol_id: tmpl.symbol_id,
+            },
+        );
+        let mut fields = IndexMap::new();
+        for (fname, fty) in &tmpl.fields {
+            fields.insert(fname.clone(), self.subst_ty_inst(fty, &ty_env));
+        }
+        self.structs.insert(
+            inst_name.clone(),
+            StructInfo {
+                name: inst_name.clone(),
+                generics: Vec::new(),
+                base_name: Some(base.to_string()),
+                type_args: type_args.to_vec(),
+                fields,
+                field_symbols: tmpl.field_symbols.clone(),
+                required_fields: tmpl.required_fields.clone(),
+                symbol_id: tmpl.symbol_id,
+            },
+        );
+        Ty::Struct(inst_name)
+    }
+
+    fn instantiate_enum(&mut self, base: &str, type_args: &[Ty], span: Span) -> Ty {
+        let Some(tmpl) = self.enums.get(base).cloned() else {
+            return Ty::Enum(base.to_string());
+        };
+        if tmpl.generics.is_empty() {
+            if !type_args.is_empty() {
+                self.diags.push(
+                    Diagnostic::error(format!(
+                        "enum `{base}` does not take type arguments, found {}",
+                        type_args.len()
+                    ))
+                    .with_code("E0208")
+                    .with_label(span, "unexpected type arguments"),
+                );
+            }
+            return Ty::Enum(base.to_string());
+        }
+        if type_args.len() != tmpl.generics.len() {
+            self.diags.push(
+                Diagnostic::error(format!(
+                    "enum `{base}` expects {} type argument(s), found {}",
+                    tmpl.generics.len(),
+                    type_args.len()
+                ))
+                .with_code("E0208")
+                .with_label(span, "wrong number of type arguments"),
+            );
+            return Ty::Error;
+        }
+        let mut ty_env = IndexMap::new();
+        for (gp, arg) in tmpl.generics.iter().zip(type_args.iter()) {
+            ty_env.insert(gp.name.clone(), arg.clone());
+        }
+        if span != Span::DUMMY {
+            self.check_trait_bounds(&tmpl.generics, &ty_env, base, span);
+        }
+        let inst_name = Self::format_generic_inst_name(base, type_args);
+        if self.enums.contains_key(&inst_name) {
+            return Ty::Enum(inst_name);
+        }
+        self.enums.insert(
+            inst_name.clone(),
+            EnumInfo {
+                name: inst_name.clone(),
+                generics: Vec::new(),
+                base_name: Some(base.to_string()),
+                type_args: type_args.to_vec(),
+                variants: IndexMap::new(),
+                symbol_id: tmpl.symbol_id,
+            },
+        );
+        let mut variants = IndexMap::new();
+        for (vname, vinfo) in &tmpl.variants {
+            let fields = vinfo
+                .fields
+                .iter()
+                .map(|(fnm, fty)| (fnm.clone(), self.subst_ty_inst(fty, &ty_env)))
+                .collect();
+            variants.insert(
+                vname.clone(),
+                EnumVariantInfo {
+                    name: vinfo.name.clone(),
+                    index: vinfo.index,
+                    fields,
+                    span: vinfo.span,
+                    symbol_id: vinfo.symbol_id,
+                    doc: vinfo.doc.clone(),
+                },
+            );
+        }
+        self.enums.insert(
+            inst_name.clone(),
+            EnumInfo {
+                name: inst_name.clone(),
+                generics: Vec::new(),
+                base_name: Some(base.to_string()),
+                type_args: type_args.to_vec(),
+                variants,
+                symbol_id: tmpl.symbol_id,
+            },
+        );
+        Ty::Enum(inst_name)
+    }
+
+    fn resolve_type_args_list(&mut self, args: &[TypeArg]) -> Vec<Ty> {
+        args.iter()
+            .filter_map(|a| match a {
+                TypeArg::Type(t) => Some(self.resolve_type(t)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Ensures that any substituted generic `Ty::Struct("Box<S>")` / `Ty::Enum("Opt<S>")`
+    /// has a corresponding instantiated `StructInfo` / `EnumInfo` entry in `self.structs` / `self.enums`.
+    fn ensure_generic_instantiated(&mut self, ty: &Ty, span: Span) -> Ty {
+        match ty {
+            Ty::Struct(name) => {
+                if self.structs.contains_key(name) {
+                    return ty.clone();
+                }
+                if let Some((base, arg_strs)) = split_generic_name(name) {
+                    if self.structs.contains_key(base) {
+                        let args: Vec<Ty> = arg_strs
+                            .iter()
+                            .map(|a| self.parse_and_instantiate_ty_str(a, span))
+                            .collect();
+                        return self.instantiate_struct(base, &args, span);
+                    }
+                }
+                ty.clone()
+            }
+            Ty::Enum(name) => {
+                if self.enums.contains_key(name) {
+                    return ty.clone();
+                }
+                if let Some((base, arg_strs)) = split_generic_name(name) {
+                    if self.enums.contains_key(base) {
+                        let args: Vec<Ty> = arg_strs
+                            .iter()
+                            .map(|a| self.parse_and_instantiate_ty_str(a, span))
+                            .collect();
+                        return self.instantiate_enum(base, &args, span);
+                    }
+                }
+                ty.clone()
+            }
+            Ty::Vec(e, n) => Ty::Vec(Box::new(self.ensure_generic_instantiated(e, span)), *n),
+            Ty::Mat(e, r, c) => {
+                Ty::Mat(Box::new(self.ensure_generic_instantiated(e, span)), *r, *c)
+            }
+            Ty::Option(e) => Ty::Option(Box::new(self.ensure_generic_instantiated(e, span))),
+            Ty::Result(ok, err) => Ty::Result(
+                Box::new(self.ensure_generic_instantiated(ok, span)),
+                Box::new(self.ensure_generic_instantiated(err, span)),
+            ),
+            Ty::Tuple(es) => Ty::Tuple(
+                es.iter()
+                    .map(|e| self.ensure_generic_instantiated(e, span))
+                    .collect(),
+            ),
+            _ => ty.clone(),
+        }
+    }
+
+    fn parse_and_instantiate_ty_str(&mut self, s: &str, span: Span) -> Ty {
+        let trimmed = s.trim();
+        match trimmed {
+            "int" => Ty::Int,
+            "float" => Ty::float_dimless(),
+            "bool" => Ty::Bool,
+            "str" => Ty::Str,
+            "bytes" => Ty::Bytes,
+            "()" => Ty::Unit,
+            other => {
+                if let Some((base, arg_strs)) = split_generic_name(other) {
+                    let args: Vec<Ty> = arg_strs
+                        .iter()
+                        .map(|a| self.parse_and_instantiate_ty_str(a, span))
+                        .collect();
+                    if self.structs.contains_key(base) {
+                        return self.instantiate_struct(base, &args, span);
+                    }
+                    if self.enums.contains_key(base) {
+                        return self.instantiate_enum(base, &args, span);
+                    }
+                }
+                if self.structs.contains_key(other) {
+                    Ty::Struct(other.to_string())
+                } else if self.enums.contains_key(other) {
+                    Ty::Enum(other.to_string())
+                } else if self.active_type_params.iter().any(|p| p == other) {
+                    Ty::TypeParam(other.to_string())
+                } else {
+                    parse_simple_ty_name(other, false)
+                }
+            }
         }
     }
 
@@ -828,6 +1196,8 @@ impl TypeChecker {
         self.pop_generics(&td.generics);
         self.active_self_ty = prev_self;
 
+        self.visible_traits
+            .insert(td.name.clone(), td.name.clone());
         self.traits.insert(
             td.name.clone(),
             TraitInfo {
@@ -847,7 +1217,12 @@ impl TypeChecker {
         impl_methods: &[(&FnDecl, &CallableInfo)],
         impl_span: Span,
     ) {
-        let Some(tinfo) = self.traits.get(trait_name).cloned() else {
+        let canonical_trait = self
+            .visible_traits
+            .get(trait_name)
+            .cloned()
+            .unwrap_or_else(|| trait_name.to_string());
+        let Some(tinfo) = self.traits.get(&canonical_trait).cloned() else {
             self.diags.push(
                 Diagnostic::error(format!(
                     "cannot implement unknown trait `{trait_name}` for `{target_name}`"
@@ -858,11 +1233,11 @@ impl TypeChecker {
             return;
         };
 
-        let key = (trait_name.to_string(), target_name.to_string());
+        let key = (canonical_trait.clone(), target_name.to_string());
         if !self.trait_impls.insert(key) {
             self.diags.push(
                 Diagnostic::error(format!(
-                    "duplicate implementation of trait `{trait_name}` for `{target_name}`"
+                    "duplicate implementation of trait `{canonical_trait}` for `{target_name}`"
                 ))
                 .with_code("E0216")
                 .with_label(impl_span, "duplicate trait impl"),
@@ -1199,6 +1574,9 @@ impl TypeChecker {
                             s.name.clone(),
                             StructInfo {
                                 name: s.name.clone(),
+                                generics: s.generics.clone(),
+                                base_name: None,
+                                type_args: Vec::new(),
                                 fields: IndexMap::new(),
                                 field_symbols: IndexMap::new(),
                                 required_fields: Vec::new(),
@@ -1227,6 +1605,9 @@ impl TypeChecker {
                             e.name.clone(),
                             EnumInfo {
                                 name: e.name.clone(),
+                                generics: e.generics.clone(),
+                                base_name: None,
+                                type_args: Vec::new(),
                                 variants: IndexMap::new(),
                                 symbol_id: e_sym,
                             },
@@ -1234,6 +1615,33 @@ impl TypeChecker {
                         if item.is_pub {
                             exported_types.push(e.name.clone());
                             type_symbols.insert(e.name.clone(), e_sym);
+                        }
+                    }
+                    ItemKind::Trait(td) => {
+                        let t_sym = self.alloc_external_symbol(
+                            td.name.clone(),
+                            SymbolKind::TypeAlias,
+                            SymbolOrigin {
+                                module: pkg.name.clone(),
+                                file_path: pkg.source_path.clone(),
+                                def_span: item.span,
+                            },
+                            Ty::Handle(format!("trait:{}", td.name)),
+                            None,
+                        );
+                        self.set_symbol_doc(t_sym, item.doc.clone());
+                        self.traits.insert(
+                            td.name.clone(),
+                            TraitInfo {
+                                name: td.name.clone(),
+                                methods: IndexMap::new(),
+                                doc: item.doc.clone(),
+                                span: item.span,
+                            },
+                        );
+                        if item.is_pub {
+                            exported_types.push(td.name.clone());
+                            type_symbols.insert(td.name.clone(), t_sym);
                         }
                     }
                     _ => {}
@@ -1263,6 +1671,7 @@ impl TypeChecker {
             let prev_vis_ext = self.visible_extern_types.clone();
             let prev_vis_structs = self.visible_structs.clone();
             let prev_vis_enums = self.visible_enums.clone();
+            let prev_vis_traits = self.visible_traits.clone();
             let prev_mod_aliases = self.module_aliases.clone();
             let prev_type_aliases = self.type_aliases.clone();
             let prev_diags = std::mem::take(&mut self.diags);
@@ -1344,6 +1753,7 @@ impl TypeChecker {
                         let mut fields = IndexMap::new();
                         let mut field_symbols = IndexMap::new();
                         let mut required_fields = Vec::new();
+                        self.push_generics(&s.generics);
                         for f in &s.fields {
                             let fty = self.resolve_type(&f.ty);
                             let fsym = self.alloc_external_symbol(
@@ -1364,10 +1774,14 @@ impl TypeChecker {
                             fields.insert(f.name.clone(), fty);
                             field_symbols.insert(f.name.clone(), fsym);
                         }
+                        self.pop_generics(&s.generics);
                         self.structs.insert(
                             s.name.clone(),
                             StructInfo {
                                 name: s.name.clone(),
+                                generics: s.generics.clone(),
+                                base_name: None,
+                                type_args: Vec::new(),
                                 fields,
                                 field_symbols,
                                 required_fields,
@@ -1393,6 +1807,7 @@ impl TypeChecker {
                                     None,
                                 )
                             });
+                        self.push_generics(&e.generics);
                         let mut variants = IndexMap::new();
                         for (idx, v) in e.variants.iter().enumerate() {
                             let fields: Vec<(Option<String>, Ty)> = v
@@ -1424,10 +1839,14 @@ impl TypeChecker {
                                 },
                             );
                         }
+                        self.pop_generics(&e.generics);
                         self.enums.insert(
                             e.name.clone(),
                             EnumInfo {
                                 name: e.name.clone(),
+                                generics: e.generics.clone(),
+                                base_name: None,
+                                type_args: Vec::new(),
                                 variants,
                                 symbol_id: e_sym,
                             },
@@ -1441,6 +1860,7 @@ impl TypeChecker {
             self.visible_extern_types = prev_vis_ext;
             self.visible_structs = prev_vis_structs;
             self.visible_enums = prev_vis_enums;
+            self.visible_traits = prev_vis_traits;
             self.module_aliases = prev_mod_aliases;
             self.type_aliases = prev_type_aliases;
             self.diags = prev_diags;
@@ -1460,6 +1880,7 @@ impl TypeChecker {
             let prev_vis_ext = self.visible_extern_types.clone();
             let prev_vis_structs = self.visible_structs.clone();
             let prev_vis_enums = self.visible_enums.clone();
+            let prev_vis_traits = self.visible_traits.clone();
             let prev_mod_aliases = self.module_aliases.clone();
             let prev_type_aliases = self.type_aliases.clone();
             let prev_diags = std::mem::take(&mut self.diags);
@@ -1591,18 +2012,18 @@ impl TypeChecker {
                             TypeKind::Path { name, .. } => name.clone(),
                             _ => continue,
                         };
-                        let self_ty = if self.structs.contains_key(&target_name) {
-                            Ty::Struct(target_name.clone())
-                        } else if self.enums.contains_key(&target_name) {
-                            Ty::Enum(target_name.clone())
-                        } else {
-                            self.resolve_type(&imp.target_ty)
-                        };
-                        let prev_self = self.active_self_ty.replace(self_ty.clone());
                         self.push_generics(&imp.generics);
+                        let self_ty = self.resolve_type(&imp.target_ty);
+                        let impl_key = Self::impl_target_key(&self_ty, &target_name, &imp.generics);
+                        let prev_self = self.active_self_ty.replace(self_ty.clone());
                         let mut impl_callables = Vec::new();
                         for m in &imp.methods {
                             let mut callable = self.build_callable_from_fn(m, true, m.doc.clone());
+                            if !imp.generics.is_empty() {
+                                let mut combined = imp.generics.clone();
+                                combined.extend(callable.generics.clone());
+                                callable.generics = combined;
+                            }
                             let m_ty = Ty::Fn {
                                 params: callable.params.iter().map(|p| p.ty.clone()).collect(),
                                 param_muts: callable.params.iter().map(|p| p.is_mut).collect(),
@@ -1617,20 +2038,20 @@ impl TypeChecker {
                                     def_span: m.name_span,
                                 },
                                 m_ty,
-                                Some(target_name.clone()),
+                                Some(impl_key.clone()),
                             );
                             self.set_symbol_doc(msym, callable.doc.clone());
                             callable.symbol_id = Some(msym);
                             impl_callables.push((m, callable.clone()));
                             self.methods
-                                .entry(target_name.clone())
+                                .entry(impl_key.clone())
                                 .or_default()
                                 .insert(m.name.clone(), callable);
                         }
                         if let Some(tname) = &imp.trait_name {
                             let pairs: Vec<(&FnDecl, &CallableInfo)> =
                                 impl_callables.iter().map(|(m, c)| (*m, c)).collect();
-                            self.validate_trait_impl(tname, &target_name, &self_ty, &pairs, item.span);
+                            self.validate_trait_impl(tname, &impl_key, &self_ty, &pairs, item.span);
                         }
                         self.pop_generics(&imp.generics);
                         self.active_self_ty = prev_self;
@@ -1643,6 +2064,7 @@ impl TypeChecker {
             self.visible_extern_types = prev_vis_ext;
             self.visible_structs = prev_vis_structs;
             self.visible_enums = prev_vis_enums;
+            self.visible_traits = prev_vis_traits;
             self.module_aliases = prev_mod_aliases;
             self.type_aliases = prev_type_aliases;
             self.diags = prev_diags;
@@ -1666,6 +2088,7 @@ impl TypeChecker {
             let prev_vis_ext = self.visible_extern_types.clone();
             let prev_vis_structs = self.visible_structs.clone();
             let prev_vis_enums = self.visible_enums.clone();
+            let prev_vis_traits = self.visible_traits.clone();
             let prev_mod_aliases = self.module_aliases.clone();
             let prev_type_aliases = self.type_aliases.clone();
             let prev_functions = self.functions.clone();
@@ -1810,6 +2233,7 @@ impl TypeChecker {
             self.visible_extern_types = prev_vis_ext;
             self.visible_structs = prev_vis_structs;
             self.visible_enums = prev_vis_enums;
+            self.visible_traits = prev_vis_traits;
             self.module_aliases = prev_mod_aliases;
             self.type_aliases = prev_type_aliases;
             self.functions = prev_functions;
@@ -2068,6 +2492,9 @@ impl TypeChecker {
                             } else if self.enums.contains_key(item_name) {
                                 self.visible_enums
                                     .insert(item_name.clone(), item_name.clone());
+                            } else if self.traits.contains_key(item_name) {
+                                self.visible_traits
+                                    .insert(item_name.clone(), item_name.clone());
                             } else {
                                 self.visible_extern_types
                                     .insert(item_name.clone(), item_name.clone());
@@ -2126,6 +2553,8 @@ impl TypeChecker {
                             self.visible_structs.insert(local_item, item_name);
                         } else if self.enums.contains_key(&item_name) {
                             self.visible_enums.insert(local_item, item_name);
+                        } else if self.traits.contains_key(&item_name) {
+                            self.visible_traits.insert(local_item, item_name);
                         } else {
                             self.visible_extern_types.insert(local_item, item_name);
                         }
@@ -2341,10 +2770,14 @@ impl TypeChecker {
                         e.name.clone(),
                         EnumInfo {
                             name: e.name.clone(),
+                            generics: e.generics.clone(),
+                            base_name: None,
+                            type_args: Vec::new(),
                             variants: IndexMap::new(),
                             symbol_id: sym,
                         },
                     );
+                    self.push_generics(&e.generics);
                     let mut variants = IndexMap::new();
                     for (idx, v) in e.variants.iter().enumerate() {
                         let fields = v
@@ -2374,10 +2807,14 @@ impl TypeChecker {
                             },
                         );
                     }
+                    self.pop_generics(&e.generics);
                     self.enums.insert(
                         e.name.clone(),
                         EnumInfo {
                             name: e.name.clone(),
+                            generics: e.generics.clone(),
+                            base_name: None,
+                            type_args: Vec::new(),
                             variants,
                             symbol_id: sym,
                         },
@@ -2397,6 +2834,7 @@ impl TypeChecker {
                         None,
                     );
                     self.set_symbol_doc(s_sym, item.doc.clone());
+                    self.push_generics(&s.generics);
                     let mut fields = IndexMap::new();
                     let mut field_symbols = IndexMap::new();
                     let mut required_fields = Vec::new();
@@ -2418,12 +2856,16 @@ impl TypeChecker {
                         fields.insert(f.name.clone(), fty);
                         field_symbols.insert(f.name.clone(), fsym);
                     }
+                    self.pop_generics(&s.generics);
                     self.visible_structs
                         .insert(s.name.clone(), s.name.clone());
                     self.structs.insert(
                         s.name.clone(),
                         StructInfo {
                             name: s.name.clone(),
+                            generics: s.generics.clone(),
+                            base_name: None,
+                            type_args: Vec::new(),
                             fields,
                             field_symbols,
                             required_fields,
@@ -2509,12 +2951,18 @@ impl TypeChecker {
                         TypeKind::Path { name, .. } => name.clone(),
                         _ => continue,
                     };
-                    let self_ty = self.resolve_type(&imp.target_ty);
-                    let prev_self = self.active_self_ty.replace(self_ty.clone());
                     self.push_generics(&imp.generics);
+                    let self_ty = self.resolve_type(&imp.target_ty);
+                    let impl_key = Self::impl_target_key(&self_ty, &target_name, &imp.generics);
+                    let prev_self = self.active_self_ty.replace(self_ty.clone());
                     let mut impl_callables = Vec::new();
                     for m in &imp.methods {
                         let mut callable = self.build_callable_from_fn(m, true, m.doc.clone());
+                        if !imp.generics.is_empty() {
+                            let mut combined = imp.generics.clone();
+                            combined.extend(callable.generics.clone());
+                            callable.generics = combined;
+                        }
                         let fn_ty = Ty::Fn {
                             params: callable.params.iter().map(|p| p.ty.clone()).collect(),
                             param_muts: callable.params.iter().map(|p| p.is_mut).collect(),
@@ -2527,20 +2975,20 @@ impl TypeChecker {
                             m.name_span.merge(m.body.span),
                             fn_ty,
                             false,
-                            Some(target_name.clone()),
+                            Some(impl_key.clone()),
                         );
                         self.set_symbol_doc(sym, callable.doc.clone());
                         callable.symbol_id = Some(sym);
                         impl_callables.push((m, callable.clone()));
                         self.methods
-                            .entry(target_name.clone())
+                            .entry(impl_key.clone())
                             .or_default()
                             .insert(m.name.clone(), callable);
                     }
                     if let Some(tname) = &imp.trait_name {
                         let pairs: Vec<(&FnDecl, &CallableInfo)> =
                             impl_callables.iter().map(|(m, c)| (*m, c)).collect();
-                        self.validate_trait_impl(tname, &target_name, &self_ty, &pairs, item.span);
+                        self.validate_trait_impl(tname, &impl_key, &self_ty, &pairs, item.span);
                     }
                     self.pop_generics(&imp.generics);
                     self.active_self_ty = prev_self;
@@ -2575,19 +3023,20 @@ impl TypeChecker {
                         TypeKind::Path { name, .. } => name.clone(),
                         _ => String::new(),
                     };
-                    let self_ty = self.resolve_type(&imp.target_ty);
-                    let prev_self = self.active_self_ty.replace(self_ty);
                     self.push_generics(&imp.generics);
+                    let self_ty = self.resolve_type(&imp.target_ty);
+                    let impl_key = Self::impl_target_key(&self_ty, &target_name, &imp.generics);
+                    let prev_self = self.active_self_ty.replace(self_ty);
                     for m in &imp.methods {
                         let m_sym = self
                             .methods
-                            .get(&target_name)
+                            .get(&impl_key)
                             .and_then(|ms| ms.get(&m.name))
                             .and_then(|c| c.symbol_id);
-                        let scope_name = if target_name.is_empty() {
+                        let scope_name = if impl_key.is_empty() {
                             m.name.clone()
                         } else {
-                            format!("{target_name}.{}", m.name)
+                            format!("{impl_key}.{}", m.name)
                         };
                         self.check_fn_with_meta(m, m_sym, scope_name);
                     }
@@ -2940,13 +3389,33 @@ impl TypeChecker {
                             let sym = info.symbol_id;
                             self.record_ref(sym, ty.span);
                         }
-                        Ty::Struct(canonical)
+                        if !args.is_empty()
+                            || self
+                                .structs
+                                .get(&canonical)
+                                .is_some_and(|i| !i.generics.is_empty())
+                        {
+                            let resolved_args = self.resolve_type_args_list(args);
+                            self.instantiate_struct(&canonical, &resolved_args, ty.span)
+                        } else {
+                            Ty::Struct(canonical)
+                        }
                     } else if let Some(canonical) = self.visible_enums.get(other).cloned() {
                         if let Some(info) = self.enums.get(&canonical) {
                             let sym = info.symbol_id;
                             self.record_ref(sym, ty.span);
                         }
-                        Ty::Enum(canonical)
+                        if !args.is_empty()
+                            || self
+                                .enums
+                                .get(&canonical)
+                                .is_some_and(|i| !i.generics.is_empty())
+                        {
+                            let resolved_args = self.resolve_type_args_list(args);
+                            self.instantiate_enum(&canonical, &resolved_args, ty.span)
+                        } else {
+                            Ty::Enum(canonical)
+                        }
                     } else if let Some((mod_name, type_name)) = other.split_once('.') {
                         if let Some(canonical) = self.visible_modules.get(mod_name).cloned() {
                             if let Some(minfo) = self.modules.get(&canonical).cloned() {
@@ -2975,9 +3444,35 @@ impl TypeChecker {
                                         return aty.clone();
                                     }
                                     if self.structs.contains_key(type_name) {
+                                        if !args.is_empty()
+                                            || self
+                                                .structs
+                                                .get(type_name)
+                                                .is_some_and(|i| !i.generics.is_empty())
+                                        {
+                                            let resolved_args = self.resolve_type_args_list(args);
+                                            return self.instantiate_struct(
+                                                type_name,
+                                                &resolved_args,
+                                                ty.span,
+                                            );
+                                        }
                                         return Ty::Struct(type_name.to_string());
                                     }
                                     if self.enums.contains_key(type_name) {
+                                        if !args.is_empty()
+                                            || self
+                                                .enums
+                                                .get(type_name)
+                                                .is_some_and(|i| !i.generics.is_empty())
+                                        {
+                                            let resolved_args = self.resolve_type_args_list(args);
+                                            return self.instantiate_enum(
+                                                type_name,
+                                                &resolved_args,
+                                                ty.span,
+                                            );
+                                        }
                                         return Ty::Enum(type_name.to_string());
                                     }
                                     return Ty::Handle(type_name.to_string());
@@ -4585,6 +5080,15 @@ impl TypeChecker {
                             if let Some(vinfo) = einfo.variants.get(name) {
                                 self.record_ref(vinfo.symbol_id, *name_span);
                                 if vinfo.fields.is_empty() {
+                                    if !einfo.generics.is_empty() {
+                                        if let Some(Ty::Enum(exp_name)) = expected {
+                                            if let Some(exp_info) = self.enums.get(exp_name) {
+                                                if exp_info.base_name.as_deref() == Some(tname) {
+                                                    return Ty::Enum(exp_name.clone());
+                                                }
+                                            }
+                                        }
+                                    }
                                     return Ty::Enum(tname.to_string());
                                 }
                                 self.diags.push(
@@ -4901,6 +5405,30 @@ impl TypeChecker {
                             );
                         }
                     }
+                    let mut const_env = IndexMap::new();
+                    let mut dim_env = IndexMap::new();
+                    let mut ty_env = IndexMap::new();
+                    let is_generic_struct = !info.generics.is_empty();
+                    let exp_inst_args: Option<Vec<Ty>> = if is_generic_struct {
+                        if let Some(Ty::Struct(exp_name)) = expected {
+                            self.structs.get(exp_name).and_then(|ei| {
+                                if ei.base_name.as_deref() == Some(sname.as_str()) {
+                                    Some(ei.type_args.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(ref eargs) = exp_inst_args {
+                        for (gp, arg) in info.generics.iter().zip(eargs.iter()) {
+                            ty_env.insert(gp.name.clone(), arg.clone());
+                        }
+                    }
                     for (idx, (fname, fexpr)) in fields.iter().enumerate() {
                         if !seen_fields.insert(fname.as_str()) {
                             self.diags.push(
@@ -4917,8 +5445,31 @@ impl TypeChecker {
                             {
                                 self.record_ref(fsym, fspan);
                             }
-                            let got = self.check_expr_expected(fexpr, Some(expected_field));
-                            self.expect_compatible(expected_field, &got, fexpr.span);
+                            if is_generic_struct {
+                                let subst_exp =
+                                    Self::subst_ty(expected_field, &const_env, &dim_env, &ty_env);
+                                let hint = if matches!(subst_exp, Ty::TypeParam(_)) {
+                                    None
+                                } else {
+                                    Some(&subst_exp)
+                                };
+                                let got = self.check_expr_expected(fexpr, hint);
+                                Self::unify_ty(
+                                    expected_field,
+                                    &got,
+                                    &mut const_env,
+                                    &mut dim_env,
+                                    &mut ty_env,
+                                );
+                                let concrete_exp =
+                                    Self::subst_ty(expected_field, &const_env, &dim_env, &ty_env);
+                                if !matches!(concrete_exp, Ty::TypeParam(_)) {
+                                    self.expect_compatible(&concrete_exp, &got, fexpr.span);
+                                }
+                            } else {
+                                let got = self.check_expr_expected(fexpr, Some(expected_field));
+                                self.expect_compatible(expected_field, &got, fexpr.span);
+                            }
                         } else {
                             self.check_expr(fexpr);
                             self.diags.push(
@@ -4930,7 +5481,31 @@ impl TypeChecker {
                             );
                         }
                     }
-                    Ty::Struct(sname)
+                    if is_generic_struct {
+                        let missing_param = info
+                            .generics
+                            .iter()
+                            .any(|gp| !ty_env.contains_key(&gp.name));
+                        if missing_param {
+                            self.diags.push(
+                                Diagnostic::error(format!(
+                                    "cannot infer type argument(s) for generic struct `{sname}`"
+                                ))
+                                .with_code("E0208")
+                                .with_label(expr.span, "add an explicit type annotation"),
+                            );
+                            Ty::Error
+                        } else {
+                            let inferred_args: Vec<Ty> = info
+                                .generics
+                                .iter()
+                                .map(|gp| ty_env[&gp.name].clone())
+                                .collect();
+                            self.instantiate_struct(&sname, &inferred_args, expr.span)
+                        }
+                    } else {
+                        Ty::Struct(sname)
+                    }
                 } else {
                     for (_, val) in fields {
                         self.check_expr(val);
@@ -6610,7 +7185,8 @@ impl TypeChecker {
                         return if finfo.generics.is_empty() {
                             finfo.ret
                         } else {
-                            Self::subst_ty(&finfo.ret, &const_env, &dim_env, &ty_env)
+                            let raw = Self::subst_ty(&finfo.ret, &const_env, &dim_env, &ty_env);
+                            self.ensure_generic_instantiated(&raw, span)
                         };
                     } else {
                         // Broadcasted call: `sin.(xs)`
@@ -7284,12 +7860,27 @@ impl TypeChecker {
                                     has_default: false,
                                 })
                                 .collect();
+                            let ret_ty = if einfo.generics.is_empty() {
+                                Ty::Enum(tname.to_string())
+                            } else {
+                                let args: Vec<Ty> = einfo
+                                    .generics
+                                    .iter()
+                                    .map(|g| Ty::TypeParam(g.name.clone()))
+                                    .collect();
+                                let inst = self.instantiate_enum(tname, &args, Span::DUMMY);
+                                if let Ty::Enum(_) = inst {
+                                    inst
+                                } else {
+                                    Ty::Enum(tname.to_string())
+                                }
+                            };
                             let callable = CallableInfo {
                                 name: name.to_string(),
-                                generics: Vec::new(),
+                                generics: einfo.generics.clone(),
                                 required_params: params.len(),
                                 params,
-                                ret: Ty::Enum(tname.to_string()),
+                                ret: ret_ty,
                                 doc: vinfo.doc.clone(),
                                 extern_symbol: None,
                                 is_static: true,
@@ -7297,7 +7888,42 @@ impl TypeChecker {
                                 symbol_id: Some(vinfo.symbol_id),
                             };
                             let qualified = format!("{tname}.{name}");
-                            return self.check_callable_call(&qualified, &callable, args, span);
+                            let raw_ret = self.check_callable_call(&qualified, &callable, args, span);
+                            if !einfo.generics.is_empty() {
+                                if let Ty::Enum(ref inst_name) = raw_ret {
+                                    if let Some((b, args_str)) = split_generic_name(inst_name) {
+                                        if b == tname {
+                                            let mut resolved_args: Vec<Ty> = args_str
+                                                .iter()
+                                                .map(|a| parse_simple_ty_name(a, true))
+                                                .collect();
+                                            if let Some(Ty::Enum(exp_name)) = expected {
+                                                if let Some(exp_info) = self.enums.get(exp_name) {
+                                                    if exp_info.base_name.as_deref() == Some(tname)
+                                                        && exp_info.type_args.len()
+                                                            == resolved_args.len()
+                                                    {
+                                                        for (ra, ea) in resolved_args
+                                                            .iter_mut()
+                                                            .zip(exp_info.type_args.iter())
+                                                        {
+                                                            if matches!(ra, Ty::TypeParam(_)) {
+                                                                *ra = ea.clone();
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            return self.instantiate_enum(
+                                                tname,
+                                                &resolved_args,
+                                                span,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            return raw_ret;
                         }
                     }
                     if let Some(callable) = self
@@ -7502,26 +8128,58 @@ impl TypeChecker {
                 _ => None,
             };
             if let Some(tname) = recv_type_name {
-                if let Some(callable) = self
+                let (origin_base, origin_args) = self.generic_origin_of(&receiver);
+                let lookup_name = if self
                     .methods
                     .get(tname)
+                    .is_some_and(|ms| ms.contains_key(name))
+                {
+                    tname
+                } else if let Some(ref b) = origin_base {
+                    b.as_str()
+                } else {
+                    tname
+                };
+                if let Some(mut callable) = self
+                    .methods
+                    .get(lookup_name)
                     .and_then(|ms| ms.get(name))
                     .cloned()
                 {
+                    if let Some(ref b) = origin_base {
+                        if lookup_name == b.as_str() && !origin_args.is_empty() {
+                            let impl_generics: Vec<GenericParam> = self
+                                .structs
+                                .get(b)
+                                .map(|s| s.generics.clone())
+                                .or_else(|| self.enums.get(b).map(|e| e.generics.clone()))
+                                .unwrap_or_default();
+                            let mut ty_env = IndexMap::new();
+                            for (gp, arg) in impl_generics.iter().zip(origin_args.iter()) {
+                                ty_env.insert(gp.name.clone(), arg.clone());
+                            }
+                            for p in &mut callable.params {
+                                p.ty = self.subst_ty_inst(&p.ty, &ty_env);
+                            }
+                            callable.ret = self.subst_ty_inst(&callable.ret, &ty_env);
+                            // Keep only method-own generics (not already-substituted impl generics).
+                            callable.generics.retain(|g| !ty_env.contains_key(&g.name));
+                        }
+                    }
                     if callable.is_static {
                         for a in args {
                             self.check_expr(&a.value);
                         }
                         self.diags.push(
                             Diagnostic::error(format!(
-                                "static method `{tname}.{name}` must be called on type `{tname}`, not on an instance"
+                                "static method `{lookup_name}.{name}` must be called on type `{lookup_name}`, not on an instance"
                             ))
                             .with_code("E0207")
                             .with_label(*name_span, "static method"),
                         );
                         return Ty::Error;
                     }
-                    let qualified = format!("{tname}.{name}");
+                    let qualified = format!("{lookup_name}.{name}");
                     if let Some(msym) = callable.symbol_id {
                         self.record_ref(msym, *name_span);
                         if let Some(caller) = self.current_fn_sym {
@@ -7920,15 +8578,28 @@ impl TypeChecker {
         for g in generics {
             if g.kind == GenericParamKind::Type {
                 if let Some(bound) = &g.bound {
+                    let canonical_bound = self
+                        .visible_traits
+                        .get(bound)
+                        .cloned()
+                        .unwrap_or_else(|| bound.clone());
                     if let Some(concrete) = ty_env.get(&g.name) {
                         if *concrete != Ty::Error {
                             let satisfies = match concrete {
                                 Ty::TypeParam(tp2) => {
                                     self.active_type_bounds.get(tp2).map(|b| b.as_str())
-                                        == Some(bound.as_str())
+                                        == Some(canonical_bound.as_str())
                                 }
-                                other => Self::ty_impl_key(other)
-                                    .is_some_and(|k| self.trait_impls.contains(&(bound.clone(), k))),
+                                other => Self::ty_impl_key(other).is_some_and(|k| {
+                                    self.trait_impls
+                                        .contains(&(canonical_bound.clone(), k.clone()))
+                                        || split_generic_name(&k).is_some_and(|(base, _)| {
+                                            self.trait_impls.contains(&(
+                                                canonical_bound.clone(),
+                                                base.to_string(),
+                                            ))
+                                        })
+                                }),
                             };
                             if !satisfies {
                                 self.diags.push(
@@ -8061,7 +8732,8 @@ impl TypeChecker {
         if callable.generics.is_empty() {
             callable.ret.clone()
         } else {
-            Self::subst_ty(&callable.ret, &const_env, &dim_env, &ty_env)
+            let raw = Self::subst_ty(&callable.ret, &const_env, &dim_env, &ty_env);
+            self.ensure_generic_instantiated(&raw, span)
         }
     }
 
@@ -8434,6 +9106,19 @@ impl TypeChecker {
                 }
                 Self::unify_ty(pr, ar, const_env, dim_env, ty_env);
             }
+            (Ty::Struct(ps), Ty::Struct(as_)) | (Ty::Enum(ps), Ty::Enum(as_)) if ps != as_ => {
+                if let (Some((pb, pargs)), Some((ab, aargs))) =
+                    (split_generic_name(ps), split_generic_name(as_))
+                {
+                    if pb == ab && pargs.len() == aargs.len() {
+                        for (pa, aa) in pargs.iter().zip(aargs.iter()) {
+                            let pt = parse_simple_ty_name(pa, true);
+                            let at = parse_simple_ty_name(aa, false);
+                            Self::unify_ty(&pt, &at, const_env, dim_env, ty_env);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -8491,6 +9176,58 @@ impl TypeChecker {
                 param_muts: param_muts.clone(),
                 ret: Box::new(Self::subst_ty(ret, const_env, dim_env, ty_env)),
             },
+            Ty::Struct(name) => {
+                if let Some((base, args)) = split_generic_name(name) {
+                    let mut changed = false;
+                    let new_args: Vec<String> = args
+                        .iter()
+                        .map(|a| {
+                            if let Some(sub) = ty_env.get(*a) {
+                                changed = true;
+                                sub.to_string()
+                            } else {
+                                let at = parse_simple_ty_name(a, true);
+                                let sat = Self::subst_ty(&at, const_env, dim_env, ty_env);
+                                let s = sat.to_string();
+                                if s != *a {
+                                    changed = true;
+                                }
+                                s
+                            }
+                        })
+                        .collect();
+                    if changed {
+                        return Ty::Struct(format!("{base}<{}>", new_args.join(", ")));
+                    }
+                }
+                ty.clone()
+            }
+            Ty::Enum(name) => {
+                if let Some((base, args)) = split_generic_name(name) {
+                    let mut changed = false;
+                    let new_args: Vec<String> = args
+                        .iter()
+                        .map(|a| {
+                            if let Some(sub) = ty_env.get(*a) {
+                                changed = true;
+                                sub.to_string()
+                            } else {
+                                let at = parse_simple_ty_name(a, true);
+                                let sat = Self::subst_ty(&at, const_env, dim_env, ty_env);
+                                let s = sat.to_string();
+                                if s != *a {
+                                    changed = true;
+                                }
+                                s
+                            }
+                        })
+                        .collect();
+                    if changed {
+                        return Ty::Enum(format!("{base}<{}>", new_args.join(", ")));
+                    }
+                }
+                ty.clone()
+            }
             other => other.clone(),
         }
     }
@@ -9342,6 +10079,56 @@ fn block_always_returns(blk: &Block) -> bool {
         }
     }
     blk.tail.as_deref().is_some_and(expr_always_returns)
+}
+
+/// Splits a formatted generic type name like `"Pair<int, Box<float>>"` into `("Pair", ["int", "Box<float>"])`.
+pub fn split_generic_name(name: &str) -> Option<(&str, Vec<&str>)> {
+    let lt = name.find('<')?;
+    if !name.ends_with('>') {
+        return None;
+    }
+    let base = &name[..lt];
+    let inner = &name[lt + 1..name.len() - 1];
+    if inner.is_empty() {
+        return Some((base, Vec::new()));
+    }
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(inner[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(inner[start..].trim());
+    Some((base, parts))
+}
+
+fn parse_simple_ty_name(s: &str, allow_type_param: bool) -> Ty {
+    match s.trim() {
+        "int" => Ty::Int,
+        "float" => Ty::float_dimless(),
+        "bool" => Ty::Bool,
+        "str" => Ty::Str,
+        "bytes" => Ty::Bytes,
+        "()" => Ty::Unit,
+        other => {
+            if allow_type_param
+                && other.len() == 1
+                && other.chars().all(|c| c.is_ascii_uppercase())
+            {
+                Ty::TypeParam(other.to_string())
+            } else {
+                Ty::Struct(other.to_string())
+            }
+        }
+    }
 }
 
 fn expr_always_returns(expr: &Expr) -> bool {

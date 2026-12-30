@@ -19,16 +19,16 @@ use std.time
 use std.optimization as opt
 use std.optimization.{Eval, Problem}
 
-use elements.elements.{ElementBehavior}
+use elements.beam_elements.{BeamElementCollection}
 use model.{Model, Node, Element}
 use solver.{Solver, SolverOptions}
 use output.SolverOutput
 
-fn build_model(width: float, height: float) -> Model {
+fn build_model(width: float, height: float) -> Model<BeamElementCollection> {
     let E = 210.0e9
     let nu = 0.3
     let G = E / (2.0 * (1.0 + nu))
-    let beam = ElementBehavior.RectFlexBeam(
+    let beam = BeamElementCollection.RectFlex(
         E: E,
         G: G,
         width: width,
@@ -46,7 +46,7 @@ fn build_model(width: float, height: float) -> Model {
     }
 }
 
-fn solve(m: Model) -> SolverOutput {
+fn solve(m: Model<BeamElementCollection>) -> SolverOutput {
     let fem = Solver.new(m)
     let options = SolverOptions {
         max_iterations: 15,

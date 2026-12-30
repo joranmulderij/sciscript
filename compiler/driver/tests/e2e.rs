@@ -4254,3 +4254,494 @@ fn run_trait_tests() -> float {
         "static-dispatch traits execution must have zero RC leaks"
     );
 }
+
+#[test]
+fn generic_structs_enums_impl_ad_and_zero_leaks() {
+    let src = r#"
+use std.ad
+
+struct Box<T> {
+    value: T,
+}
+
+impl<T> Box<T> {
+    fn get(self) -> T = self.value
+    fn set(mut self, v: T) {
+        self.value = v
+    }
+}
+
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+enum MyOpt<T> {
+    None,
+    Some(T),
+}
+
+fn unbox<T>(b: Box<T>) -> T = b.value
+
+fn unwrap_or<T>(o: MyOpt<T>, default: T) -> T {
+    match o {
+        MyOpt.None => default,
+        MyOpt.Some(v) => v,
+    }
+}
+
+fn box_quad(x: float) -> float {
+    let b: Box<float> = Box { value: x }
+    b.value * b.value + 3.0 * b.value
+}
+
+fn run_generic_tests() -> float {
+    // 1. Box<int>, Box<float>, Box<str> (distinct MIR field types: I64, F64, RC Ptr)
+    var bi: Box<int> = Box { value: 7 }
+    let bf: Box<float> = Box { value: 3.5 }
+    let bs: Box<str> = Box { value: "sciscript" }
+    assert bi.get() == 7, "Box<int>.get()"
+    bi.set(42)
+    assert bi.get() == 42, "Box<int>.set()"
+    assert abs(bf.get() - 3.5) < 1e-12, "Box<float>.get()"
+    assert bs.get() == "sciscript", "Box<str>.get()"
+    assert unbox(bi) == 42, "unbox<int>"
+    assert abs(unbox(bf) - 3.5) < 1e-12, "unbox<float>"
+    assert unbox(bs) == "sciscript", "unbox<str>"
+
+    // 2. Pair<A, B> and nested Box<Pair<int, float>>
+    let p: Pair<int, float> = Pair { first: 5, second: 2.25 }
+    let nested: Box<Pair<int, float>> = Box { value: p }
+    assert nested.value.first == 5, "nested pair first"
+    assert abs(nested.value.second - 2.25) < 1e-12, "nested pair second"
+
+    // 3. Generic enum MyOpt<float> and MyOpt<str> with match
+    let none_f: MyOpt<float> = MyOpt.None
+    let some_f: MyOpt<float> = MyOpt.Some(9.5)
+    let none_s: MyOpt<str> = MyOpt.None
+    let some_s: MyOpt<str> = MyOpt.Some("ok")
+    assert abs(unwrap_or(none_f, -1.0) - (-1.0)) < 1e-12, "MyOpt<float>.None"
+    assert abs(unwrap_or(some_f, -1.0) - 9.5) < 1e-12, "MyOpt<float>.Some"
+    assert unwrap_or(none_s, "fallback") == "fallback", "MyOpt<str>.None"
+    assert unwrap_or(some_s, "fallback") == "ok", "MyOpt<str>.Some"
+
+    // 4. Forward-mode AD through generic struct Box<float>
+    // d/dx (x^2 + 3x) at x = 4 is 11
+    let (v, dv) = ad.value_and_deriv(box_quad, 4.0)
+    assert abs(v - 28.0) < 1e-12, "AD Box<float> value"
+    assert abs(dv - 11.0) < 1e-12, "AD Box<float> deriv"
+
+    0.0
+}
+"#;
+
+    let jit = compile_to_jit("generic_structs_enums_e2e.sci", src)
+        .expect("generic structs & enums test should compile");
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    let res = jit.call_f64("run_generic_tests").unwrap();
+    assert_eq!(res, 0.0);
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "generic structs & enums execution must have zero RC leaks"
+    );
+}
+
+#[test]
+fn generic_enum_trait_impl_bounded_fn_and_zero_leaks() {
+    let src = r#"
+enum Wrapper<Type> {
+    Val(a: Type),
+}
+
+trait HasCode {
+    fn must_have(self) -> int
+}
+
+impl<T> HasCode for Wrapper<T> {
+    fn must_have(self) -> int = 12
+}
+
+fn call_trait<T: HasCode>(a: T) -> int = a.must_have()
+
+fn run_test() -> int {
+    let a = Wrapper.Val(1)
+    let b = Wrapper.Val("hi")
+    call_trait(a) + call_trait(b)
+}
+"#;
+
+    let jit = compile_to_jit("generic_enum_trait_bound.sci", src)
+        .expect("generic enum trait impl should compile");
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    assert_eq!(jit.call_i64("run_test").unwrap(), 24);
+    assert_eq!(sciscript_stdlib::sciscript_rt::sci_live_objects(), 0);
+}
+
+#[test]
+fn specialized_generic_trait_impl_dispatch_and_zero_leaks() {
+    let src = r#"
+enum A<Type> {
+    Val(a: Type),
+}
+
+trait Code {
+    fn code(self) -> int
+}
+
+impl Code for A<float> {
+    fn code(self) -> int = 12
+}
+
+impl Code for A<int> {
+    fn code(self) -> int = 99
+}
+
+fn get_code<T: Code>(x: T) -> int = x.code()
+
+fn run_test() -> int {
+    let af: A<float> = A.Val(1.5)
+    let ai: A<int> = A.Val(1)
+    get_code(af) * 100 + get_code(ai)
+}
+"#;
+
+    let jit = compile_to_jit("specialized_generic_trait_impl.sci", src)
+        .expect("specialized generic trait impls should compile");
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    assert_eq!(jit.call_i64("run_test").unwrap(), 1299);
+    assert_eq!(sciscript_stdlib::sciscript_rt::sci_live_objects(), 0);
+}
+
+#[test]
+fn traits_edge_cases_primitives_multi_trait_units_recursion_and_zero_leaks() {
+    let src = r#"
+trait Tag {
+    fn tag(self) -> int
+}
+
+trait FromVal {
+    fn from_val(v: float) -> Self
+}
+
+trait Decay {
+    fn step(self) -> float
+}
+
+trait Mass {
+    fn mass(self) -> float[kg]
+}
+
+trait Force {
+    fn force(self, a: float[m/s^2]) -> float[N]
+}
+
+impl Tag for float { fn tag(self) -> int = 1 }
+impl Tag for int { fn tag(self) -> int = 2 }
+impl Tag for bool { fn tag(self) -> int = 3 }
+impl Tag for str { fn tag(self) -> int = 4 }
+
+struct Body { m: float[kg] }
+impl Mass for Body { fn mass(self) -> float[kg] = self.m }
+impl Force for Body { fn force(self, a: float[m/s^2]) -> float[N] = self.m * a }
+impl FromVal for Body { fn from_val(v: float) -> Self = Body { m: v * 1.0 [kg] } }
+
+struct Counter { v: float }
+impl Decay for Counter { fn step(self) -> float = self.v * 0.5 }
+
+fn get_tag<T: Tag>(x: T) -> int = x.tag()
+fn build<T: FromVal>(v: float) -> T = T.from_val(v)
+fn compute_force<T: Force>(x: T, a: float[m/s^2]) -> float[N] = x.force(a)
+
+fn rec_decay<T: Decay>(x: T, n: int) -> float {
+    if n <= 0 {
+        return x.step()
+    }
+    x.step() + rec_decay(x, n - 1)
+}
+
+fn run_all() -> float {
+    // All 4 primitives implementing a trait
+    assert get_tag(1.5) == 1
+    assert get_tag(42) == 2
+    assert get_tag(true) == 3
+    assert get_tag("hi") == 4
+
+    // Static trait method with argument + multiple traits + physical units
+    let b: Body = build(5.0)
+    let f: float[N] = compute_force(b, 2.0 [m/s^2])
+    assert abs((f / 1.0 [N]) - 10.0) < 1e-12
+
+    // Recursive generic function with trait bound
+    let c = Counter { v: 4.0 }
+    assert abs(rec_decay(c, 3) - 8.0) < 1e-12
+
+    0.0
+}
+"#;
+
+    let jit = compile_to_jit("traits_edge_cases.sci", src)
+        .expect("traits edge cases should compile");
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    assert_eq!(jit.call_f64("run_all").unwrap(), 0.0);
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "traits edge cases must have zero RC leaks"
+    );
+}
+
+#[test]
+fn generic_structs_and_enums_stress_nested_methods_vecs_copy_and_zero_leaks() {
+    let src = r#"
+struct Box<T> {
+    val: T,
+}
+
+impl<T> Box<T> {
+    fn get(self) -> T = self.val
+    fn set(mut self, v: T) {
+        self.val = v
+    }
+}
+
+struct Tagged<T> {
+    val: T,
+    label: str = "default",
+}
+
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+impl<A, B> Pair<A, B> {
+    fn fst(self) -> A = self.first
+    fn snd(self) -> B = self.second
+}
+
+enum MyOpt<T> {
+    None,
+    Some(val: T),
+}
+
+impl<T> MyOpt<T> {
+    fn is_some(self) -> bool {
+        match self {
+            MyOpt.None => false,
+            MyOpt.Some(_) => true,
+        }
+    }
+    fn unwrap_or(self, fallback: T) -> T {
+        match self {
+            MyOpt.None => fallback,
+            MyOpt.Some(v) => v,
+        }
+    }
+}
+
+fn run_stress() -> int {
+    // 1. Deeply nested Box<Box<int>> and Box<Box<str>>
+    let bbi: Box<Box<int>> = Box { val: Box { val: 77 } }
+    assert bbi.val.val == 77
+    assert bbi.get().get() == 77
+
+    let bbs: Box<Box<str>> = Box { val: Box { val: "deep" } }
+    assert bbs.get().get() == "deep"
+
+    // 2. Generic struct with default field value
+    let t1: Tagged<int> = Tagged { val: 5 }
+    let t2: Tagged<str> = Tagged { val: "x", label: "custom" }
+    assert t1.val == 5 && t1.label == "default"
+    assert t2.val == "x" && t2.label == "custom"
+
+    // 3. Multi-param Pair<A, B> methods
+    let p: Pair<int, str> = Pair { first: 11, second: "eleven" }
+    assert p.fst() == 11 && p.snd() == "eleven"
+
+    // 4. Generic enum impl<T> methods on both scalar & RC payloads
+    let o1: MyOpt<int> = MyOpt.None
+    let o2: MyOpt<int> = MyOpt.Some(99)
+    let o3: MyOpt<str> = MyOpt.None
+    let o4: MyOpt<str> = MyOpt.Some("yes")
+    assert !o1.is_some() && o2.is_some()
+    assert o1.unwrap_or(10) == 10 && o2.unwrap_or(10) == 99
+    assert !o3.is_some() && o4.is_some()
+    assert o3.unwrap_or("no") == "no" && o4.unwrap_or("no") == "yes"
+
+    // 5. Nested MyOpt<Pair<int, str>>
+    let op: MyOpt<Pair<int, str>> = MyOpt.Some(Pair { first: 3, second: "three" })
+    let unwrapped = op.unwrap_or(Pair { first: 0, second: "" })
+    assert unwrapped.fst() == 3 && unwrapped.snd() == "three"
+
+    // 6. Vec of generic structs and generic enums
+    let boxes: Vec<Box<int>, ?> = [Box { val: 1 }, Box { val: 2 }, Box { val: 3 }]
+    var sum_b = 0
+    for b in boxes {
+        sum_b = sum_b + b.get()
+    }
+    assert sum_b == 6
+
+    let opts: Vec<MyOpt<int>, ?> = [MyOpt.Some(10), MyOpt.None, MyOpt.Some(20)]
+    var sum_o = 0
+    for o in opts {
+        sum_o = sum_o + o.unwrap_or(5)
+    }
+    assert sum_o == 35
+
+    // 7. Mutation + copy on RC-holding generic struct
+    var bs: Box<str> = Box { val: "a" }
+    let bs_copy = copy(bs)
+    bs.set("b")
+    assert bs.get() == "b" && bs_copy.get() == "a"
+
+    0
+}
+"#;
+
+    let jit = compile_to_jit("generic_stress_e2e.sci", src)
+        .expect("generic stress test should compile");
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    assert_eq!(jit.call_i64("run_stress").unwrap(), 0);
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "generic stress test must have zero RC leaks"
+    );
+}
+
+#[test]
+fn generic_struct_static_new_constructor_with_trait_bound_and_zero_leaks() {
+    let src = r#"
+trait Val {
+    fn val(self) -> int
+}
+
+struct S { x: int }
+impl Val for S {
+    fn val(self) -> int = self.x
+}
+
+struct Named { label: str, n: int }
+impl Val for Named {
+    fn val(self) -> int = self.n
+}
+
+struct Box1<E: Val> {
+    inner: E,
+}
+
+impl<E: Val> Box1<E> {
+    fn new(inner: E) -> Self {
+        let b: Box1<E> = Box1 { inner: inner }
+        b
+    }
+    fn get(self) -> int = self.inner.val()
+}
+
+fn wrap_fn<E: Val>(inner: E) -> Box1<E> {
+    Box1 { inner: inner }
+}
+
+fn run_test() -> int {
+    let b1 = Box1.new(S { x: 42 })
+    let b2 = Box1.new(Named { label: "hi", n: 8 })
+    let b3 = wrap_fn(S { x: 5 })
+    b1.get() + b2.get() + b3.get() + Box1.new(S { x: 1 }).get()
+}
+"#;
+
+    let jit = compile_to_jit("generic_static_new.sci", src)
+        .expect("generic static new constructor should compile");
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    assert_eq!(jit.call_i64("run_test").unwrap(), 56);
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "generic static new constructor must have zero RC leaks"
+    );
+}
+
+#[test]
+fn nested_generic_trait_containers_static_new_enumerate_and_zero_leaks() {
+    let src = r#"
+pub trait T {
+    fn flags(self) -> Vec<bool, ?>
+}
+
+pub enum B {
+    Flex
+    Rigid
+}
+
+impl T for B {
+    fn flags(self) -> Vec<bool, ?> {
+        match self {
+            Flex => [true, true, true]
+            Rigid => [false, false, false]
+        }
+    }
+}
+
+pub struct El<E: T> {
+    pub properties: E
+}
+
+impl<E: T> El<E> {
+    pub fn new(properties: E) -> Self {
+        El { properties: properties }
+    }
+}
+
+pub struct M<E: T> {
+    pub elements: Vec<El<E>, ?>
+}
+
+impl<E: T> M<E> {
+    pub fn new(elements: Vec<El<E>, ?>) -> Self {
+        M { elements: elements }
+    }
+}
+
+pub struct S<E: T> {
+    pub items: Vec<E, ?>
+    pub out: Vec<bool, ?>
+}
+
+impl<E: T> S<E> {
+    pub fn new(m: M<E>) -> Self {
+        var items: Vec<E, ?> = []
+        for el in m.elements {
+            items.push(el.properties)
+        }
+        var out: Vec<bool, ?> = []
+        for (i, item) in enumerate(items) {
+            let f = item.flags()
+            assert f.len() == 3
+            let _ = i
+            out.extend(f)
+        }
+        S { items: items, out: out }
+    }
+}
+
+fn run_repro() -> int {
+    let m = M.new([El.new(B.Flex), El.new(B.Rigid)])
+    let s = S.new(m)
+    assert s.out.len() == 6
+    assert s.out[0] && s.out[1] && s.out[2]
+    assert !s.out[3] && !s.out[4] && !s.out[5]
+    s.out.len()
+}
+"#;
+
+    let jit = compile_to_jit("nested_generic_trait_containers.sci", src)
+        .expect("nested generic trait containers repro should compile");
+    sciscript_stdlib::sciscript_rt::reset_live_objects();
+    assert_eq!(jit.call_i64("run_repro").unwrap(), 6);
+    assert_eq!(
+        sciscript_stdlib::sciscript_rt::sci_live_objects(),
+        0,
+        "nested generic trait containers must have zero RC leaks"
+    );
+}
