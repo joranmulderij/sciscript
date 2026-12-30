@@ -2724,7 +2724,7 @@ fn std_optimization_slsqp_e2e_jit_and_zero_leaks() {
     let src = r#"
 use std.ad
 use std.optimization
-use std.optimization.{Objective, Constraint, SlsqpOptions}
+use std.optimization.{Objective, Constraint, Eval, EvalGrad, Problem, SlsqpOptions}
 
 // 1. Unconstrained quadratic (both FD and ad.grad)
 fn quad_obj(x: Vec<float, ?>) -> float {
@@ -2758,6 +2758,23 @@ fn x0_cap(x: Vec<float, ?>) -> float = x[0] - 0.6
 // 4. Infeasible constraints: x0 <= -1 and x0 >= 1
 fn c_le_neg1(x: Vec<float, ?>) -> float = x[0] + 1.0
 fn c_ge_pos1(x: Vec<float, ?>) -> float = 1.0 - x[0]
+
+// 5. Coupled problem reusing shared evaluation across objective + inequality + equality
+fn eval_coupled(x: Vec<float, ?>) -> Eval {
+    let r2 = x[0]^2 + x[1]^2
+    Eval {
+        fun: -(x[0] + x[1]),
+        ineq: [x[0] - 0.6],
+        eq: [r2 - 1.0],
+    }
+}
+fn eval_coupled_grad(x: Vec<float, ?>) -> EvalGrad {
+    EvalGrad {
+        grad: [-1.0, -1.0],
+        ineq_jac: [[1.0, 0.0]],
+        eq_jac: [[2.0 * x[0], 2.0 * x[1]]],
+    }
+}
 
 fn run_tests() -> float {
     // Default args (FD, unconstrained)
@@ -2820,19 +2837,41 @@ fn run_tests() -> float {
     )
     assert !r6.success, "inverted bounds must report success == false"
 
-    // Auto-AD constructors: Objective.with_ad & Constraint.with_ad (no manual grad wrappers needed!)
-    let r7 = optimization.slsqp(
-        Objective.with_ad(circle_obj),
+    // Coupled Problem.new with 1-arg `ad.grad(eval_coupled)` analytical Jacobian
+    let r7 = optimization.slsqp_problem(
+        Problem.new(eval_coupled, grad: Some(ad.grad(eval_coupled)), eq_tol: 1e-7),
+        [0.5, 0.5],
+        bounds: [(0.0, 2.0), (0.0, 2.0)],
+        options: SlsqpOptions { ftol: 1e-9, xtol: 1e-9, max_iter: 200 },
+    )
+    assert r7.success, "Problem.new ad.grad failed"
+    assert abs(r7.x[0] - 0.6) < 1e-3 && abs(r7.x[1] - 0.8) < 1e-3, "Problem.new ad.grad x mismatch"
+    assert abs(r7.fun + 1.4) < 1e-3, "Problem.new ad.grad fun mismatch"
+
+    // 1-arg `ad.grad(f)` with Objective.new + Constraint.new
+    let r7b = optimization.slsqp(
+        Objective.new(circle_obj, grad: Some(ad.grad(circle_obj))),
         [0.1, 0.5],
         bounds: [(-5.0, 5.0), (-5.0, 5.0)],
         ineq: [
-            Constraint.with_ad(con_circle),
-            Constraint.with_ad(con_halfspace, tol: 1e-8),
+            Constraint.new(con_circle, grad: Some(ad.grad(con_circle))),
+            Constraint.new(con_halfspace, grad: Some(ad.grad(con_halfspace))),
         ],
         options: SlsqpOptions { ftol: 1e-9, xtol: 1e-9, max_iter: 100 },
     )
-    assert r7.success, "with_ad constructors failed"
-    assert abs(r7.x[0] - 0.5) < 1e-4 && abs(r7.x[1] - sqrt(1.75)) < 1e-4, "with_ad x mismatch"
+    assert r7b.success, "Objective/Constraint ad.grad failed"
+    assert abs(r7b.x[0] - 0.5) < 1e-4 && abs(r7b.x[1] - sqrt(1.75)) < 1e-4, "ad.grad x mismatch"
+
+    // Coupled Problem.new (cached FD)
+    let r8 = optimization.slsqp_problem(
+        Problem.new(eval_coupled, eq_tol: 1e-7),
+        [0.5, 0.5],
+        bounds: [(0.0, 2.0), (0.0, 2.0)],
+        options: SlsqpOptions { ftol: 1e-9, xtol: 1e-9, max_iter: 200 },
+    )
+    assert r8.success, "Problem.new FD failed"
+    assert abs(r8.x[0] - 0.6) < 1e-3 && abs(r8.x[1] - 0.8) < 1e-3, "Problem.new FD x mismatch"
+    assert r7.nfev < r8.nfev, "Problem.new analytical should use fewer evals than FD"
 
     0.0
 }

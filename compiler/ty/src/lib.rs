@@ -6633,16 +6633,20 @@ impl TypeChecker {
                                 for a in args.iter().skip(2) {
                                     arg_tys.push(self.check_expr(&a.value));
                                 }
-                                if arg_tys.len() != 2 {
+                                let is_grad_fn = !is_val_and && arg_tys.len() == 1;
+                                if !is_grad_fn && arg_tys.len() != 2 {
                                     self.arity_error(api_name, 2, arg_tys.len(), span);
                                     return Ty::Error;
                                 }
-                                if let (Ty::Fn { params, ret, .. }, x_ty) =
-                                    (&arg_tys[0], &arg_tys[1])
-                                {
+                                if let Ty::Fn { params, ret, .. } = &arg_tys[0] {
+                                    let x_ty = arg_tys.get(1);
                                     let mut sig_ok = true;
                                     let mut out_dim = ShapeDim::Dynamic;
                                     let mut dx = Dimension::DIMENSIONLESS;
+                                    let mut p0_ty = Ty::Vec(
+                                        Box::new(Ty::float_dimless()),
+                                        ShapeDim::Dynamic,
+                                    );
                                     if params.len() != 1 {
                                         self.diags.push(
                                             Diagnostic::error(format!(
@@ -6658,6 +6662,7 @@ impl TypeChecker {
                                         sig_ok = false;
                                     } else {
                                         let p0 = &params[0];
+                                        p0_ty = p0.clone();
                                         match p0 {
                                             Ty::Vec(elem, dim) if matches!(elem.as_ref(), Ty::Float(_)) => {
                                                 out_dim = dim.clone();
@@ -6678,14 +6683,21 @@ impl TypeChecker {
                                                 sig_ok = false;
                                             }
                                         }
-                                        if matches!(out_dim, ShapeDim::Dynamic) {
-                                            if let Ty::Vec(_, x_dim) = x_ty {
-                                                out_dim = x_dim.clone();
+                                        if let Some(xt) = x_ty {
+                                            if matches!(out_dim, ShapeDim::Dynamic) {
+                                                if let Ty::Vec(_, x_dim) = xt {
+                                                    out_dim = x_dim.clone();
+                                                }
                                             }
+                                            self.expect_compatible(p0, xt, args[1].value.span);
                                         }
-                                        self.expect_compatible(p0, x_ty, args[1].value.span);
                                     }
-                                    if **ret != Ty::Error && !matches!(ret.as_ref(), Ty::Float(_)) {
+                                    let is_eval_ret = is_grad_fn
+                                        && matches!(ret.as_ref(), Ty::Struct(s) if s == "Eval");
+                                    if **ret != Ty::Error
+                                        && !matches!(ret.as_ref(), Ty::Float(_))
+                                        && !is_eval_ret
+                                    {
                                         self.diags.push(
                                             Diagnostic::error(format!(
                                                 "`{api_name}` requires a scalar `float` return type, found `{ret}`"
@@ -6768,8 +6780,22 @@ impl TypeChecker {
                                             }
                                         }
                                     }
+                                    if is_eval_ret {
+                                        return Ty::Fn {
+                                            param_muts: vec![false],
+                                            params: vec![p0_ty],
+                                            ret: Box::new(Ty::Struct("EvalGrad".into())),
+                                        };
+                                    }
                                     let dy = ret.elem_dim().unwrap_or(Dimension::DIMENSIONLESS);
                                     let grad_ty = Ty::Vec(Box::new(Ty::Float(dy.div(dx))), out_dim);
+                                    if is_grad_fn {
+                                        return Ty::Fn {
+                                            param_muts: vec![false],
+                                            params: vec![p0_ty],
+                                            ret: Box::new(grad_ty),
+                                        };
+                                    }
                                     if is_val_and {
                                         return Ty::Tuple(vec![Ty::Float(dy), grad_ty]);
                                     }
@@ -6941,58 +6967,7 @@ impl TypeChecker {
                                 symbol_id: Some(vinfo.symbol_id),
                             };
                             let qualified = format!("{tname}.{name}");
-                            let res = self.check_callable_call(&qualified, &callable, args, span);
-                        if matches!(tname, "Objective" | "Constraint") && name == "with_ad" {
-                            let func_arg = args
-                                .iter()
-                                .find(|a| a.name.as_deref() == Some("func"))
-                                .or_else(|| args.first());
-                            if let Some(a0) = func_arg {
-                                match &a0.value.kind {
-                                    ExprKind::Ident(fn_name) => {
-                                        if self.lookup_var(fn_name).is_some() {
-                                            self.diags.push(
-                                                Diagnostic::error(format!(
-                                                    "cannot differentiate local function value `{fn_name}`: `{qualified}` requires a statically known top-level SciScript function"
-                                                ))
-                                                .with_code("E0211")
-                                                .with_label(a0.value.span, "expected a top-level function name"),
-                                            );
-                                        } else if self.extern_fns.contains_key(fn_name) {
-                                            self.diags.push(
-                                                Diagnostic::error(format!(
-                                                    "cannot differentiate extern function `{fn_name}` in `{qualified}`"
-                                                ))
-                                                .with_code("E0211")
-                                                .with_label(a0.value.span, "extern function has no analytical derivative"),
-                                            );
-                                        } else if let Some(finfo) = self.functions.get(fn_name) {
-                                            if !finfo.generics.is_empty() {
-                                                self.diags.push(
-                                                    Diagnostic::error(format!(
-                                                        "cannot differentiate generic function `{fn_name}` in `{qualified}`"
-                                                    ))
-                                                    .with_code("E0211")
-                                                    .with_label(a0.value.span, "generic function cannot be differentiated directly"),
-                                                );
-                                            } else {
-                                                self.ad_deriv_requests.push((fn_name.clone(), span));
-                                            }
-                                        }
-                                    }
-                                    _ => {
-                                        self.diags.push(
-                                            Diagnostic::error(format!(
-                                                "`{qualified}` requires the name of a top-level SciScript function"
-                                            ))
-                                            .with_code("E0211")
-                                            .with_label(a0.value.span, "expected a top-level function name"),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        return res;
+                            return self.check_callable_call(&qualified, &callable, args, span);
                         }
                     }
                     if let Some(callable) = self
@@ -7028,10 +7003,13 @@ impl TypeChecker {
                             self.builtin_refs.push((*name_span, qualified.clone()));
                         }
                         let res = self.check_callable_call(&qualified, &callable, args, span);
-                        if matches!(tname, "Objective" | "Constraint") && name == "with_ad" {
+                        if matches!(tname, "Objective" | "Constraint" | "Problem")
+                            && name == "with_ad"
+                        {
+                            let param_name = if tname == "Problem" { "eval" } else { "func" };
                             let func_arg = args
                                 .iter()
-                                .find(|a| a.name.as_deref() == Some("func"))
+                                .find(|a| a.name.as_deref() == Some(param_name))
                                 .or_else(|| args.first());
                             if let Some(a0) = func_arg {
                                 match &a0.value.kind {

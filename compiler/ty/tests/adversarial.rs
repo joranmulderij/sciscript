@@ -2036,8 +2036,11 @@ fn main() {
         "use std.ad\nfn main() { let _ = ad.grad(123, [1.0]) }",
         "function",
     );
-    assert_errors(
+    assert_ok(
         "use std.ad\nfn g(v: Vec<float, 2>) -> float = dot(v, v)\nfn main() { let _ = ad.grad(g) }",
+    );
+    assert_errors(
+        "use std.ad\nfn g(v: Vec<float, 2>) -> float = dot(v, v)\nfn main() { let _ = ad.grad(g, [1.0, 2.0], 3.0) }",
         "argument",
     );
 

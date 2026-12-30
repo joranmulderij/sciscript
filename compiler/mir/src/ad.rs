@@ -24,6 +24,8 @@ pub enum AdRequestKind {
     Grad,
     /// `ad.value_and_grad(f, x)` -> `f__value_and_grad(x: Ptr) -> Ptr (f64, SciVec)`
     ValueAndGrad,
+    /// `ad.grad(eval)` for `fn(Vec<float, _>) -> Eval` -> `eval__problem_grad(x: Ptr) -> Ptr (EvalGrad)`
+    ProblemGrad,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -173,6 +175,34 @@ pub fn run_ad_pass(
                         &inner_jvp_pair,
                         &out_name,
                     ));
+                }
+            }
+            AdRequestKind::ProblemGrad => {
+                if orig.params.len() != 1
+                    || orig.params[0].1 != MirTy::Ptr
+                    || orig.ret_ty != MirTy::Ptr
+                {
+                    diags.push(
+                        Diagnostic::error(format!(
+                            "cannot synthesize analytical problem Jacobian for `{target_fn}`: requires `fn(Vec<float, _>) -> Eval`"
+                        ))
+                        .with_code("E0211")
+                        .with_label(call_span, "unsupported signature for `ad.grad`"),
+                    );
+                    continue;
+                }
+                let inner_jvp_pair = format!("{target_fn}__jvp_pair");
+                if scheduled.insert(inner_jvp_pair.clone()) {
+                    worklist.push_back(JvpJob {
+                        fn_name: target_fn.clone(),
+                        out_name: inner_jvp_pair.clone(),
+                        mode: JvpReturnMode::Pair,
+                        only_param0_active: true,
+                        call_span,
+                    });
+                }
+                if scheduled.insert(out_name.clone()) {
+                    extra_wrappers.push(build_problem_grad_wrapper(&inner_jvp_pair, &out_name));
                 }
             }
         }
@@ -3417,6 +3447,136 @@ fn build_grad_wrapper(jvp_name: &str, grad_name: &str) -> MirFunction {
         id: BlockId(3),
         insts: vec![],
         term: MirTerm::Return(Some(grad)),
+    };
+
+    MirFunction {
+        name: grad_name.to_string(),
+        params: vec![(x, MirTy::Ptr)],
+        ret_ty: MirTy::Ptr,
+        locals,
+        blocks: vec![bb0, bb1, bb2, bb3],
+        is_exported: false,
+        is_test: false,
+    }
+}
+
+/// Synthesizes `eval__problem_grad(x: Ptr) -> Ptr (EvalGrad)`:
+/// evaluates `eval__jvp_pair(x, e_i)` for each basis vector `e_i`, collects the `n`
+/// directional `d_eval` tangents, and transposes them into `EvalGrad { grad, ineq_jac, eq_jac }`.
+fn build_problem_grad_wrapper(jvp_pair_name: &str, grad_name: &str) -> MirFunction {
+    let mut locals = Vec::new();
+    let mut alloc = |ty: MirTy| -> LocalId {
+        let id = LocalId(locals.len() as u32);
+        locals.push(ty);
+        id
+    };
+
+    let x = alloc(MirTy::Ptr);
+    let n = alloc(MirTy::I64);
+    let one_i = alloc(MirTy::I64);
+    let is_rc = alloc(MirTy::Bool);
+    let cols = alloc(MirTy::Ptr);
+    let i = alloc(MirTy::I64);
+    let one_f = alloc(MirTy::F64);
+    let cond = alloc(MirTy::Bool);
+    let dx = alloc(MirTy::Ptr);
+    let pair = alloc(MirTy::Ptr);
+    let d_eval = alloc(MirTy::Ptr);
+    let next_i = alloc(MirTy::I64);
+    let out = alloc(MirTy::Ptr);
+
+    let bb0 = MirBlock {
+        id: BlockId(0),
+        insts: vec![
+            MirInst::VecLen { dst: n, vec: x },
+            MirInst::ConstInt { dst: one_i, val: 1 },
+            MirInst::ConstBool {
+                dst: is_rc,
+                val: true,
+            },
+            MirInst::RuntimeCall {
+                dst: Some(cols),
+                symbol: "sci_obj_vec_new".into(),
+                args: vec![n, is_rc],
+                ret_ty: MirTy::Ptr,
+            },
+            MirInst::ConstInt { dst: i, val: 0 },
+            MirInst::ConstFloat {
+                dst: one_f,
+                val: 1.0,
+            },
+        ],
+        term: MirTerm::Jump(BlockId(1)),
+    };
+
+    let bb1 = MirBlock {
+        id: BlockId(1),
+        insts: vec![MirInst::Binary {
+            dst: cond,
+            op: MirBinOp::ILt,
+            lhs: i,
+            rhs: n,
+        }],
+        term: MirTerm::Branch {
+            cond,
+            then_bb: BlockId(2),
+            else_bb: BlockId(3),
+        },
+    };
+
+    let bb2 = MirBlock {
+        id: BlockId(2),
+        insts: vec![
+            MirInst::RuntimeCall {
+                dst: Some(dx),
+                symbol: "sci_vec_new".into(),
+                args: vec![n],
+                ret_ty: MirTy::Ptr,
+            },
+            MirInst::VecSet {
+                vec: dx,
+                idx: i,
+                val: one_f,
+            },
+            MirInst::Call {
+                dst: Some(pair),
+                callee: jvp_pair_name.to_string(),
+                args: vec![x, dx],
+            },
+            MirInst::TupleGetPtr {
+                dst: d_eval,
+                tup: pair,
+                idx: 1,
+            },
+            MirInst::RuntimeCall {
+                dst: None,
+                symbol: "sci_obj_vec_set".into(),
+                args: vec![cols, i, d_eval],
+                ret_ty: MirTy::Void,
+            },
+            MirInst::Binary {
+                dst: next_i,
+                op: MirBinOp::IAdd,
+                lhs: i,
+                rhs: one_i,
+            },
+            MirInst::Copy {
+                dst: i,
+                src: next_i,
+            },
+        ],
+        term: MirTerm::Jump(BlockId(1)),
+    };
+
+    let bb3 = MirBlock {
+        id: BlockId(3),
+        insts: vec![MirInst::RuntimeCall {
+            dst: Some(out),
+            symbol: "sci_opt_transpose_eval_jvp".into(),
+            args: vec![cols],
+            ret_ty: MirTy::Ptr,
+        }],
+        term: MirTerm::Return(Some(out)),
     };
 
     MirFunction {

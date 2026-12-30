@@ -1052,6 +1052,7 @@ impl<'a> LowerCtx<'a> {
             AdRequestKind::ValueAndDeriv => format!("{fn_name}__jvp_pair"),
             AdRequestKind::Grad => format!("{fn_name}__grad"),
             AdRequestKind::ValueAndGrad => format!("{fn_name}__value_and_grad"),
+            AdRequestKind::ProblemGrad => format!("{fn_name}__problem_grad"),
         };
         if !self
             .ad_requests
@@ -1687,115 +1688,6 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 .get(&(span.start, span.end))
                 .cloned()
         }
-    }
-
-    fn try_lower_opt_with_ad(
-        &mut self,
-        tname: &str,
-        method_name: &str,
-        args: &[CallArg],
-        span: Span,
-        inferred_ty: &Ty,
-    ) -> Option<(LocalId, Ty)> {
-        if method_name != "with_ad" || !matches!(tname, "Objective" | "Constraint") {
-            return None;
-        }
-        let func_arg = args
-            .iter()
-            .find(|a| a.name.as_deref() == Some("func"))
-            .or_else(|| args.first())?;
-        let ExprKind::Ident(fn_name) = &func_arg.value.kind else {
-            return None;
-        };
-
-        let grad_name = self
-            .ctx
-            .request_ad(AdRequestKind::Grad, fn_name, span);
-
-        let func_ptr = self.new_local(MirTy::RawPtr);
-        self.emit(MirInst::FnAddr {
-            dst: func_ptr,
-            name: fn_name.clone(),
-        });
-        let grad_ptr = self.new_local(MirTy::RawPtr);
-        self.emit(MirInst::FnAddr {
-            dst: grad_ptr,
-            name: grad_name,
-        });
-
-        // Build `Some(grad_ptr)` as 2-slot SciTuple `[1i64, grad_ptr]`
-        let two = self.new_local(MirTy::I64);
-        self.emit(MirInst::ConstInt { dst: two, val: 2 });
-        let grad_opt = self.new_local(MirTy::Ptr);
-        self.emit(MirInst::RuntimeCall {
-            dst: Some(grad_opt),
-            symbol: "sci_tuple_new".into(),
-            args: vec![two],
-            ret_ty: MirTy::Ptr,
-        });
-        let one = self.new_local(MirTy::I64);
-        self.emit(MirInst::ConstInt { dst: one, val: 1 });
-        self.emit(MirInst::TupleSetScalar {
-            tup: grad_opt,
-            idx: 0,
-            val: one,
-            ty: MirTy::I64,
-        });
-        self.emit(MirInst::TupleSetScalar {
-            tup: grad_opt,
-            idx: 1,
-            val: grad_ptr,
-            ty: MirTy::RawPtr,
-        });
-
-        let n_slots = if tname == "Objective" { 2 } else { 3 };
-        let len_loc = self.new_local(MirTy::I64);
-        self.emit(MirInst::ConstInt {
-            dst: len_loc,
-            val: n_slots,
-        });
-        let obj = self.new_local(MirTy::Ptr);
-        self.emit(MirInst::RuntimeCall {
-            dst: Some(obj),
-            symbol: "sci_tuple_new".into(),
-            args: vec![len_loc],
-            ret_ty: MirTy::Ptr,
-        });
-        self.emit(MirInst::TupleSetScalar {
-            tup: obj,
-            idx: 0,
-            val: func_ptr,
-            ty: MirTy::RawPtr,
-        });
-        self.emit(MirInst::RuntimeCall {
-            dst: None,
-            symbol: "sci_tuple_set_ptr".into(),
-            args: vec![obj, one, grad_opt],
-            ret_ty: MirTy::Void,
-        });
-
-        if tname == "Constraint" {
-            let tol_arg = args
-                .iter()
-                .find(|a| a.name.as_deref() == Some("tol"))
-                .or_else(|| args.get(1));
-            let tol_val = if let Some(ta) = tol_arg {
-                let (v, vt) = self.lower_expr(&ta.value)?;
-                self.ensure_f64(v, &vt)
-            } else {
-                let d = self.new_local(MirTy::F64);
-                self.emit(MirInst::ConstFloat { dst: d, val: 1e-8 });
-                d
-            };
-            self.emit(MirInst::TupleSetScalar {
-                tup: obj,
-                idx: 2,
-                val: tol_val,
-                ty: MirTy::F64,
-            });
-        }
-
-        Some((obj, inferred_ty.clone()))
     }
 
     fn resolve_mod_canonical(&self, name: &str) -> Option<String> {
@@ -6875,7 +6767,29 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                             return None;
                         }
                         // `ad.grad(f, x)` -> invokes synthesized `f__grad(x)`
+                        // `ad.grad(f)`    -> returns synthesized function pointer `f__grad` (or `f__problem_grad` for `Eval`)
                         "grad" => {
+                            if args.len() == 1 {
+                                if let ExprKind::Ident(fn_name) = &args[0].value.kind {
+                                    let is_problem_grad = matches!(
+                                        &inferred_ty,
+                                        Ty::Fn { ret, .. } if matches!(ret.as_ref(), Ty::Struct(s) if s == "EvalGrad")
+                                    );
+                                    let kind = if is_problem_grad {
+                                        AdRequestKind::ProblemGrad
+                                    } else {
+                                        AdRequestKind::Grad
+                                    };
+                                    let grad_name =
+                                        self.ctx.request_ad(kind, fn_name, callee.span);
+                                    let dst = self.new_local(MirTy::RawPtr);
+                                    self.emit(MirInst::FnAddr {
+                                        dst,
+                                        name: grad_name,
+                                    });
+                                    return Some((dst, inferred_ty));
+                                }
+                            }
                             if args.len() == 2 {
                                 if let ExprKind::Ident(fn_name) = &args[0].value.kind {
                                     let grad_name = self.ctx.request_ad(
@@ -6946,11 +6860,6 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 }
                 // Static/associated `impl` method call on a bare type (`Counter.new(...)`)
                 if self.lookup_var(m).is_none() {
-                    if let Some(res) =
-                        self.try_lower_opt_with_ad(m, name, args, callee.span, &inferred_ty)
-                    {
-                        return Some(res);
-                    }
                     if let Some(sig) = self
                         .ctx
                         .method_fns
@@ -6971,15 +6880,6 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             {
                 if let ExprKind::Ident(m) = &inner_target.kind {
                     if self.resolve_mod_canonical(m).is_some() {
-                        if let Some(res) = self.try_lower_opt_with_ad(
-                            tname,
-                            name,
-                            args,
-                            callee.span,
-                            &inferred_ty,
-                        ) {
-                            return Some(res);
-                        }
                         if let Some(sig) = self
                             .ctx
                             .method_fns

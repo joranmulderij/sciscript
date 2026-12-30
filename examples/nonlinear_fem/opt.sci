@@ -12,14 +12,17 @@
 // Run with:
 //   sciscript run examples/nonlinear_fem/opt.sci
 
+use std.ad
+
 use std.optimization as opt
-use std.optimization.{Constraint, Objective}
+use std.optimization.{Eval, Problem}
 
 use elements.elements.{ElementBehavior}
 use model.{Model, Node, Element}
 use solver.{Solver, SolverOptions}
+use output.SolverOutput
 
-fn build_cantilever(width: float, height: float) -> Model {
+fn build_model(width: float, height: float) -> Model {
     let E = 210.0e9
     let nu = 0.3
     let G = E / (2.0 * (1.0 + nu))
@@ -30,18 +33,18 @@ fn build_cantilever(width: float, height: float) -> Model {
         height: height,
         density: 7850.0,
     )
-    Model.new(
-        [
+    return Model {
+        nodes: [
             Node.new(0.0, 0.0, fix_pos: true, fix_rot: true, label: "root"),
             Node.new(1.0, 0.0, fy: -500.0, label: "tip"),
         ],
-        [
-            Element.by_label("root", "tip", beam, nbeams: 4),
+        elements: [
+            Element.by_label("root", "tip", beam, nbeams: 20),
         ],
-    )
+    }
 }
 
-fn solve_cantilever(m: Model) -> (float, float) {
+fn solve(m: Model) -> SolverOutput {
     let fem = Solver.new(m)
     let options = SolverOptions {
         max_iterations: 15,
@@ -50,43 +53,37 @@ fn solve_cantilever(m: Model) -> (float, float) {
         silent: true,
     }
     let result = fem.solve(options)
-    let final_step = result.last_step()
-    let tip = final_step.get_node_by_label("tip")
-    let root_stress = final_step.elements[0].get_stress_at(0.0)
-    (tip.y, root_stress)
+    return result
 }
 
 // Design variables `x = [width_mm, height_mm]` (in mm for clean O(1) scaling).
-fn mass_obj(x: Vec<float, ?>) -> float {
-    build_cantilever(x[0] * 1.0e-3, x[1] * 1.0e-3).mass()
-}
-
-/// Inequality constraint: `|tip.y| / 0.10 - 1.0 <= 0`  <=>  `|tip.y| <= 100 mm`.
-fn deflection_con(x: Vec<float, ?>) -> float {
-    let m = build_cantilever(x[0] * 1.0e-3, x[1] * 1.0e-3)
-    let (tip_y, _) = solve_cantilever(m)
-    (-tip_y) / 0.01 - 1.0
-}
-
-/// Inequality constraint: `sigma_vm / 250 MPa - 1.0 <= 0`  <=>  `sigma_vm <= 250 MPa`.
-fn stress_con(x: Vec<float, ?>) -> float {
-    let m = build_cantilever(x[0] * 1.0e-3, x[1] * 1.0e-3)
-    let (_, root_stress) = solve_cantilever(m)
-    root_stress / 250.0e6 - 1.0
+// Single coupled evaluation: runs the nonlinear FEM solver ONCE per `x` and reuses
+// the result across the objective and both inequality constraints (both primal & AD).
+fn evaluate(x: Vec<float, ?>) -> Eval {
+    print(x)
+    let model = build_model(x[0] * 1.0e-3, x[1] * 1.0e-3)
+    let mass = model.mass()
+    let output = solve(model)
+    let final_step = output.last_step()
+    let tip_y = final_step.get_node_by_label("tip").y
+    let root_stress = final_step.elements[0].get_stress_at(0.0)
+    Eval {
+        fun: mass,
+        ineq: [
+            (-tip_y) / 0.1 - 1.0,
+            root_stress / 250.0e6 - 1.0,
+        ],
+    }
 }
 
 fn main() {
     let x0 = [25.0, 25.0]
-    let init_mass = mass_obj(x0)
+    let init_mass = build_model(x0[0] * 1.0e-3, x0[1] * 1.0e-3).mass()
 
-    let res = opt.slsqp(
-        Objective.with_ad(mass_obj),
+    let res = opt.slsqp_problem(
+        Problem.new(evaluate, grad: Some(ad.grad(evaluate))),
         x0,
-        bounds: [(8.0, 100.0), (8.0, 100.0)],
-        ineq: [
-            Constraint.with_ad(deflection_con),
-            Constraint.with_ad(stress_con),
-        ],
+        bounds: [(12.0, 100.0), (12.0, 100.0)],
         options: opt.SlsqpOptions {
             ftol: 1.0e-8,
             xtol: 1.0e-8,
@@ -94,8 +91,11 @@ fn main() {
         },
     )
 
-    let m_opt = build_cantilever(res.x[0] * 1.0e-3, res.x[1] * 1.0e-3)
-    let (ty_opt, vm_opt) = solve_cantilever(m_opt)
+    let m_opt = build_model(res.x[0] * 1.0e-3, res.x[1] * 1.0e-3)
+    let output = solve(m_opt)
+    let final_step = output.last_step()
+    let tip_y_opt = final_step.get_node_by_label("tip").y
+    let root_stress_opt = final_step.elements[0].get_stress_at(0.0)
 
     print("=== Constrained Nonlinear FEM Optimization (SLSQP + AD) ===")
     print("Status:         ${res.message} (success=${res.success})")
@@ -103,6 +103,6 @@ fn main() {
     print("Initial beam:   w = ${x0[0]:.4f} mm, h = ${x0[1]:.4f} mm")
     print("Optimal beam:   w = ${res.x[0]:.4f} mm, h = ${res.x[1]:.4f} mm")
     print("Mass:           ${res.fun:.4f} kg (initial: ${init_mass:.4f} kg)")
-    print("Tip deflection: ${ty_opt * 1000.0:.2f} mm (limit: -100.00 mm)")
-    print("Root von Mises: ${vm_opt / 1.0e6:.2f} MPa (limit: 250.00 MPa)")
+    print("Tip deflection: ${tip_y_opt * 1000.0:.2f} mm (limit: -100.00 mm)")
+    print("Root von Mises: ${root_stress_opt / 1.0e6:.2f} MPa (limit: 250.00 MPa)")
 }
