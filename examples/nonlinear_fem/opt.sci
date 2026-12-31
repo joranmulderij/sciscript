@@ -43,7 +43,7 @@ fn build_model(x: Vec<float, ?>) -> Model<BeamElementCollection> {
             Node.new(1.0, 0.0, fy: -500.0, label: "tip"),
         ],
         elements: [
-            Element.by_labels("root", "tip", beam, nbeams: 10),
+            Element.by_labels("root", "tip", beam, nbeams: 100),
         ],
     }
 }
@@ -52,7 +52,7 @@ fn solve(m: Model<BeamElementCollection>) -> SolverOutput<BeamElementCollection>
     let fem = Solver.new(m)
     let options = SolverOptions {
         max_iterations: 15,
-        tolerance: 1.0e-9,
+        // tolerance: 1.0e-9,
         load_steps: 1,
         silent: true,
     }
@@ -95,8 +95,8 @@ fn main() {
     // Automatically normalize initial guess and bounds by `x0`
     let x0_norm = [for _ in 0..x0.len() { 1.0 }]
     let bounds_norm = [for i in 0..x0.len() {
-        let (lo, hi) = bounds[i]
-        (lo / x0[i], hi / x0[i])
+            let (lo, hi) = bounds[i]
+            (lo / x0[i], hi / x0[i])
     }]
     let problem = Problem.new(ad.value_and_grad(evaluate), ctx: (x0, init_mass)) // With analytical gradients
     // let problem = Problem.new(evaluate, ctx: (x0, init_mass)) // No analytical gradients

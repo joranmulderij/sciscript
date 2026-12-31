@@ -5,4 +5,3 @@ edition.workspace = true
 
 [dependencies]
 sciscript-rt.workspace = true
-slsqp = "1.0.2"

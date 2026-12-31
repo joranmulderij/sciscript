@@ -13,7 +13,10 @@ use sciscript_rt::{
     sci_tuple_get_i64, sci_tuple_get_ptr, sci_tuple_get_raw_ptr, sci_tuple_new, sci_tuple_set_f64,
     sci_tuple_set_i64, sci_tuple_set_ptr, SciObjVec, SciStr, SciTuple, SciVec,
 };
-use slsqp::{FailStatus, StopTols, SuccessStatus};
+#[allow(deprecated)]
+mod slsqp;
+
+use crate::slsqp::{FailStatus, StopTols, SuccessStatus};
 
 /// Pure-Rust SLSQP configuration.
 #[derive(Clone, Debug)]
