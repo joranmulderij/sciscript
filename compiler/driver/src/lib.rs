@@ -265,6 +265,8 @@ pub fn build_native_executable_with_packages_and_libs(
     cmd.args([
         "-Wl,-dead_strip",
         "-framework",
+        "Accelerate",
+        "-framework",
         "CoreFoundation",
         "-framework",
         "Foundation",

@@ -278,3 +278,126 @@ fn vectorized_ad_linalg_multi_rhs_solve_det_inv_and_zero_leaks() {
     }
     assert_eq!(sci_live_objects(), 0, "vectorized AD linalg ops must have zero RC leaks");
 }
+
+#[cfg(all(target_os = "macos", feature = "accelerate"))]
+#[test]
+fn accelerate_matches_faer_across_ops_and_sizes() {
+    use sciscript_linalg::{backend_accelerate as acc, backend_faer as faer};
+
+    fn assert_close(a: f64, b: f64, tol: f64, label: &str) {
+        assert!(
+            (a - b).abs() <= tol * (1.0 + a.abs().max(b.abs())),
+            "{label}: accelerate={a}, faer={b}, diff={}",
+            (a - b).abs()
+        );
+    }
+
+    fn assert_slice_close(a: &[f64], b: &[f64], tol: f64, label: &str) {
+        assert_eq!(a.len(), b.len(), "{label}: length mismatch");
+        for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            assert_close(x, y, tol, &format!("{label}[{i}]"));
+        }
+    }
+
+    // Deterministic pseudo-random generator (no external crate needed).
+    fn gen_data(len: usize, seed: u64) -> Vec<f64> {
+        let mut s = seed;
+        (0..len)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((s >> 33) as f64 / (1u64 << 31) as f64) * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    // dot & norm across sizes including 1 and larger
+    for n in [1, 3, 17, 257] {
+        let a = gen_data(n, 10 + n as u64);
+        let b = gen_data(n, 20 + n as u64);
+        assert_close(acc::dot(&a, &b), faer::dot(&a, &b), 1e-12, &format!("dot_{n}"));
+        assert_close(acc::norm(&a), faer::norm(&a), 1e-12, &format!("norm_{n}"));
+    }
+
+    // transpose for rectangular and square matrices
+    for (r, c) in [(1, 1), (2, 5), (5, 2), (7, 13), (32, 16)] {
+        let a = gen_data(r * c, 100 + (r * 31 + c) as u64);
+        let t_acc = acc::transpose(r, c, &a);
+        let t_faer = faer::transpose(r, c, &a);
+        assert_eq!(t_acc, t_faer, "transpose ({r}, {c})");
+    }
+
+    // mat_mul_vec for rectangular and square matrices
+    for (r, c) in [(1, 1), (1, 7), (7, 1), (5, 9), (64, 37)] {
+        let a = gen_data(r * c, 200 + (r * 17 + c) as u64);
+        let v = gen_data(c, 300 + c as u64);
+        assert_slice_close(
+            &acc::mat_mul_vec(r, c, &a, &v),
+            &faer::mat_mul_vec(r, c, &a, &v),
+            1e-12,
+            &format!("mat_mul_vec_{r}x{c}"),
+        );
+    }
+
+    // mat_mul_mat across small, rectangular, and medium sizes
+    for (m, k, n) in [(1, 1, 1), (3, 5, 2), (8, 12, 15), (33, 47, 29), (64, 64, 64)] {
+        let a = gen_data(m * k, 400 + (m + k) as u64);
+        let b = gen_data(k * n, 500 + (k + n) as u64);
+        assert_slice_close(
+            &acc::mat_mul_mat(m, k, &a, n, &b),
+            &faer::mat_mul_mat(m, k, &a, n, &b),
+            1e-12,
+            &format!("mat_mul_mat_{m}x{k}x{n}"),
+        );
+    }
+
+    // solve_lu, solve_lu_multi_rhs, trace, det, inv on diagonally dominant well-conditioned matrices
+    for n in [1, 2, 5, 16, 48] {
+        let mut a = gen_data(n * n, 600 + n as u64);
+        for i in 0..n {
+            a[i * n + i] += (n as f64) + 2.0;
+        }
+        let b = gen_data(n, 700 + n as u64);
+
+        assert_close(acc::trace(n, &a), faer::trace(n, &a), 1e-12, &format!("trace_{n}"));
+        assert_close(
+            acc::det(n, &a).unwrap(),
+            faer::det(n, &a).unwrap(),
+            1e-10,
+            &format!("det_{n}"),
+        );
+        assert_slice_close(
+            &acc::solve_lu(n, &a, &b).unwrap(),
+            &faer::solve_lu(n, &a, &b).unwrap(),
+            1e-11,
+            &format!("solve_lu_{n}"),
+        );
+
+        let k = 5;
+        let mut rhs_acc = gen_data(n * k, 800 + n as u64);
+        let mut rhs_faer = rhs_acc.clone();
+        acc::solve_lu_multi_rhs(n, k, &a, &mut rhs_acc).unwrap();
+        faer::solve_lu_multi_rhs(n, k, &a, &mut rhs_faer).unwrap();
+        assert_slice_close(&rhs_acc, &rhs_faer, 1e-11, &format!("solve_lu_multi_rhs_{n}"));
+
+        assert_slice_close(
+            &acc::inv(n, &a).unwrap(),
+            &faer::inv(n, &a).unwrap(),
+            1e-10,
+            &format!("inv_{n}"),
+        );
+    }
+
+    // Negative determinant with row permutations (partial pivoting sign parity)
+    let p3 = vec![0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 2.0];
+    assert_close(acc::det(3, &p3).unwrap(), faer::det(3, &p3).unwrap(), 1e-12, "det_perm_3");
+    assert_close(acc::det(3, &p3).unwrap(), -2.0, 1e-12, "det_perm_3_exact");
+
+    // Singular matrix parity
+    let sing = vec![1.0, 2.0, 3.0, 2.0, 4.0, 6.0, 3.0, 6.0, 9.0];
+    assert_eq!(acc::det(3, &sing).unwrap(), 0.0);
+    assert_eq!(faer::det(3, &sing).unwrap(), 0.0);
+    assert!(acc::solve_lu(3, &sing, &[1.0, 2.0, 3.0]).is_err());
+    assert!(acc::inv(3, &sing).is_err());
+    let mut rhs = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    assert!(acc::solve_lu_multi_rhs(3, 2, &sing, &mut rhs).is_err());
+}

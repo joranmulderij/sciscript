@@ -3,6 +3,10 @@ name = "sciscript-linalg"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["accelerate"]
+accelerate = []
+
 [dependencies]
 sciscript-rt.workspace = true
 faer.workspace = true
